@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tot-agent"
+version = "0.1.0"
+description = "Graph Tree-of-Thought agent framework"
+authors = [{name = "Yifeng Chen"}]
+requires-python = ">=3.9"
+dependencies = [
+    "openai>=1.0.0",
+    "faiss-cpu",
+    "langchain>=0.0.320"
+]
+
+[project.scripts]
+tot-cli = "tot.cli:main"
