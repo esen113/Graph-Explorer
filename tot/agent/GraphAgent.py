@@ -38,7 +38,7 @@ from langchain.prompts import ChatPromptTemplate
 logger = logging.getLogger(__name__)
 
 try:
-    from graph_prompts import GRAPH_DEFINITION, EXAMPLES
+    from tot.prompts.graph_prompts import GRAPH_DEFINITION, EXAMPLES
 except ImportError:
     GRAPH_DEFINITION = {}
     EXAMPLES = {}
@@ -115,7 +115,7 @@ class GraphAgent:
         # 加载图
         with open(os.path.join(args.path,"graph.json"), encoding="utf-8") as f:
             self.graph = json.load(f)
-        from tools.graph_funcs import graph_funcs
+        from .graph_funcs import graph_funcs
         self.gfunc = graph_funcs(self.graph)
 
         # 加载检索
@@ -123,7 +123,7 @@ class GraphAgent:
             args.embedding_pkl if os.path.isabs(args.embedding_pkl)
             else os.path.join(args.path, args.embedding_pkl)
         )
-        from tools.retriever import Retriever
+        from .retriever import Retriever
         self.retriever = Retriever(
             embedding_pkl   = embed_path,
             graph           = self.graph,

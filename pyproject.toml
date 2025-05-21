@@ -11,8 +11,15 @@ requires-python = ">=3.9"
 dependencies = [
     "openai>=1.0.0",
     "faiss-cpu",
-    "langchain>=0.0.320"
+    "langchain>=0.0.320",
+    "sentence-transformers",
+    "numpy",
+    "pandas",
+    "networkx",
+    "jsonlines",
+    "tqdm"
 ]
 
 [project.scripts]
 tot-cli = "tot.cli:main"
+
