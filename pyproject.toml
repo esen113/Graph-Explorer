@@ -12,13 +12,15 @@ dependencies = [
     "openai>=1.0.0",
     "faiss-cpu",
     "langchain>=0.0.320",
+    "jsonlines",
+    "tqdm",
     "sentence-transformers",
     "numpy",
     "pandas",
     "networkx",
-    "jsonlines",
-    "tqdm"
+    "torch>=2.2"
 ]
+
 
 [project.scripts]
 tot-cli = "tot.cli:main"
