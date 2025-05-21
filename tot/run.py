@@ -18,8 +18,8 @@ import logging
 import jsonlines
 from tqdm import tqdm
 
-from GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
-from graph_prompts import (
+from tot.agent.GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
+from tot.prompts.graph_prompts import (
     graph_agent_prompt,
     graph_agent_prompt_zeroshot,
 )
