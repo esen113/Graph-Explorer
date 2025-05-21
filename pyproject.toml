@@ -8,20 +8,33 @@ version = "0.1.0"
 description = "Graph Tree-of-Thought agent framework"
 authors = [{name = "Yifeng Chen"}]
 requires-python = ">=3.9"
+
+# ——★ 运行期核心依赖（CPU 通用）★——
 dependencies = [
-    "openai>=1.0.0",
-    "faiss-cpu",
-    "langchain>=0.0.320",
-    "jsonlines",
-    "tqdm",
-    "sentence-transformers",
-    "numpy",
-    "pandas",
-    "networkx",
-    "torch>=2.2"
+    # LLM 接口
+    "openai>=1.12.0",                # 固定到今年稳定版
+    "langchain>=0.1.16",             # >=0.1 系列已剥离 OpenAI 集成
+    "langchain-openai>=0.1.0",       # ↖↖ 由该子包与 OpenAI 对齐
+    # 基础工具
+    "tqdm", "jsonlines", "networkx",
+    "numpy>=1.24", "pandas>=2.0",
+    # 检索/Embedding
+    "sentence-transformers>=2.5",    # 与 torch2.x 兼容
+    # 轻量 Faiss：Linux & x86 Mac ok，M1 可选跳过
+    "faiss-cpu; platform_machine!='arm64'"
 ]
 
+# ——★ 可选 GPU 额外依赖 ★——
+[project.optional-dependencies]
+gpu = [
+    # 让 pip 自动挑带 cu118/cu121 tag 的官方轮子
+    "torch>=2.2",
+    "torchvision>=0.18",
+    "torchaudio>=2.2",
+    # 纯 CUDA 插件（可按需）
+    "bitsandbytes>=0.43.0",
+    "xformers>=0.0.25"
+]
 
 [project.scripts]
 tot-cli = "tot.cli:main"
-
