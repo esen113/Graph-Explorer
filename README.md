@@ -29,3 +29,20 @@ python -m tot.run --help
 ```
 
 Provide your dataset path and OpenAI API key to start a run.
+
+## Quick Start
+
+Download the graph data and embeddings (about ~1GB) with the helper script:
+
+```bash
+bash scripts/get_data.sh
+```
+
+This will place `graph.json`, `my_precomputed_embeddings.pkl` and other files
+under `tot/data/`.
+
+Then run the example program:
+
+```bash
+python -m tot.run --path tot/data --openai_api_key YOUR_KEY --save_file result.json
+```
