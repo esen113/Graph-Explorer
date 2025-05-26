@@ -473,7 +473,7 @@ class GraphAgent:
         old_ret= sd["retr_cnt_hist"]
 
         reasons=[]
-        if sd["error_streak"]>=3:
+        if sd["error_streak"]>=10:
             reasons.append("error_streak≥3")
         if obs in old_obs:
             reasons.append("repeat_obs")
