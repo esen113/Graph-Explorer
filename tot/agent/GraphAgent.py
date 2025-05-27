@@ -243,10 +243,32 @@ class GraphAgent:
             return text + "\nSystem: Output ONE Action JSON."
 
     def _call_llm(self, prompt:str)->str:
-        self.debug_log.append("=== PROMPT ===\n"+prompt)
-        resp= self.llm([HumanMessage(content=prompt)]).content.strip()
-        self.debug_log.append("=== RESPONSE ===\n"+resp)
+        resp = self.llm([HumanMessage(content=prompt)]).content.strip()
+
+        for line in resp.splitlines():
+            line = line.strip()
+            if line.startswith("Thought:"):
+                self.debug_log.append(line)
+            elif line.startswith("Action:"):
+                self.debug_log.append(line)
+            elif line.startswith("Observation:"):
+                if not (self.debug_log and self.debug_log[-1] == line):
+                    self.debug_log.append(line)
+            elif line.startswith("[Reflection"):
+                self.debug_log.append(line)
+
         return resp
+
+    def _parse_action(self, line:str)->dict:
+        try:
+            act = json.loads(line)
+            if not isinstance(act, dict):
+                raise ValueError("json parse error")
+            return act
+        except Exception as e:
+            act = {}
+            act["_raw_aline"] = line
+            raise json.JSONDecodeError(str(e), line, 0)
 
     def _build_observation(self, state):
         """Convert current retrieval state into observation text."""
@@ -525,14 +547,11 @@ class GraphAgent:
         sd["retr_cnt_hist"]= old_ret[-6:]
 
     def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int)->str:
-        st= node.state
-        obs_info = self._build_observation(st)
         reflection_inst= (
             "You are stuck.\n"
             f"Depth={node.depth}, attempt={attempt}\n"
-            f"Failed Action: {json.dumps(fail_action, ensure_ascii=False)}\n"
-            f"Observation: {obs}\n\n"
-            "Observation:\n" + obs_info + "\n\n"
+            f"Failed Action (raw): {fail_action.get('_raw_aline','<none>')}\n"
+            f"Observation (exec-return): {obs}\n\n"
             "Please reflect (in plain text) on why it might fail, or how to fix it.\n"
             "No JSON, just reflection text."
         )
@@ -541,7 +560,7 @@ class GraphAgent:
 
     def _reflection_action_prompt(self, node:SearchNode, reflection_text:str)->str:
         new_action_inst=(
-            f"You just wrote this reflection:\n\"\"\"{reflection_text}\"\"\"\n\n"
+            f"You just wrote this reflection:\n<reflection>\n{reflection_text}\n</reflection>\n\n"
             "Now propose ONE new Action JSON (with 'name' and 'args'), "
             "ensuring it aligns with or addresses your reflection above."
         )
@@ -561,10 +580,8 @@ class GraphAgent:
             rpromptC= self._reflection_action_prompt(child_ref, reflection_text)
             rresp= self._call_llm(rpromptC)
             try:
-                new_a= json.loads(rresp)
-                if not isinstance(new_a, dict):
-                    raise ValueError("json parse error")
-            except:
+                new_a= self._parse_action(rresp)
+            except json.JSONDecodeError:
                 parse_fail= SearchNode(
                     copy.deepcopy(child_ref.state),
                     child_ref.delta+f"\n[Action parse fail => got: {rresp}]",
@@ -632,10 +649,8 @@ class GraphAgent:
             # (2) Action
             aline= self._call_llm(self._prompt(current.scratchpad + "\nThought: "+t, "action"))
             try:
-                aobj= json.loads(aline)
-                if not isinstance(aobj, dict):
-                    raise ValueError("json parse error")
-            except:
+                aobj= self._parse_action(aline)
+            except json.JSONDecodeError:
                 ob= "parse error: Could not parse your JSON."
                 fail_child= SearchNode(
                     copy.deepcopy(current.state),
@@ -645,8 +660,8 @@ class GraphAgent:
                 self._stuck_detector(fail_child, ob)
                 fail_child.failed= True
                 current.children.append(fail_child)
-
-                refc= self._reflection_and_retry(current, {}, ob, max_ref=2)
+                fail_action = {"_raw_aline": aline}
+                refc= self._reflection_and_retry(current, fail_action, ob, max_ref=2)
                 if refc:
                     current= refc
                 else:
