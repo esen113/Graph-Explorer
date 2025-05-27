@@ -15,6 +15,6 @@ if importlib.util.find_spec("gdown") is None:
 PY
 
 echo "[↓] Downloading data from Google Drive folder $FOLDER_ID ..."
-gdown --folder --id "$FOLDER_ID" --output "$DATA_DIR" --quiet --no-cookies --recursive
+gdown --folder --id "$FOLDER_ID" --output "$DATA_DIR" --quiet --no-cookies
 
 echo "[✓] Data ready in $DATA_DIR"
