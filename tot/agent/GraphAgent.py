@@ -30,6 +30,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
+from dataclasses import dataclass
 
 from langchain.chat_models import ChatOpenAI
 from langchain.schema import HumanMessage, SystemMessage
@@ -95,6 +96,14 @@ class SearchNode:
         self.last_action= None
         self.failed= False
 
+
+@dataclass
+class Node:
+    id: str
+    node_type: str
+    relations: List[str]
+    features: List[str]
+
 class GraphAgent:
     def __init__(self, args, prompt_tmpl: ChatPromptTemplate):
         self.max_steps   = 200
@@ -136,7 +145,8 @@ class GraphAgent:
             "retrieved":{},
             "last_relations":[],
             "last_features":[],
-            "allow_multi_src": False
+            "allow_multi_src": False,
+            "retrieved_nodes": []
         }
         self.question= ""
         self.key= ""
@@ -183,6 +193,17 @@ class GraphAgent:
             # ...
         }
 
+    def _format_candidates(self, nodes, max_show=6):
+        """Format recent nodes into a human-readable block."""
+        lines = ["Candidates:"]
+        for n in nodes[-max_show:]:
+            rels = ", ".join(n.relations)
+            feats = ", ".join(n.features)
+            lines.append(f"[{n.id}|{n.node_type}] relations=[{rels}]")
+            pad = " " * (len(n.id) + len(n.node_type) + 3)
+            lines.append(f"{pad}features=[{feats}]")
+        return "\n".join(lines)
+
     # ---------------- Prompt构造 ----------------
     def _render_prompt(self, scratch: str)->str:
         """组装: Global-Evidence + Q + (few-shot+graph定义+scratch)"""
@@ -226,6 +247,10 @@ class GraphAgent:
         resp= self.llm([HumanMessage(content=prompt)]).content.strip()
         self.debug_log.append("=== RESPONSE ===\n"+resp)
         return resp
+
+    def _build_observation(self, state):
+        """Convert current retrieval state into observation text."""
+        return self._format_candidates(state.get("retrieved_nodes", []))
 
     # ---------------- Validate + Execute ----------------
     def _error(self, code:str, fn=None, st=None)->str:
@@ -366,7 +391,7 @@ class GraphAgent:
             if not cands:
                 return (self._error("not_found"),False,None,0)
 
-            lines=[]
+            nodes=[]
             relu, featu= set(), set()
             for (nid, ntype) in cands:
                 st["retrieved"][nid]= True
@@ -376,10 +401,12 @@ class GraphAgent:
                 f_= self.gfunc.list_features(nid)
                 relu.update(r_)
                 featu.update(f_)
-                lines.append(f"[{nid}|{ntype}] relations={r_}, features={f_}")
+                node=Node(id=nid, node_type=ntype, relations=r_, features=f_)
+                st.setdefault("retrieved_nodes", []).append(node)
+                nodes.append(node)
             st["last_relations"]= list(relu)
             st["last_features"]= list(featu)
-            obs= "Candidates:\n"+ "\n".join(lines)
+            obs= self._format_candidates(nodes)
             return (obs,False,None,len(cands))
 
         if fn=="Hop":
@@ -400,6 +427,10 @@ class GraphAgent:
                     st["retrieved"][d]= True
                     if d not in self.g_evidence:
                         self.g_evidence[d]={"via":(nid,rel)}
+                    r_= self.gfunc.list_relations(d)
+                    f_= self.gfunc.list_features(d)
+                    node=Node(id=d, node_type=self.g_evidence[d].get("type",""), relations=r_, features=f_)
+                    st.setdefault("retrieved_nodes", []).append(node)
                 relu, featu= set(), set()
                 for d in results[:3]:
                     rr= self.gfunc.list_relations(d)
@@ -495,19 +526,13 @@ class GraphAgent:
 
     def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int)->str:
         st= node.state
-        ret_ids= list(st["retrieved"].keys())
-        obs_info= [
-            f"retrieved IDs: {ret_ids}",
-            f"last_relations: {st.get('last_relations',[])}",
-            f"last_features: {st.get('last_features',[])}"
-        ]
+        obs_info = self._build_observation(st)
         reflection_inst= (
             "You are stuck.\n"
             f"Depth={node.depth}, attempt={attempt}\n"
             f"Failed Action: {json.dumps(fail_action, ensure_ascii=False)}\n"
             f"Observation: {obs}\n\n"
-            # 改成 "Observation"：
-            "Observation:\n" + "\n".join(obs_info) + "\n\n"
+            "Observation:\n" + obs_info + "\n\n"
             "Please reflect (in plain text) on why it might fail, or how to fix it.\n"
             "No JSON, just reflection text."
         )
