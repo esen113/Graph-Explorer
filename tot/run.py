@@ -65,6 +65,8 @@ def main():
     ap.add_argument("--llm_version", default="gpt-3.5-turbo")
     ap.add_argument("--max_steps", type=int, default=10)
     ap.add_argument("--zero_shot", action="store_true")
+    ap.add_argument("--test", action="store_true",
+                    help="Run a quick test on a single QA pair")
 
     # retriever
     ap.add_argument("--embedding_pkl", default="my_precomputed_embeddings.pkl")
@@ -80,6 +82,11 @@ def main():
     with jsonlines.open(qa_file, "r") as r:
         for obj in r:
             qa_pairs.append(obj)
+
+    if args.test:
+        qa_pairs = qa_pairs[:1]
+        args.max_steps = min(args.max_steps, 2)
+        logger.info("Test mode enabled: running on 1 sample with max_steps=%d", args.max_steps)
 
     # 输出目录
     os.makedirs(os.path.dirname(args.save_file), exist_ok=True)
