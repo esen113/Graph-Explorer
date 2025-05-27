@@ -46,3 +46,13 @@ Then run the example program:
 ```bash
 python -m tot.run --path tot/data --openai_api_key YOUR_KEY --save_file result.json
 ```
+
+You may also use the convenience wrapper script which expects the
+`OPENAI_API_KEY` environment variable:
+
+```bash
+bash scripts/run.sh
+```
+
+Pass `--test` to the script (or underlying Python program) to run in a
+quick test mode on a single example.
