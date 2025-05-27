@@ -236,16 +236,29 @@ class GraphAgent:
         return ev_header + q_line + base_text
 
     def _prompt(self, scratch:str, phase:str)->str:
-        text= self._render_prompt(scratch)
-        if phase=="thought":
-            return text + "\nSystem: Write **only** your next Thought."
-        else:
-            return text + "\nSystem: Output ONE Action JSON."
+        text = self._render_prompt(scratch)
+        self.debug_log.append(f"[PROMPT-{phase.upper()}] len={len(text.split())}tok")
+        return (
+            text + (
+                "\n\nSystem: Write *only* your next Thought."
+                if phase == "thought"
+                else "\n\nSystem: Output ONE Action JSON."
+            )
+        )
 
-    def _call_llm(self, prompt:str)->str:
-        self.debug_log.append("=== PROMPT ===\n"+prompt)
-        resp= self.llm([HumanMessage(content=prompt)]).content.strip()
-        self.debug_log.append("=== RESPONSE ===\n"+resp)
+    def _call_llm(self, prompt:str) -> str:
+        resp = self.llm([HumanMessage(content=prompt)]).content.strip()
+
+        for line in resp.splitlines():
+            if line.startswith("Thought:"):
+                self.debug_log.append(line)
+            elif line.startswith("Action:"):
+                self.debug_log.append(line)
+            elif line.startswith("Observation:"):
+                if not (self.debug_log and self.debug_log[-1] == line):
+                    self.debug_log.append(line)
+            elif line.startswith("[Reflection"):
+                self.debug_log.append(line)
         return resp
 
     def _parse_action(self, line:str)->dict:
