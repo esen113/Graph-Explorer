@@ -246,10 +246,11 @@ class GraphAgent:
             )
         )
 
-    def _call_llm(self, prompt:str) -> str:
+    def _call_llm(self, prompt:str)->str:
         resp = self.llm([HumanMessage(content=prompt)]).content.strip()
 
         for line in resp.splitlines():
+            line = line.strip()
             if line.startswith("Thought:"):
                 self.debug_log.append(line)
             elif line.startswith("Action:"):
@@ -259,6 +260,7 @@ class GraphAgent:
                     self.debug_log.append(line)
             elif line.startswith("[Reflection"):
                 self.debug_log.append(line)
+
         return resp
 
     def _parse_action(self, line:str)->dict:
