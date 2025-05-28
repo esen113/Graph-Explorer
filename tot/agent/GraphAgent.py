@@ -151,6 +151,7 @@ class GraphAgent:
         self.question= ""
         self.key= ""
         self.debug_log: List[str] = []
+        self.full_log: List[str] = []
 
         # 全局
         self.ban_edges: Set[tuple] = set()   # (node_id, relation)
@@ -254,6 +255,7 @@ class GraphAgent:
     def _call_llm(self, prompt: str, phase: str) -> str:
         resp = self.llm([HumanMessage(content=prompt)]).content.strip()
         self._log(phase, resp)
+        self.full_log.append(f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}")
         return resp
 
     def _parse_action(self, line:str)->dict:
