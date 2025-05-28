@@ -204,6 +204,10 @@ class GraphAgent:
             lines.append(f"{pad}features=[{feats}]")
         return "\n".join(lines)
 
+    def _log(self, phase: str, content: str):
+        """Append a formatted line to debug log."""
+        self.debug_log.append(f"{phase.capitalize()}: {content}")
+
     # ---------------- Prompt构造 ----------------
     def _render_prompt(self, scratch: str)->str:
         """组装: Global-Evidence + Q + (few-shot+graph定义+scratch)"""
@@ -235,32 +239,21 @@ class GraphAgent:
 
         return ev_header + q_line + base_text
 
-    def _prompt(self, scratch:str, phase:str)->str:
+    def _prompt(self, scratch:str, phase:str) -> str:
         text = self._render_prompt(scratch)
         self.debug_log.append(f"[PROMPT-{phase.upper()}] len={len(text.split())}tok")
         return (
-            text + (
-                "\n\nSystem: Write *only* your next Thought."
+            text
+            + (
+                "\n\nSystem: Respond with 'Thought: <your thought>' only."
                 if phase == "thought"
                 else "\n\nSystem: Output ONE Action JSON."
             )
         )
 
-    def _call_llm(self, prompt:str)->str:
+    def _call_llm(self, prompt: str, phase: str) -> str:
         resp = self.llm([HumanMessage(content=prompt)]).content.strip()
-
-        for line in resp.splitlines():
-            line = line.strip()
-            if line.startswith("Thought:"):
-                self.debug_log.append(line)
-            elif line.startswith("Action:"):
-                self.debug_log.append(line)
-            elif line.startswith("Observation:"):
-                if not (self.debug_log and self.debug_log[-1] == line):
-                    self.debug_log.append(line)
-            elif line.startswith("[Reflection"):
-                self.debug_log.append(line)
-
+        self._log(phase, resp)
         return resp
 
     def _parse_action(self, line:str)->dict:
@@ -575,14 +568,15 @@ class GraphAgent:
         for i in range(max_ref):
             # (A) Reflection text
             rpromptA= self._reflection_text_prompt(node, fail_action, fail_obs, i+1)
-            reflection_text= self._call_llm(rpromptA)
+            reflection_text = self._call_llm(rpromptA, "reflection")
+            self.debug_log.append(f"Reflection: {reflection_text}")
             reflection_delta= node.delta+ "\n[Reflection Text]: "+ reflection_text
             child_ref= SearchNode(copy.deepcopy(node.state), reflection_delta, node.depth+1, node)
             node.children.append(child_ref)
 
             # (C) new Action
             rpromptC= self._reflection_action_prompt(child_ref, reflection_text)
-            rresp= self._call_llm(rpromptC)
+            rresp = self._call_llm(rpromptC, "action")
             try:
                 new_a= self._parse_action(rresp)
             except json.JSONDecodeError:
@@ -597,7 +591,8 @@ class GraphAgent:
                 continue
 
             new_st= copy.deepcopy(child_ref.state)
-            ob2, dn2, an2, newc2= self._exec_single(new_a, new_st)
+            ob2, dn2, an2, newc2 = self._exec_single(new_a, new_st)
+            self._log("observation", ob2)
             child_delta= (
                 child_ref.delta
                 + f"\nAction: {json.dumps(new_a, ensure_ascii=False)}\nObservation: {ob2}"
@@ -649,9 +644,9 @@ class GraphAgent:
         while step< self.max_steps and not self.finished and not self.stopped:
             step+=1
             # (1) Thought
-            t= self._call_llm(self._prompt(current.scratchpad, "thought"))
+            t = self._call_llm(self._prompt(current.scratchpad, "thought"), "thought")
             # (2) Action
-            aline= self._call_llm(self._prompt(current.scratchpad + "\nThought: "+t, "action"))
+            aline = self._call_llm(self._prompt(current.scratchpad + "\nThought: " + t, "action"), "action")
             try:
                 aobj= self._parse_action(aline)
             except json.JSONDecodeError:
@@ -677,7 +672,8 @@ class GraphAgent:
                 continue
 
             new_st= copy.deepcopy(current.state)
-            ob, done, an, newc= self._exec_single(aobj, new_st)
+            ob, done, an, newc = self._exec_single(aobj, new_st)
+            self._log("observation", ob)
             c_delta=(
                 current.delta
                 + f"\nThought: {t}"
