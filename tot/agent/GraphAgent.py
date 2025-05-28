@@ -167,13 +167,27 @@ class GraphAgent:
 
         # type constraints(正向)
         self.type_constraints: Dict[str, Set[str]] = {
+            "Anatomy": {
+                "Anatomy-downregulates-Gene",
+                "Anatomy-expresses-Gene",
+                "Anatomy-upregulates-Gene",
+            },
+            "Compound": {
+                "Compound-binds-Gene",
+                "Compound-causes-Side Effect",
+                "Compound-downregulates-Gene",
+                "Compound-palliates-Disease",
+                "Compound-resembles-Compound",
+                "Compound-treats-Disease",
+                "Compound-upregulates-Gene",
+            },
             "Disease": {
                 "Disease-associates-Gene",
                 "Disease-downregulates-Gene",
-                "Disease-upregulates-Gene",
                 "Disease-localizes-Anatomy",
                 "Disease-presents-Symptom",
                 "Disease-resembles-Disease",
+                "Disease-upregulates-Gene",
             },
             "Gene": {
                 "Gene-covaries-Gene",
@@ -184,14 +198,46 @@ class GraphAgent:
                 "Gene-participates-Pathway",
                 "Gene-regulates-Gene",
             },
-            # ...
+            "Pharmacologic Class": {
+                "Pharmacologic Class-includes-Compound",
+            },
         }
 
         # 反向映射: e.g. "Disease-presents-Symptom": ("Disease","Symptom") => means forward=Disease->Symptom
-        self.reverse_map: Dict[str, (str,str)] = {
-            "Disease-associates-Gene": ("Disease","Gene"),
-            "Disease-presents-Symptom":("Disease","Symptom"),
-            # ...
+        self.reverse_map: Dict[str, Tuple[str, str]] = {
+            # Anatomy →
+            "Anatomy-downregulates-Gene": ("Anatomy", "Gene"),
+            "Anatomy-expresses-Gene":     ("Anatomy", "Gene"),
+            "Anatomy-upregulates-Gene":   ("Anatomy", "Gene"),
+
+            # Compound →
+            "Compound-binds-Gene":        ("Compound", "Gene"),
+            "Compound-causes-Side Effect":("Compound", "Side Effect"),
+            "Compound-downregulates-Gene":("Compound", "Gene"),
+            "Compound-palliates-Disease": ("Compound", "Disease"),
+            "Compound-resembles-Compound":("Compound", "Compound"),
+            "Compound-treats-Disease":    ("Compound", "Disease"),
+            "Compound-upregulates-Gene":  ("Compound", "Gene"),
+
+            # Disease →
+            "Disease-associates-Gene":    ("Disease", "Gene"),
+            "Disease-downregulates-Gene": ("Disease", "Gene"),
+            "Disease-localizes-Anatomy":  ("Disease", "Anatomy"),
+            "Disease-presents-Symptom":   ("Disease", "Symptom"),
+            "Disease-resembles-Disease":  ("Disease", "Disease"),
+            "Disease-upregulates-Gene":   ("Disease", "Gene"),
+
+            # Gene →
+            "Gene-covaries-Gene":                 ("Gene", "Gene"),
+            "Gene-interacts-Gene":               ("Gene", "Gene"),
+            "Gene-participates-Biological Process":   ("Gene", "Biological Process"),
+            "Gene-participates-Cellular Component":   ("Gene", "Cellular Component"),
+            "Gene-participates-Molecular Function":   ("Gene", "Molecular Function"),
+            "Gene-participates-Pathway":              ("Gene", "Pathway"),
+            "Gene-regulates-Gene":               ("Gene", "Gene"),
+
+            # Pharmacologic Class →
+            "Pharmacologic Class-includes-Compound": ("Pharmacologic Class", "Compound"),
         }
 
     def _format_candidates(self, nodes, max_show=6):
