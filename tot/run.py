@@ -110,9 +110,11 @@ def main():
         question = qa["question"]
         gt_answer = qa["answer"]
 
-        # 如果 agent 内部有 debug_log，清空
+        # 如果 agent 内部有 debug_log/ full_log，清空
         if hasattr(agent, "debug_log"):
             agent.debug_log.clear()
+        if hasattr(agent, "full_log"):
+            agent.full_log.clear()
 
         # 调用 TOT
         agent.run(question, gt_answer)
@@ -133,6 +135,12 @@ def main():
         if hasattr(agent, "debug_log"):
             with open(os.path.join(log_dir, f"{qid}_debug.txt"), "w", encoding="utf-8") as fp:
                 for seg in agent.debug_log:
+                    fp.write(seg + "\n\n")
+
+        # 3) full prompt/response log
+        if hasattr(agent, "full_log"):
+            with open(os.path.join(log_dir, f"{qid}_full.txt"), "w", encoding="utf-8") as fp:
+                for seg in agent.full_log:
                     fp.write(seg + "\n\n")
 
         # =========== 判断结果 ================
