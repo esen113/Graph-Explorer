@@ -3,6 +3,7 @@
 # --------------------------------------------------
 import json
 import openai
+import os
 from typing import Dict, List
 
 NODE_TYPES = [
@@ -11,7 +12,14 @@ NODE_TYPES = [
     "Pharmacologic Class", "Side Effect", "Symptom",
 ]
 
-def classify_keywords_simple(keywords: List[str]) -> Dict[str, List[str]]:
+
+def _get_model(llm_version: str | None) -> str:
+    """Return model name from arg or OPENAI_MODEL env."""
+    if llm_version:
+        return llm_version
+    return os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
+
+def classify_keywords_simple(keywords: List[str], llm_version: str | None = None) -> Dict[str, List[str]]:
     """Return {"types": [...], "entities": [...]} picked by LLM."""
     sys_prompt = "You are a biomedical KG assistant."
     user_prompt = f"""
@@ -28,7 +36,7 @@ Return a JSON object with two arrays:
 No explanation, just JSON.
 """
     rsp = openai.ChatCompletion.create(
-        model="gpt-4o-mini",
+        model=_get_model(llm_version),
         temperature=0,
         messages=[
             {"role": "system", "content": sys_prompt},
