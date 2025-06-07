@@ -14,7 +14,6 @@ resolve_entities_llm(entity_tokens: List[str],
 from typing import Dict, List
 import os, json, re, ast, openai
 
-openai.api_key = os.getenv("OPENAI_API_KEY", "")
 
 NODE_TYPES = [
     "Anatomy", "Biological Process", "Cellular Component", "Compound",
@@ -84,9 +83,13 @@ def resolve_entities_llm(entity_tokens: List[str],
     ]
 
     # 3) call OpenAI
-    rsp = openai.ChatCompletion.create(
-        model=model,
-        messages=messages,
-        temperature=0,
+    from openai import OpenAI
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""))
+
+    rsp = client.chat.completions.create(
+          model=model,
+          messages=messages,
+          temperature=0,
+          response_format={"type": "json_object"}  # 强制输出 JSON
     )
     return _safe_json(rsp.choices[0].message.content)
