@@ -2,9 +2,10 @@
 """Classifies keyword tokens into NODE_TYPE vs ENTITY"""
 # --------------------------------------------------
 import json
-import openai
+from openai import OpenAI
 import os
 from typing import Dict, List
+client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", "sk-..."))
 
 NODE_TYPES = [
     "Anatomy", "Biological Process", "Cellular Component", "Compound",
@@ -46,5 +47,3 @@ No explanation, just JSON.
     return json.loads(rsp.choices[0].message.content)
 
 
-if __name__ == "__main__":
-    print(classify_keywords_simple(["Gene", "TP53", "disease", "cancer"]))
