@@ -2,11 +2,9 @@
 """Classifies keyword tokens into NODE_TYPE vs ENTITY"""
 # --------------------------------------------------
 import json
-from openai import OpenAI
+import openai
 import os
 from typing import Dict, List
-
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", "sk-..."))
 
 NODE_TYPES = [
     "Anatomy", "Biological Process", "Cellular Component", "Compound",
@@ -37,7 +35,7 @@ Return a JSON object with two arrays:
   \"entities\": the remaining keywords (they are concrete entities).
 No explanation, just JSON.
 """
-    rsp = client.chat.completions.create(
+    rsp = openai.ChatCompletion.create(
         model=_get_model(llm_version),
         temperature=0,
         messages=[
