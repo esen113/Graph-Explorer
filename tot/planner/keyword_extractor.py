@@ -2,11 +2,11 @@
 """Extracts raw keywords from HL question via LLM"""
 # ------------------------------------------------
 import json
-from openai import OpenAI
+import openai
 import os
 from typing import List
 
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", "sk-..."))  # replace or export
+openai.api_key = os.getenv("OPENAI_API_KEY", "sk-...")  # replace or export
 
 
 def _get_model(llm_version: str | None) -> str:
@@ -23,7 +23,7 @@ Given the question: \"{question}\"
 list *all* standalone words or phrases related to a biomedical KG.
 Return a Python list in JSON, no explanation.
 """
-    rsp = client.chat.completions.create(
+    rsp = openai.ChatCompletion.create(
         model=_get_model(llm_version),
         temperature=0,
         messages=[{"role": "system", "content": prompt}],
