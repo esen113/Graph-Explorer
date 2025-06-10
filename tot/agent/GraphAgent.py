@@ -30,8 +30,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
-from graph_agent.graph_repr import Node, SearchNode, NodeType  # type: ignore
-
+from dataclasses import dataclass
 from langchain.chat_models import ChatOpenAI
 from langchain.schema import HumanMessage, SystemMessage
 from langchain.prompts import ChatPromptTemplate
@@ -71,6 +70,38 @@ def EM(a: str, b: str) -> bool:
     """Exact Match(忽略大小写和多余空格)"""
     return _norm(a) == _norm(b)
 
+class SearchNode:
+    __slots__ = (
+        "state",
+        "delta",
+        "scratchpad",
+        "finished",
+        "answer",
+        "depth",
+        "parent",
+        "children",
+        "last_action",
+        "failed"
+    )
+    def __init__(self, state: Dict[str,Any], delta: str, depth: int, parent: "SearchNode"=None):
+        self.state = state
+        self.delta = delta
+        self.scratchpad = (delta if not parent else parent.scratchpad + "\n" + delta)
+        self.finished = False
+        self.answer   = None
+        self.depth    = depth
+        self.parent   = parent
+        self.children: List["SearchNode"] = []
+        self.last_action= None
+        self.failed= False
+
+
+@dataclass
+class Node:
+    id: str
+    node_type: str
+    relations: List[str]
+    features: List[str]
 
 
 class GraphAgent:
