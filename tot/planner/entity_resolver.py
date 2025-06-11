@@ -11,7 +11,7 @@ resolve_entities_llm(entity_tokens: List[str],
                      top_k: int = 3,
                      model: str = "gpt-3.5-turbo") -> Dict[str, str]
 """
-from typing import Dict, List
+from typing import Dict, List, Any
 import os, json, re, ast, openai
 
 
@@ -20,6 +20,9 @@ NODE_TYPES = [
     "Disease", "Gene", "Molecular Function", "Pathway",
     "Pharmacologic Class", "Side Effect", "Symptom",
 ]
+
+# 最低相似度阈值（可按需要微调）
+MIN_SCORE = 0.30
 
 
 # ---------- util ----------------------------------------------------
@@ -34,8 +37,12 @@ def _safe_json(text: str):
         return ast.literal_eval(text)
 
 
-def _gather(retriever, token: str, k: int = 3) -> List[str]:
-    """Return up-to-k candidate lines 'name=... | type=...'"""
+def _gather(retriever: Any, token: str, k: int = 3) -> List[str]:
+    """
+    返回形如 'name=... | type=... | score=...' 的候选行，低于阈值的过滤掉。
+    假设 retriever.search_many(token, k)  →  List[Tuple[float, dict]]
+    若仅有 search_single，返回 (score, node)。
+    """
     pairs = []
     if hasattr(retriever, "search_many"):
         pairs = retriever.search_many(token, k=k)
@@ -46,12 +53,12 @@ def _gather(retriever, token: str, k: int = 3) -> List[str]:
             pairs = []
 
     lines = []
-    for _idx, node in pairs:
-        if not node:
+    for score, node in pairs:
+        if score is None or score < MIN_SCORE or not node:
             continue
-        name = node.get("name") if isinstance(node, dict) else getattr(node, "name", "")
+        name  = node.get("name") if isinstance(node, dict) else getattr(node, "name", "")
         ntype = node.get("type") if isinstance(node, dict) else getattr(node, "type", "")
-        lines.append(f"name={name} | type={ntype}")
+        lines.append(f"name={name} | type={ntype} | score={score:.2f}")
     return lines
 
 
@@ -75,7 +82,8 @@ def resolve_entities_llm(entity_tokens: List[str],
     messages = [
         {"role": "system",
          "content": ("You are a biomedical KG assistant. "
-                     "Return ONLY a JSON object mapping each token to one node type.")},
+                     "Return ONLY a JSON object mapping each token to *one* node type. "
+                     "If no candidate is relevant, map it to \"UNKNOWN\" instead.")},
         {"role": "user",
          "content": ("Node-type list: " + ", ".join(NODE_TYPES)
                      + "\n\nBelow are candidate nodes:\n\n"
@@ -92,4 +100,6 @@ def resolve_entities_llm(entity_tokens: List[str],
           temperature=0,
           response_format={"type": "json_object"}  # 强制输出 JSON
     )
-    return _safe_json(rsp.choices[0].message.content)
+    raw = _safe_json(rsp.choices[0].message.content)
+    # 过滤掉 UNKNOWN
+    return {tok: typ for tok, typ in raw.items() if typ != "UNKNOWN"}
