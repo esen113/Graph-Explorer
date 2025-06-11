@@ -17,7 +17,7 @@ dependencies = [
     "langchain-openai>=0.1.0",       # ↖↖ 由该子包与 OpenAI 对齐
     # 基础工具
     "tqdm", "jsonlines", "networkx",
-    "numpy>=1.24", "pandas>=2.0",
+    "numpy>=1.24", "pandas>=2.0", "inflect",
     # 检索/Embedding
     "sentence-transformers>=2.5",    # 与 torch2.x 兼容
     # 轻量 Faiss：Linux & x86 Mac ok，M1 可选跳过

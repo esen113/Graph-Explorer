@@ -2,10 +2,15 @@
 """Classifies keyword tokens into NODE_TYPE vs ENTITY"""
 # --------------------------------------------------
 import json
-from openai import OpenAI
 import os
+import re
 from typing import Dict, List
+
+import inflect
+from openai import OpenAI
+
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", "sk-..."))
+p = inflect.engine()
 
 NODE_TYPES = [
     "Anatomy", "Biological Process", "Cellular Component", "Compound",
@@ -20,21 +25,22 @@ def _get_model(llm_version: str | None) -> str:
         return llm_version
     return os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
 
-def classify_keywords_simple(keywords: List[str], llm_version: str | None = None) -> Dict[str, List[str]]:
-    """Return {"types": [...], "entities": [...]} picked by LLM."""
+def _call_llm(keywords: List[str], llm_version: str | None = None) -> Dict[str, List[str]]:
+    """Return the raw classification result from the LLM."""
     sys_prompt = "You are a biomedical KG assistant."
     user_prompt = f"""
-Node-types list (gold standard, 11 items):
+Node-type list (11 canonical forms, treat their plural or lower-case variants as the SAME type):
 {NODE_TYPES}
 
-Keywords extracted from question:
+Keywords extracted:
 {keywords}
 
 Task:
-Return a JSON object with two arrays:
-  \"types\":    all keywords that match (case-insensitive) one of the node-types.
-  \"entities\": the remaining keywords (they are concrete entities).
-No explanation, just JSON.
+Return a JSON object with two **non-overlapping** arrays:
+  \"types\":    unique keywords whose lemma matches one of the node-types (case- and plural-insensitive).
+  \"entities\": the remaining keywords only.
+Do NOT place any keyword in both arrays.
+Do NOT explain anything, output JSON only.
 """
     rsp = client.chat.completions.create(
         model=_get_model(llm_version),
@@ -45,5 +51,23 @@ No explanation, just JSON.
         ],
     )
     return json.loads(rsp.choices[0].message.content)
+
+
+def _normalize(token: str) -> str:
+    """Return lower-case singular form with collapsed whitespace."""
+    token = token.lower()
+    token = p.singular_noun(token) or token
+    return re.sub(r"\s+", " ", token).strip()
+
+
+def classify_keywords_simple(keywords: List[str], llm_version: str | None = None) -> Dict[str, List[str]]:
+    """Return {"types": [...], "entities": [...]} with collisions removed."""
+    raw = _call_llm(keywords, llm_version)
+    types: Dict[str, str] = { _normalize(t): t for t in raw.get("types", []) }
+    entities: List[str] = []
+    for e in raw.get("entities", []):
+        if _normalize(e) not in types:
+            entities.append(e)
+    return {"types": list(types.values()), "entities": entities}
 
 
