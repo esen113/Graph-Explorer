@@ -17,16 +17,30 @@ def _get_model(llm_version: str | None) -> str:
 
 def extract_keywords_llm(question: str, llm_version: str | None = None) -> List[str]:
     """Return raw keyword list (no type/entity judgment)."""
-    prompt = f"""
-You are a concise extractor.
-Given the question: \"{question}\"
-list *all* standalone words or phrases related to a biomedical KG.
-Return a Python list in JSON, no explanation.
-"""
+    sys_prompt = """
+You are a biomedical keyword extractor.
+Your job is to pull out ONLY biomedical noun phrases
+(e.g., Anatomy, Biological Process, Cellular Component, Compound,
+Disease, Gene, Molecular Function, Pathway,
+Pharmacologic Class, Side Effect, Symptom).
+Ignore verbs, stop-words, generic words, or anything that is
+not a concrete biomedical concept.
+
+Rules:
+1. Return unique *singular* forms (no plurals, no duplicates).
+2. Do NOT include the same word in different inflections.
+3. Output MUST be a pure JSON array of strings, nothing else.
+""".strip()
+
+    user_prompt = f'Question: "{question}"'
+
     rsp = openai.ChatCompletion.create(
         model=_get_model(llm_version),
         temperature=0,
-        messages=[{"role": "system", "content": prompt}],
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
     )
     return json.loads(rsp.choices[0].message.content)
 
