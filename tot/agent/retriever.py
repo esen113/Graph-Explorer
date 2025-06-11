@@ -133,13 +133,22 @@ class Retriever:
 
     # -------------------- helper -----------------------------
     def _idx_to_node(self, idx: int):
-        """Internal: map vector index to node dict."""
+        """index → node_dict; return None if out-of-range or missing."""
         if idx >= len(self.doc_lookup):
             return None
-        nid = self.doc_lookup[idx]
-        ntype = self.doc_type[idx]
+
+        nid = self.doc_lookup[idx]         # document ID
+        ntype = self.doc_type[idx]         # node type, e.g. "Gene"
         key = f"{ntype}_nodes"
-        return self.graph.get(key, {}).get(nid)
+
+        node = self.graph.get(key, {}).get(nid)
+        if node is None:
+            return None
+
+        node = dict(node)                  # copy to avoid mutating graph
+        node["id"] = nid                   # ensure id field
+        node["type"] = ntype               # ensure type field
+        return node
 
 
 if __name__ == "__main__":
