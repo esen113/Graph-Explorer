@@ -73,82 +73,94 @@ class Retriever:
             else:
                 self.index = faiss.index_cpu_to_all_gpus(self.index)
 
-    def search_single(self, query_text: str, top_k: int = 1):
-        """
-        Embed the query, do Faiss search, return best match in graph.
-        Return (best_id, node_data) or None if no result.
-        """
+    # -------------------- new search API --------------------
+    def search_single_score(self, query_text: str, top_k: int = 1):
+        """Return (score, node_dict); if no result -> (None, None)."""
         query_text = safe_strip_quotes(query_text)
         if not query_text:
-            raise ValueError("Empty query_text after strip_quotes.")
-
-        query_vec = self.query_model.encode(query_text, show_progress_bar=False)
-        D, I = self.index.search(query_vec[None, :], top_k)
-        if I.shape[0] == 0:
             return None, None
 
-        best_idx = I[0][0]
-        if best_idx < 0 or best_idx >= len(self.doc_lookup):
+        q_emb = self.query_model.encode(
+            query_text,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        D, I = self.index.search(np.asarray([q_emb], dtype="float32"), top_k)
+
+        best_idx = int(I[0][0])
+        best_sim = float(D[0][0]) if D.size > 0 else None
+        if best_idx < 0 or best_sim is None:
             return None, None
 
-        best_id = self.doc_lookup[best_idx]
-        best_type = self.doc_type[best_idx]
+        node = self._idx_to_node(best_idx)
+        return best_sim, node
 
-        node_type_key = f"{best_type}_nodes"
-        if node_type_key not in self.graph or best_id not in self.graph[node_type_key]:
+    def search_many_score(self, query_text: str, k: int = 4):
+        """Return a list of (score, node_dict) sorted by similarity."""
+        query_text = safe_strip_quotes(query_text)
+        if not query_text:
+            return []
+
+        q_emb = self.query_model.encode(
+            query_text,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        D, I = self.index.search(np.asarray([q_emb], dtype="float32"), k)
+
+        out = []
+        for score, idx in zip(D[0], I[0]):
+            idx = int(idx)
+            if idx < 0:
+                continue
+            node = self._idx_to_node(idx)
+            if node:
+                out.append((float(score), node))
+        return out
+
+    # -------------------- old API wrappers ------------------
+    def search_single(self, query_text: str, top_k: int = 1):
+        """Compatibility layer: return (id, node_type)."""
+        score, node = self.search_single_score(query_text, top_k)
+        if node is None:
             return None, None
-
-        return best_id, self.graph[node_type_key][best_id]
+        return node.get("id"), node.get("type")
 
     def search_many(self, query_text: str, k: int = 4) -> List[Tuple[str, str]]:
-        """
-        多候选检索：返回最相关的前k个 (id, node_type) 对。
-        如果没有匹配，返回空列表。
-        """
-        query_text = safe_strip_quotes(query_text)
-        if not query_text:
-            return []
+        """Compatibility layer: return [(id, node_type), ...]."""
+        pairs = self.search_many_score(query_text, k)
+        return [(n.get("id"), n.get("type")) for _, n in pairs]
 
-        query_vec = self.query_model.encode(query_text, show_progress_bar=False)
-        D, I = self.index.search(query_vec[None, :], k)
+    # -------------------- helper -----------------------------
+    def _idx_to_node(self, idx: int):
+        """Internal: map vector index to node dict."""
+        if idx >= len(self.doc_lookup):
+            return None
+        nid = self.doc_lookup[idx]
+        ntype = self.doc_type[idx]
+        key = f"{ntype}_nodes"
+        return self.graph.get(key, {}).get(nid)
 
-        # 可能为空或越界，需判定
-        if I.shape[0] == 0:
-            return []
-
-        results = []
-        for idx in I[0]:
-            if idx < 0 or idx >= len(self.doc_lookup):
-                continue
-            nid = self.doc_lookup[idx]
-            ntype = self.doc_type[idx]
-            # 再检查 graph 是否有对应节点
-            node_type_key = f"{ntype}_nodes"
-            if node_type_key in self.graph and nid in self.graph[node_type_key]:
-                results.append((nid, ntype))
-
-        return results
 
 if __name__ == "__main__":
     # simple test
     import json
+
     graph_path = "data/processed_data/biomedical/graph.json"
-    with open(graph_path, 'r', encoding='utf-8') as f:
+    with open(graph_path, "r", encoding="utf-8") as f:
         graph_data = json.load(f)
 
-    # create retriever
     retr = Retriever(
         embedding_pkl="my_precomputed_embeddings.pkl",
         graph=graph_data,
         embed_model_name="sentence-transformers/all-mpnet-base-v2",
-        use_gpu=False
+        use_gpu=False,
     )
-    # test search
-    query = "quantum physics and machine learning"
-    best_id, best_node = retr.search_single(query, top_k=1)
-    print("Best match id:", best_id)
-    print("Best node data:", best_node)
 
-    # test multi-search
-    many_results = retr.search_many(query, k=3)
-    print("Search many results:", many_results)
+    query = "quantum physics and machine learning"
+    score, node = retr.search_single_score(query, top_k=1)
+    print("Best score:", score)
+    print("Best node:", node)
+
+    many = retr.search_many_score(query, k=3)
+    print("Search many:", many)
