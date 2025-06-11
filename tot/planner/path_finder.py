@@ -3,6 +3,7 @@
 # ------------------------------------------------
 from typing import Dict, List, Set, Tuple
 from collections import deque
+import itertools 
 
 type_constraints: Dict[str, Set[str]] = {
     "Anatomy": {
@@ -73,33 +74,68 @@ reverse_map: Dict[str, Tuple[str, str]] = {
     "Pharmacologic Class-includes-Compound": ("Pharmacologic Class", "Compound"),
 }
 
+edge_idx: Dict[Tuple[str, str], Set[str]] = {}
+for predicate, (src, dst) in reverse_map.items():
+    edge_idx.setdefault((src, dst), []).append(predicate)
+    edge_idx.setdefault((dst, src), []).append(predicate)
 # Build adjacency list once
-adj: Dict[str, List[str]] = {}
+
+adj: Dict[str, Set[str]] = {}
 for _, (src, dst) in reverse_map.items():
-    adj.setdefault(src, []).append(dst)
-    adj.setdefault(dst, []).append(src)
+    adj.setdefault(src, set()).add(dst)
+    adj.setdefault(dst, set()).add(src)
 
 
 def enumerate_type_paths(start_types: List[str],
                          end_types: List[str],
-                         max_hops: int = 4) -> List[List[str]]:
-    """Return all simple type-paths covering start & end sets."""
-    if not start_types:
-        start_types = list(adj.keys())
-    goals = set(end_types or adj.keys())
+                         max_hops: int = 10):
+    """
+    Return all simple paths that cover every type in start_types ∪ end_types,
+    together with the edge predicates.
 
-    paths, queue = [], deque([[s] for s in start_types])
+    输出示例:
+    {
+        'types':   ['Symptom','Disease','Gene','Cellular Component'],
+        'triples': [
+            ('Symptom', 'Disease-presents-Symptom', 'Disease'),
+            ('Disease', 'Disease-upregulates-Gene', 'Gene'),
+            ('Gene',    'Gene-participates-Cellular Component', 'Cellular Component')
+        ]
+    }
+    """
+    # 必须覆盖的类型
+    required = set(start_types) | set(end_types) or set(adj.keys())
+    starts   = start_types or list(adj.keys())
+
+    queue = deque([[s] for s in starts])
+    seen_paths: Set[Tuple[str, ...]] = set()
+    results: List[Dict[str, List]] = []
+
     while queue:
         path = queue.popleft()
         if len(path) > max_hops:
             continue
-        cur = path[-1]
-        if goals.intersection(path) and set(start_types) <= set(path):
-            paths.append(path)
-        for nxt in adj.get(cur, []):
-            if nxt not in path:
+
+        if required.issubset(path):
+            key = tuple(path)
+            if key not in seen_paths:      # 去重
+                seen_paths.add(key)
+
+                # ------- 把类型序列转换成三元组 -------
+                pred_lists = [sorted(edge_idx[(u, v)])
+                          for u, v in zip(path, path[1:])]
+                for combo in itertools.product(*pred_lists):
+                  triples = []
+                  for (u, v), pred in zip(zip(path, path[1:]), combo):
+                    triples.append((u, pred, v))
+                  results.append({'types': path, 'triples': triples})
+            continue                        # 已满足要求，不再向下扩展
+
+        for nxt in adj.get(path[-1], []):
+            if nxt not in path:             # simple path
                 queue.append(path + [nxt])
-    return paths
+
+    return results
 
 
 
