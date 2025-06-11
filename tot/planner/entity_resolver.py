@@ -40,15 +40,27 @@ def _safe_json(text: str):
 def _gather(retriever: Any, token: str, k: int = 3) -> List[str]:
     """
     返回形如 'name=... | type=... | score=...' 的候选行，低于阈值的过滤掉。
-    假设 retriever.search_many(token, k)  →  List[Tuple[float, dict]]
-    若仅有 search_single，返回 (score, node)。
+    优先使用新接口 search_many_score/search_single_score，
+    向后兼容旧接口 search_many/search_single。
     """
     pairs = []
-    if hasattr(retriever, "search_many"):
-        pairs = retriever.search_many(token, k=k)
+    if hasattr(retriever, "search_many_score"):
+        pairs = retriever.search_many_score(token, k=k)
+    elif hasattr(retriever, "search_single_score"):
+        try:
+            pairs = [retriever.search_single_score(token, top_k=k)]
+        except Exception:
+            pairs = []
+    elif hasattr(retriever, "search_many"):
+        old_pairs = retriever.search_many(token, k=k)
+        for nid, ntype in old_pairs:
+            node = getattr(retriever, "graph", {}).get(f"{ntype}_nodes", {}).get(nid, {"id": nid, "type": ntype})
+            pairs.append((None, node))
     elif hasattr(retriever, "search_single"):
         try:
-            pairs = [retriever.search_single(token, top_k=k)]
+            nid, ntype = retriever.search_single(token, top_k=k)
+            node = getattr(retriever, "graph", {}).get(f"{ntype}_nodes", {}).get(nid, {"id": nid, "type": ntype})
+            pairs = [(None, node)] if nid is not None else []
         except Exception:
             pairs = []
 
