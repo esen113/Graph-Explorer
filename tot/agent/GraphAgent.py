@@ -240,6 +240,17 @@ class GraphAgent:
             "Pharmacologic Class-includes-Compound": ("Pharmacologic Class", "Compound"),
         }
 
+    # ======★ 新增重置函数 ★======
+    def _hard_reset(self):
+        """清空一次运行后遗留的状态，便于复用同一个实例跑下一道题。"""
+        self.finished = False
+        self.stopped  = False
+        self.answer   = ""
+        self.best_path= ""
+        self.ban_edges.clear()
+        self.g_evidence.clear()
+        self.used_keywords_global.clear()
+
     def _format_candidates(self, nodes, max_show=6):
         """Format recent nodes into a human-readable block."""
         lines = ["Candidates:"]
@@ -671,6 +682,9 @@ class GraphAgent:
 
     # ---------------- TOT 主循环 ----------------
     def run(self, question:str, answer:str, *, reset:bool=True):
+        if reset:
+            self._hard_reset()
+
         self.question= question
         self.key= answer
 
