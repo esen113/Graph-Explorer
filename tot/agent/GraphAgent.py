@@ -353,6 +353,9 @@ class GraphAgent:
             act = json.loads(line)
             if not isinstance(act, dict):
                 raise ValueError("json parse error")
+            if act.get("name") == "Hop" and isinstance(act.get("args"), dict):
+                src_ids = act["args"].get("src", [])
+                act["args"]["src"] = [str(s) for s in src_ids]
             return act
         except Exception as e:
             act = {}
