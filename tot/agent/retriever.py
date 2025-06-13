@@ -17,6 +17,10 @@ import numpy as np
 import sentence_transformers
 from tqdm import tqdm
 
+# ---- similarity filter (new) -----------------------------------------------
+MIN_SIM = 0.30          # 相似度阈值，可自行调
+MAX_K   = 8             # 最多取多少个候选送给 LLM
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -117,6 +121,17 @@ class Retriever:
             if node:
                 out.append((float(score), node))
         return out
+
+    # -------------------- new helper (filter) --------------------
+    def search_and_filter(self,
+                          query_text: str,
+                          k: int = MAX_K,
+                          min_score: float = MIN_SIM):
+        """
+        向量检索 + score 过滤，返回 [(score, node_dict), ...] 已按分数降序。
+        """
+        pairs = self.search_many_score(query_text, k=k)
+        return [(s, n) for s, n in pairs if s is not None and s >= min_score]
 
     # -------------------- old API wrappers ------------------
     def search_single(self, query_text: str, top_k: int = 1):
