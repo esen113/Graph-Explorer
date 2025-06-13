@@ -264,15 +264,34 @@ class GraphAgent:
         """
         self._init_state()
 
-    def _format_candidates(self, nodes, max_show=6):
-        """Format recent nodes into a human-readable block."""
+    def _format_candidates(self, nodes, max_show: int = 6) -> str:
+        """
+        Candidates:
+        [402682] relations=[Anatomy-downregulates-Gene, Anatomy-expresses-Gene, ...]
+                 features=[name：UFSP1, node_type：Gene]
+
+        - relations \u5168\u91cf\u5c55\u793a\uff08\u4e0d\u518d\u7701\u7565\uff09
+        - features \u884c\u53ea\u4fdd\u7559 name \u4e0e node_type
+        """
         lines = ["Candidates:"]
         for n in nodes[-max_show:]:
-            rels = ", ".join(n.relations)
-            feats = ", ".join(n.features)
-            lines.append(f"[{n.id}|{n.node_type}] relations=[{rels}]")
-            pad = " " * (len(n.id) + len(n.node_type) + 3)
-            lines.append(f"{pad}features=[{feats}]")
+            # relations\uff1a\u76f4\u63a5 join \u5168\u5217\u8868
+            rel_show = ", ".join(n.relations)
+
+            # name\uff1a\u4ece\u56fe\u91cc\u53d6 name \u5b57\u6bb5\uff1b\u82e5\u7f3a\u5931\u5219\u7559\u7a7a
+            node_name = self.gfunc.get_feature(n.id, "name") or ""
+
+            # \u7b2c\u4e00\u884c\uff1a[id] relations=[...]
+            lines.append(f"[{n.id}] relations=[{rel_show}]")
+
+            # \u7b2c\u4e8c\u884c\7f29\u8fdb\uff0c\u4e0e \u201c[id] \u201d \u957f\u5ea6\u5bf9\u9f50
+            pad = " " * (len(str(n.id)) + 2)   # 2 = '[' + ']'
+
+            # \u7b2c\u4e8c\u884c\uff1afeatures \u53ea\u653e name \u548c node_type
+            lines.append(
+                f"{pad}features=[name\uff1a{node_name}, node_type\uff1a{n.node_type}]"
+            )
+
         return "\n".join(lines)
 
     def _log(self, phase: str, content: str):
