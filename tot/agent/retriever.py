@@ -18,8 +18,8 @@ import sentence_transformers
 from tqdm import tqdm
 
 # ---- similarity filter (new) -----------------------------------------------
-MIN_SIM = 0.30          # 相似度阈值，可自行调
-MAX_K   = 8             # 最多取多少个候选送给 LLM
+MIN_SIM = 0.50          # 相似度阈值，可自行调
+MAX_K   = 3             # 最多取多少个候选送给 LLM
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
