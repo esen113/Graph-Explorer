@@ -59,7 +59,9 @@ _ERROR_MESSAGES = {
     "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed":
         "You must pick exactly ONE source node (the most relevant) for Hop.",
     "maybe_you_need_reverse":
-        "Forward direction is invalid, but reverse might work. Try reverse=true."
+        "Forward direction is invalid, but reverse might work. Try reverse=true.",
+    "MIXED_TYPE_SRC_HOP":
+        "multi-source hop requires all src nodes to share the same node_type"
 }
 
 def _norm(s: str) -> str:
@@ -400,6 +402,14 @@ class GraphAgent:
             else:
                 return (False, reason)
 
+    def _same_node_type(self, ids: List[str]) -> bool:
+        """Return True iff every id in *ids* has the same node_type."""
+        try:
+            types = {self.g_evidence[i]["type"] for i in ids}
+            return len(types) == 1
+        except KeyError:
+            return False
+
     def _validate(self, fn:str, args:dict, st:dict) -> (bool, str, dict):
         """
         改动1：给 _validate(...) 多返回一个 dict，用于传回 ok_ids/bad_ids 等内部检查结果，
@@ -420,8 +430,8 @@ class GraphAgent:
             kval= int(args.get("k",1))
             rev= bool(args.get("reverse",False))
 
-            if (not st.get("allow_multi_src", False)) and len(src_list)>1:
-                return (False,"only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed", val_extra)
+            if len(src_list) > 1 and not self._same_node_type(src_list):
+                return (False,"MIXED_TYPE_SRC_HOP", val_extra)
 
             if kval>3:
                 return (False,"k_too_large", val_extra)
