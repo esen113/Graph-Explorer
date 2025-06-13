@@ -118,7 +118,7 @@ class GraphAgent:
         self.agent_prompt= prompt_tmpl
         self.llm = ChatOpenAI(
             model_name  = self.llm_version,
-            temperature = 0.9,
+            temperature = 0.0,
             top_p       = 0.85,
             max_tokens  = 350
         )
