@@ -555,13 +555,30 @@ class GraphAgent:
                 detail_lines.append(f"✖ from {nid} → {reason}")
 
             # 若全部失败 / union 为空 => 第一行就返回 ERROR
-            if len(ok_ids)==0 or len(union_results)==0:
-                obs_text = (
-                    "ERROR: all_src_failed\n"
-                    + f"Hop results via rel={rel} (reverse={rev}):\n"
-                    + "\n".join(detail_lines)
-                )
+            # ---------- NEW ★ 覆盖逻辑 ----------
+            if len(ok_ids) == 0 or len(union_results) == 0:
+                uniq_reasons = {r for _, r in bad_ids}
+                if len(uniq_reasons) == 1:
+                    reason = uniq_reasons.pop()
+                elif len(uniq_reasons) == 0:
+                    reason = "no_such_neighbor"
+                else:
+                    reason = None
+
+                if reason:
+                    obs_text = (
+                        f"ERROR: {reason}\n"
+                        + f"Hop results via rel={rel} (reverse={rev}):\n"
+                        + "\n".join(detail_lines)
+                    )
+                else:
+                    obs_text = (
+                        "ERROR: all_src_failed\n"
+                        + f"Hop results via rel={rel} (reverse={rev}):\n"
+                        + "\n".join(detail_lines)
+                    )
                 return (obs_text, False, None, 0)
+            # ---------- NEW END ----------
 
             # 首次单节点成功 => 解锁 allow_multi_src
             src_list= args_local.get("src",[])
