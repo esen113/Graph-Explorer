@@ -134,7 +134,7 @@ class GraphAgent:
             args.embedding_pkl if os.path.isabs(args.embedding_pkl)
             else os.path.join(args.path, args.embedding_pkl)
         )
-        from .retriever import Retriever
+        from .retriever import Retriever, MIN_SIM, MAX_K
         self.retriever = Retriever(
             embedding_pkl   = embed_path,
             graph           = self.graph,
@@ -475,13 +475,19 @@ class GraphAgent:
                 return ("ERROR: repeated keyword",False,None,0)
             self.used_keywords_global.add(kw)
 
-            cands= self.retriever.search_many(kw, k=4)
-            if not cands:
-                return (self._error("not_found"),False,None,0)
+            pairs = self.retriever.search_and_filter(
+                kw,
+                k=MAX_K,
+                min_score=MIN_SIM
+            )[:4]
+            if not pairs:
+                return (self._error("not_found"), False, None, 0)
 
             nodes=[]
             relu, featu= set(), set()
-            for (nid, ntype) in cands:
+            for score, node in pairs:
+                nid   = node.get("id")
+                ntype = node.get("type")
                 st["retrieved"][nid]= True
                 if nid not in self.g_evidence:
                     self.g_evidence[nid]={"keyword":kw,"type": ntype}
@@ -489,13 +495,13 @@ class GraphAgent:
                 f_= self.gfunc.list_features(nid)
                 relu.update(r_)
                 featu.update(f_)
-                node=Node(id=nid, node_type=ntype, relations=r_, features=f_)
-                st.setdefault("retrieved_nodes", []).append(node)
-                nodes.append(node)
+                node_obj = Node(id=nid, node_type=ntype, relations=r_, features=f_)
+                st.setdefault("retrieved_nodes", []).append(node_obj)
+                nodes.append(node_obj)
             st["last_relations"]= list(relu)
             st["last_features"]= list(featu)
             obs= self._format_candidates(nodes)
-            return (obs,False,None,len(cands))
+            return (obs, False, None, len(pairs))
 
         if fn=="Hop":
             rel = args_local.get("rel","")
