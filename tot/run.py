@@ -110,11 +110,8 @@ def main():
         question = qa["question"]
         gt_answer = qa["answer"]
 
-        # 如果 agent 内部有 debug_log/ full_log，清空
-        if hasattr(agent, "debug_log"):
-            agent.debug_log.clear()
-        if hasattr(agent, "full_log"):
-            agent.full_log.clear()
+        # reset agent state between questions
+        agent._hard_reset()
 
         # 调用 TOT
         agent.run(question, gt_answer)
