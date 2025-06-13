@@ -150,22 +150,9 @@ class GraphAgent:
             "allow_multi_src": False,
             "retrieved_nodes": []
         }
-        self.question= ""
-        self.key= ""
-        self.debug_log: List[str] = []
-        self.full_log: List[str] = []
 
-        # 全局
-        self.ban_edges: Set[tuple] = set()   # (node_id, relation)
-        self.g_evidence: Dict[str,Any]= {}
-        self.used_keywords_global: Set[str]= set()
-
-        self.finished= False
-        self.answer= ""
-        self.best_path= ""
-        self.stopped= False
-
-        self.root: SearchNode= None
+        # ------- mutable runtime state -------
+        self._init_state()
 
         # type constraints(正向)
         self.type_constraints: Dict[str, Set[str]] = {
@@ -242,16 +229,29 @@ class GraphAgent:
             "Pharmacologic Class-includes-Compound": ("Pharmacologic Class", "Compound"),
         }
 
-    # ======★ 新增重置函数 ★======
-    def _hard_reset(self):
-        """清空一次运行后遗留的状态，便于复用同一个实例跑下一道题。"""
+    # ======★ 状态初始化与重置 ★======
+    def _init_state(self):
+        """Initialize all mutable runtime fields."""
+        self.question = ""
+        self.key = ""
+        self.debug_log: List[str] = []
+        self.full_log: List[str] = []
+        self.ban_edges: Set[tuple] = set()
+        self.g_evidence: Dict[str, Any] = {}
+        self.used_keywords_global: Set[str] = set()
+        self.hop_counter = 0
         self.finished = False
-        self.stopped  = False
-        self.answer   = ""
-        self.best_path= ""
-        self.ban_edges.clear()
-        self.g_evidence.clear()
-        self.used_keywords_global.clear()
+        self.answer = ""
+        self.best_path = ""
+        self.stopped = False
+        self.root: SearchNode = None
+
+    def _hard_reset(self):
+        """
+        Wipe ALL mutable runtime state created during one QA session.
+        Call this before starting a new question if you keep the same object.
+        """
+        self._init_state()
 
     def _format_candidates(self, nodes, max_show=6):
         """Format recent nodes into a human-readable block."""
@@ -691,9 +691,7 @@ class GraphAgent:
         return self._reflection_and_retry(p, fail_action, fail_obs, max_ref=2)
 
     # ---------------- TOT 主循环 ----------------
-    def run(self, question:str, answer:str, *, reset:bool=True):
-        if reset:
-            self._hard_reset()
+    def run(self, question: str, answer: str):
 
         self.question= question
         self.key= answer
