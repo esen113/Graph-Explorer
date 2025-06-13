@@ -102,6 +102,7 @@ class SearchNode:
 @dataclass
 class Node:
     id: str
+    name: str = ""
     node_type: str
     relations: List[str]
     features: List[str]
@@ -278,8 +279,8 @@ class GraphAgent:
             # relations\uff1a\u76f4\u63a5 join \u5168\u5217\u8868
             rel_show = ", ".join(n.relations)
 
-            # name\uff1a\u4ece\u56fe\u91cc\u53d6 name \u5b57\u6bb5\uff1b\u82e5\u7f3a\u5931\u5219\u7559\u7a7a
-            node_name = self.gfunc.get_feature(n.id, "name") or ""
+            # name\uff1a\u76f4\u63a5\u4ece Node \u5bf9\u8c61\u83b7\u53d6
+            node_name = n.name or self.gfunc.get_feature(n.id, "name") or ""
 
             # \u7b2c\u4e00\u884c\uff1a[id] relations=[...]
             lines.append(f"[{n.id}] relations=[{rel_show}]")
@@ -521,14 +522,26 @@ class GraphAgent:
             for score, node in pairs:
                 nid   = node.get("id")
                 ntype = node.get("type")
-                st["retrieved"][nid]= True
+                st["retrieved"][nid] = True
+                ndata    = self.gfunc.graph_index.get(nid, {})
+                feats    = ndata.get("features", {})
                 if nid not in self.g_evidence:
-                    self.g_evidence[nid]={"keyword":kw,"type": ntype}
-                r_= self.gfunc.list_relations(nid)
-                f_= self.gfunc.list_features(nid)
+                    self.g_evidence[nid] = {
+                        "keyword": kw,
+                        "type": ntype,
+                        "name": feats.get("name", ""),
+                    }
+                r_ = self.gfunc.list_relations(nid)
+                f_ = self.gfunc.list_features(nid)
                 relu.update(r_)
                 featu.update(f_)
-                node_obj = Node(id=nid, node_type=ntype, relations=r_, features=f_)
+                node_obj = Node(
+                    id=nid,
+                    name=feats.get("name", ""),
+                    node_type=ntype,
+                    relations=r_,
+                    features=f_,
+                )
                 st.setdefault("retrieved_nodes", []).append(node_obj)
                 nodes.append(node_obj)
             st["last_relations"]= list(relu)
@@ -551,12 +564,24 @@ class GraphAgent:
                 results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=rev))
                 union_results.update(results)
                 for d in results:
-                    st["retrieved"][d]= True
+                    st["retrieved"][d] = True
+                    ndata = self.gfunc.graph_index.get(d, {})
+                    feats = ndata.get("features", {})
                     if d not in self.g_evidence:
-                        self.g_evidence[d]={"via":(nid,rel)}
-                    r_= self.gfunc.list_relations(d)
-                    f_= self.gfunc.list_features(d)
-                    node=Node(id=d, node_type=self.g_evidence[d].get("type",""), relations=r_, features=f_)
+                        self.g_evidence[d] = {
+                            "via": (nid, rel),
+                            "name": feats.get("name", ""),
+                            "type": feats.get("node_type", ""),
+                        }
+                    r_ = self.gfunc.list_relations(d)
+                    f_ = self.gfunc.list_features(d)
+                    node = Node(
+                        id=d,
+                        name=feats.get("name", ""),
+                        node_type=self.g_evidence[d].get("type", feats.get("node_type", "")),
+                        relations=r_,
+                        features=f_,
+                    )
                     st.setdefault("retrieved_nodes", []).append(node)
                 relu, featu= set(), set()
                 for d in results[:3]:
@@ -609,9 +634,20 @@ class GraphAgent:
             # ① 把 Union 里的每个节点装饰为 "[id|type] relations=[…]"
             union_lines = []
             for uid in union_results:
-                utype = self.g_evidence.get(uid, {}).get("type", "")
+                udata = self.gfunc.graph_index.get(uid, {})
+                feats = udata.get("features", {})
+                utype = (
+                    self.g_evidence.get(uid, {}).get("type", "")
+                    or feats.get("node_type", "")
+                )
+                uname = (
+                    self.g_evidence.get(uid, {}).get("name", "")
+                    or feats.get("name", "")
+                )
                 urels = ", ".join(self.gfunc.list_relations(uid))
-                union_lines.append(f"[{uid}|{utype}] relations=[{urels}]")
+                union_lines.append(
+                    f"[{uid}|{utype}] relations=[{urels}] features=[name\uff1a{uname}, node_type\uff1a{utype}]"
+                )
 
             obs_text = (
                 f"Hop results via rel={rel} (reverse={rev}):\n"
