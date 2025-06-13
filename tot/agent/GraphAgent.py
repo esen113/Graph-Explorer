@@ -55,6 +55,7 @@ _ERROR_MESSAGES = {
     "value_missing": "value_missing: The requested feature is missing.",
     "invalid_node_type":"invalid node type for that relation.",
     "no_such_neighbor":"no neighbor found for that relation from the node",
+    "rel_unknown": "rel_unknown: The relation is undefined in the whole graph.",
     # 自定义
     "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed":
         "You must pick exactly ONE source node (the most relevant) for Hop.",
@@ -229,6 +230,16 @@ class GraphAgent:
             "Pharmacologic Class-includes-Compound": ("Pharmacologic Class", "Compound"),
         }
 
+        # -------- NEW ★ build a global whitelist of relations --------
+        self.allowed_relations: Set[str] = set()
+        # (a) 正向约束表里的每条关系
+        for rel_set in self.type_constraints.values():
+            self.allowed_relations.update(rel_set)
+        # (b) reverse_map 的所有键（本身也是关系名）
+        self.allowed_relations.update(self.reverse_map.keys())
+        #  (如有其它方式存储罕见关系，可在此补充遍历 self.graph)
+        # -----------------------------------------------------------------
+
     # ======★ 状态初始化与重置 ★======
     def _init_state(self):
         """Initialize all mutable runtime fields."""
@@ -360,6 +371,9 @@ class GraphAgent:
         Then also check neighbor existence, ban-edges, etc.
         Return (ok, error_code or "")
         """
+        # 0) relation must exist in the graph-level whitelist
+        if rel not in self.allowed_relations:
+            return (False, "rel_unknown")
         # 1) ban?
         if (node_id, rel) in self.ban_edges:
             return (False, "rel_banned")
