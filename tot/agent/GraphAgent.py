@@ -555,11 +555,21 @@ class GraphAgent:
                 if len(union_results)>0:
                     st["allow_multi_src"] = True
 
+            # ---------- NEW BEGIN ----------
+            # ① 把 Union 里的每个节点装饰为 "[id|type] relations=[…]"
+            union_lines = []
+            for uid in union_results:
+                utype = self.g_evidence.get(uid, {}).get("type", "")
+                urels = ", ".join(self.gfunc.list_relations(uid))
+                union_lines.append(f"[{uid}|{utype}] relations=[{urels}]")
+
             obs_text = (
                 f"Hop results via rel={rel} (reverse={rev}):\n"
                 + "\n".join(detail_lines)
-                + f"\nUnion: {list(union_results)}"
+                + "\nUnion:\n"
+                + "\n".join(union_lines)
             )
+            # ---------- NEW END ----------
             return (obs_text, False, None, len(union_results))
 
         if fn=="NodeFeature":
