@@ -477,8 +477,8 @@ class GraphAgent:
 
             pairs = self.retriever.search_and_filter(
                 kw,
-                k=MAX_K,
-                min_score=MIN_SIM
+                k=3,
+                min_score=0.50
             )[:4]
             if not pairs:
                 return (self._error("not_found"), False, None, 0)
