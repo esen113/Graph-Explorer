@@ -65,9 +65,20 @@ _ERROR_MESSAGES = {
         "multi-source hop requires all src nodes to share the same node_type"
 }
 
-def _norm(s: str) -> str:
-    """忽略大小写和多余空格的匹配"""
-    return "" if s is None else re.sub(r"\s+", " ", s.lower().strip())
+def _norm(s: Any) -> str:
+    """
+    把输入统一成『小写、单空格分隔』的纯字符串。
+    - None   → ""
+    - list/tuple → 先 join 成空格分隔
+    - 其它类型 → 直接 str() 后处理
+    """
+    if s is None:
+        return ""
+    # 如果传进来是 list / tuple，先拼成一个字符串
+    if isinstance(s, (list, tuple)):
+        s = " ".join(map(str, s))
+    # 再做大小写归一 + 去多余空格
+    return re.sub(r"\s+", " ", str(s).lower().strip())
 
 def EM(a: str, b: str) -> bool:
     """Exact Match(忽略大小写和多余空格)"""
