@@ -30,7 +30,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 from langchain.chat_models import ChatOpenAI
 from langchain.schema import HumanMessage, SystemMessage
 from langchain.prompts import ChatPromptTemplate
