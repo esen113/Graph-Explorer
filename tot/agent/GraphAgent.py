@@ -612,6 +612,18 @@ class GraphAgent:
             for (nid, reason) in bad_ids:
                 detail_lines.append(f"✖ from {nid} → {reason}")
 
+            # ---------- NEW stuck logic ----------
+            curr_action  = action
+            last_action  = st.get("last_action")
+            same_action  = (curr_action == last_action)
+
+            same_union   = (set(union_results) == set(st.get("last_union", [])))
+
+            st["stuck"]  = same_action and same_union
+            st["last_action"] = curr_action
+            st["last_union"]  = list(union_results)
+            # -------------------------------------
+
             # 若全部失败 / union 为空 => 第一行就返回 ERROR
             # ---------- NEW ★ 覆盖逻辑 ----------
             if len(ok_ids) == 0 or len(union_results) == 0:
