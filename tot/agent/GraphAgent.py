@@ -113,10 +113,10 @@ class SearchNode:
 @dataclass
 class Node:
     id: str
-    name: str = ""
-    node_type: str
-    relations: List[str]
-    features: List[str]
+    node_type: str = ""               # ← 新增默认值
+    name: str = ""                    # ← 已有默认值
+    relations: List[str] = field(default_factory=list)
+    features:  List[str] = field(default_factory=list)
 
 
 class GraphAgent:
