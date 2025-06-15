@@ -29,7 +29,12 @@ not a concrete biomedical concept.
 Rules:
 1. Return unique *singular* forms (no plurals, no duplicates).
 2. Do NOT include the same word in different inflections.
-3. Output MUST be a pure JSON array of strings, nothing else.
+3. The array MUST contain at least 2 items; if unsure, make a best guess.
+4. Output MUST be a pure JSON array of strings, nothing else.
+
+Examples:
+Q: "What drugs treat fever?"
+A: ["drug", "fever"]
 """.strip()
 
     user_prompt = f'Question: "{question}"'
