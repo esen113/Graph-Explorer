@@ -40,8 +40,7 @@ Rules:
         messages=[
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
-        ],
-        response_format={"type": "json_object"}
+        ]
     )
     return json.loads(rsp.choices[0].message.content)
 
