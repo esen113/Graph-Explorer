@@ -49,6 +49,10 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     if not paths:
         raise RuntimeError("No valid type-path found")
 
+    # --- Ensure the first node type belongs to one of the entity types ---
+    anchor_types = set(_only_types(ents.values()))
+    paths = [p for p in paths if p["types"][0] in anchor_types]
+
     # —— 4. 打包全部结果 —— #
     results: List[PlannerResult] = []
     for p in paths:
