@@ -91,7 +91,8 @@ def enumerate_type_paths(start_types: List[str],
                          max_hops: int = 10):
     """
     Return all simple paths that cover every type in start_types ∪ end_types,
-    together with the edge predicates.
+    together with the edge predicates. Paths whose first and last types are not
+    from this set are discarded.
 
     输出示例:
     {
@@ -117,6 +118,8 @@ def enumerate_type_paths(start_types: List[str],
             continue
 
         if required.issubset(path):
+            if path[0] not in required or path[-1] not in required:
+                continue
             key = tuple(path)
             if key not in seen_paths:      # 去重
                 seen_paths.add(key)
