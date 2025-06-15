@@ -29,6 +29,12 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     for tok in label.get("entities", []):
         if tok.title() in NODE_TYPES and tok.title() not in kw_types:
             kw_types.append(tok.title())
+    # ★★★ 把实体对应的 node-type 也补进 kw_types ★★★
+    entity_types = [t.title() for t in _only_types(ents.values())]
+    for t in entity_types:
+        if t not in kw_types:
+            kw_types.append(t)
+    # -----------------------------------------------------------------
     # -----------------------------------------------
 
     # —— 2. 起点策略 —— #
