@@ -45,7 +45,12 @@ def plan(question: str, retriever) -> List[PlannerResult]:
         start_types = []
 
     # —— 3. 路径列举 —— #
-    paths = enumerate_type_paths(start_types, kw_types)
+    hop_cap = len(kw_types) + 2              # 也可以改成 +1
+    paths = enumerate_type_paths(start_types,
+                                 kw_types,
+                                 max_hops=hop_cap)
+    if not paths:
+        paths = enumerate_type_paths(start_types, kw_types)   # max_hops=10 默认值
     if not paths:
         raise RuntimeError("No valid type-path found")
 
