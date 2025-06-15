@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Tuple, Any
 
 from .keyword_extractor import extract_keywords_llm
-from .type_classifier import classify_keywords_simple
+from .type_classifier import classify_keywords_simple, NODE_TYPES
 from .entity_resolver import resolve_entities_llm
 from .path_finder import enumerate_type_paths
 
@@ -26,7 +26,12 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     kws      = extract_keywords_llm(question)
     label    = classify_keywords_simple(kws)
     ents     = resolve_entities_llm(label.get("entities", []), retriever)
+    # ---------- 收集“所有出现过的 node-type” ----------
     kw_types = [t.title() for t in label.get("types", [])]
+    for tok in label.get("entities", []):
+        if tok.title() in NODE_TYPES and tok.title() not in kw_types:
+            kw_types.append(tok.title())
+    # -----------------------------------------------
 
     # —— 2. 起点策略 —— #
     unique_types = list(dict.fromkeys(_only_types(list(ents.values()))))
