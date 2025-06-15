@@ -93,9 +93,13 @@ def resolve_entities_llm(entity_tokens: List[str],
     # 2) build prompt
     messages = [
         {"role": "system",
-         "content": ("You are a biomedical KG assistant. "
-                     "Return ONLY a JSON object mapping each token to *one* node type. "
-                     "If no candidate is relevant, map it to \"UNKNOWN\" instead.")},
+         "content": (
+             "You are a biomedical KG assistant.\n"
+             "\u26a0\ufe0f  DO NOT alter, split, or create new keys.\n"
+             "\u26a0\ufe0f  Each key MUST be identical to the quoted token.\n"
+             "Return ONLY a JSON object mapping each token to *one* node type. "
+             "If no candidate is relevant, map it to \"UNKNOWN\"."
+         )},
         {"role": "user",
          "content": ("Node-type list: " + ", ".join(NODE_TYPES)
                      + "\n\nBelow are candidate nodes:\n\n"
@@ -113,5 +117,7 @@ def resolve_entities_llm(entity_tokens: List[str],
           response_format={"type": "json_object"}  # 强制输出 JSON
     )
     raw = _safe_json(rsp.choices[0].message.content)
-    # 过滤掉 UNKNOWN
-    return {tok: typ for tok, typ in raw.items() if typ != "UNKNOWN"}
+    # 过滤 & 对齐：只保留原 token
+    return {tok: raw.get(tok, "UNKNOWN")
+            for tok in entity_tokens
+            if raw.get(tok, "UNKNOWN") != "UNKNOWN"}
