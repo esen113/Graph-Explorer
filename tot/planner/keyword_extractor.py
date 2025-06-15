@@ -2,11 +2,11 @@
 """Extracts raw keywords from HL question via LLM"""
 # ------------------------------------------------
 import json
-import openai
 import os
 from typing import List
+from openai import OpenAI
 
-openai.api_key = os.getenv("OPENAI_API_KEY", "sk-...")  # replace or export
+client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""))
 
 
 def _get_model(llm_version: str | None) -> str:
@@ -34,13 +34,14 @@ Rules:
 
     user_prompt = f'Question: "{question}"'
 
-    rsp = openai.ChatCompletion.create(
+    rsp = client.chat.completions.create(
         model=_get_model(llm_version),
         temperature=0,
         messages=[
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
         ],
+        response_format={"type": "json_object"}
     )
     return json.loads(rsp.choices[0].message.content)
 
