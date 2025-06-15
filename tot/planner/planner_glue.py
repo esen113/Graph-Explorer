@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """High level planner glue utilities — v2 (multi-path)"""
 # ------------------------------------------------
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Tuple, Any
 
 from .keyword_extractor import extract_keywords_llm
@@ -13,6 +13,7 @@ from .path_finder import enumerate_type_paths
 @dataclass
 class PlannerResult:
     triples: List[Tuple[str, str, str]]
+    entity_bind: dict[str, List[str]] = field(default_factory=dict)
 
 
 def _only_types(values: List[Any]) -> List[str]:
@@ -59,11 +60,19 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     paths = [p for p in paths if p["types"][0] in anchor_types]
 
     # —— 4. 打包全部结果 —— #
+    # ① 生成 type → 多个实体名 的映射
+    bind: dict[str, List[str]] = {}
+    for name, typ in ents.items():          # ents 如 {'cranial nerve II':'Anatomy', ...}
+        bind.setdefault(typ, []).append(name)
+
+    # ② 把 triples 和 entity_bind 一起写入结果
     results: List[PlannerResult] = []
     for p in paths:
-        triples = p["triples"]
         results.append(
-            PlannerResult(triples=triples)
+            PlannerResult(
+                triples=p["triples"],
+                entity_bind=bind
+            )
         )
     return results
 
@@ -76,5 +85,10 @@ if __name__ == "__main__":
                     self.type = t
             return N("Gene")               # 所有实体都是 Gene
 
-    for r in plan("TP53, KRAS 相关通路", DummyRetriever()):
-        print(r.triples)
+    plans = plan("TP53, KRAS 相关通路", DummyRetriever())
+    for pr in plans:
+        for s, r, t in pr.triples:
+            def show(node_type):
+                names = pr.entity_bind.get(node_type, [])
+                return f"{node_type}({'|'.join(names)})" if names else node_type
+            print(show(s), r, show(t))
