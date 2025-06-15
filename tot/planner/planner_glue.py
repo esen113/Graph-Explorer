@@ -2,7 +2,7 @@
 """High level planner glue utilities — v2 (multi-path)"""
 # ------------------------------------------------
 from dataclasses import dataclass
-from typing import Dict, List, Tuple, Any
+from typing import List, Tuple, Any
 
 from .keyword_extractor import extract_keywords_llm
 from .type_classifier import classify_keywords_simple, NODE_TYPES
@@ -12,9 +12,7 @@ from .path_finder import enumerate_type_paths
 
 @dataclass
 class PlannerResult:
-    entities: Dict[str, Any]
-    type_path: List[str]
-    stages: List[Tuple[str, str]]
+    triples: List[Tuple[str, str, str]]
 
 
 def _only_types(values: List[Any]) -> List[str]:
@@ -48,14 +46,9 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     # —— 4. 打包全部结果 —— #
     results: List[PlannerResult] = []
     for p in paths:
-        # enumerate_type_paths() 返回字典 or 纯列表，两种都兼容
-        type_seq = p["types"] if isinstance(p, dict) else p
+        triples = p["triples"]
         results.append(
-            PlannerResult(
-                entities=ents,
-                type_path=type_seq,
-                stages=list(zip(type_seq[:-1], type_seq[1:])),
-            )
+            PlannerResult(triples=triples)
         )
     return results
 
@@ -69,4 +62,4 @@ if __name__ == "__main__":
             return N("Gene")               # 所有实体都是 Gene
 
     for r in plan("TP53, KRAS 相关通路", DummyRetriever()):
-        print(r.type_path)
+        print(r.triples)
