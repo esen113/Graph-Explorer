@@ -135,7 +135,9 @@ def enumerate_type_paths(start_types: List[str],
             continue                        # 已满足要求，不再向下扩展
 
         for nxt in adj.get(path[-1], []):
-            if nxt not in path:             # simple path
+            # 允许同类型相邻 (Gene→Gene, Compound→Compound…),
+            # 但仍禁止回到更早出现过的节点，避免死循环
+            if nxt not in path or nxt == path[-1]:
                 queue.append(path + [nxt])
 
     return results
