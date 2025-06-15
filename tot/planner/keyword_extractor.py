@@ -33,8 +33,8 @@ Rules:
 4. Output MUST be a pure JSON array of strings, nothing else.
 
 Examples:
-Q: "What drugs treat fever?"
-A: ["drug", "fever"]
+Q: "What compounds treat fever?"
+A: ["Compound", "fever"]
 """.strip()
 
     user_prompt = f'Question: "{question}"'
