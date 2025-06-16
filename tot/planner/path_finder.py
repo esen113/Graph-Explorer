@@ -88,11 +88,13 @@ for _, (src, dst) in reverse_map.items():
 
 def enumerate_type_paths(start_types: List[str],
                          end_types: List[str],
-                         max_hops: int = 10):
+                         max_hops: int = 10,
+                         allow_same_type_hop: bool = False):
     """
     Return all simple paths that cover every type in start_types ∪ end_types,
     together with the edge predicates. Paths whose first and last types are not
-    from this set are discarded.
+    from this set are discarded. When ``allow_same_type_hop`` is ``True``,
+    consecutive nodes of the same type are allowed.
 
     输出示例:
     {
@@ -135,9 +137,9 @@ def enumerate_type_paths(start_types: List[str],
             continue                        # 已满足要求，不再向下扩展
 
         for nxt in adj.get(path[-1], []):
-            # 允许同类型相邻 (Gene→Gene, Compound→Compound…),
-            # 但仍禁止回到更早出现过的节点，避免死循环
-            if nxt not in path or nxt == path[-1]:
+            # 若 allow_same_type_hop=False，禁止同型跳边；
+            # 否则可相邻但仍不能回到更早的节点，避免死循环
+            if nxt not in path or (allow_same_type_hop and nxt == path[-1]):
                 queue.append(path + [nxt])
 
     return results

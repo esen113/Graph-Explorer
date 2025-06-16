@@ -38,6 +38,13 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     # -----------------------------------------------------------------
     # -----------------------------------------------
 
+    # 是否为“同型双实体”场景
+    same_type_pair = (
+        len(kw_types) == 1
+        and len(entity_types) == 1
+        and len(ents) == 2
+    )
+
     # —— 2. 起点策略 —— #
     unique_types = list(dict.fromkeys(_only_types(list(ents.values()))))
     if len(unique_types) == 1:            # 同类型多实体 → 保留该类型作起点
@@ -47,9 +54,11 @@ def plan(question: str, retriever) -> List[PlannerResult]:
 
     # —— 3. 路径列举 —— #
     hop_cap = len(kw_types) + 2              # 也可以改成 +1
-    paths = enumerate_type_paths(start_types,
-                                 kw_types,
-                                 max_hops=hop_cap)
+    paths = enumerate_type_paths(
+                start_types,
+                kw_types,
+                max_hops=hop_cap,
+                allow_same_type_hop=same_type_pair)
     if not paths:
         paths = enumerate_type_paths(start_types, kw_types)   # max_hops=10 默认值
     if not paths:
@@ -86,9 +95,10 @@ if __name__ == "__main__":
             return N("Gene")               # 所有实体都是 Gene
 
     plans = plan("TP53, KRAS 相关通路", DummyRetriever())
+    def show(ntype: str, bind: dict[str, List[str]]):
+        names = bind.get(ntype, [])
+        return f"{ntype}({'|'.join(names)})" if names else ntype
+
     for pr in plans:
         for s, r, t in pr.triples:
-            def show(node_type):
-                names = pr.entity_bind.get(node_type, [])
-                return f"{node_type}({'|'.join(names)})" if names else node_type
-            print(show(s), r, show(t))
+            print(show(s, pr.entity_bind), r, show(t, pr.entity_bind))
