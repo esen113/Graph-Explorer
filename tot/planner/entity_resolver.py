@@ -69,6 +69,8 @@ def _gather(retriever: Any, token: str, k: int = 3) -> List[str]:
         if score is None or score < MIN_SCORE or not node:
             continue
         name  = node.get("name") if isinstance(node, dict) else getattr(node, "name", "")
+        if not name and isinstance(node, dict):
+            name = node.get("id", "")
         ntype = node.get("type") if isinstance(node, dict) else getattr(node, "type", "")
         lines.append(f"name={name} | type={ntype} | score={score:.2f}")
     return lines

@@ -163,6 +163,16 @@ class Retriever:
         node = dict(node)                  # copy to avoid mutating graph
         node["id"] = nid                   # ensure id field
         node["type"] = ntype               # ensure type field
+
+        # --- fill missing name field for downstream consumers ---
+        if "name" not in node or not node["name"]:
+            if isinstance(node.get("features"), dict):
+                node["name"] = node["features"].get("name", "")
+            node["name"] = node.get("name") \
+                           or node.get("preferred_name", "") \
+                           or (node.get("synonyms") or [""])[0] \
+                           or nid
+
         return node
 
 
