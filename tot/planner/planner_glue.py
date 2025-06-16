@@ -7,7 +7,7 @@ from typing import List, Tuple, Any
 from .keyword_extractor import extract_keywords_llm
 from .type_classifier import classify_keywords_simple, NODE_TYPES
 from .entity_resolver import resolve_entities_llm
-from .path_finder import enumerate_type_paths
+from .path_finder import enumerate_type_paths, reverse_map
 
 
 @dataclass
@@ -38,12 +38,15 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     # -----------------------------------------------------------------
     # -----------------------------------------------
 
-    # 是否为“同型双实体”场景
-    same_type_pair = (
-        len(kw_types) == 1
-        and len(entity_types) == 1
-        and len(ents) == 2
+    # 判断“同型双关键词”是否放行同型 hop
+    only_two_keywords  = len(kws) == 2
+    same_node_type     = len(set(entity_types or kw_types)) == 1
+    t                  = (entity_types or kw_types)[0] if (entity_types or kw_types) else None
+    self_edge_exists   = any(
+        edge for edge, (src, dst) in reverse_map.items()
+        if src == dst == t
     )
+    allow_same_type_hop = only_two_keywords and same_node_type and self_edge_exists
 
     # —— 2. 起点策略 —— #
     unique_types = list(dict.fromkeys(_only_types(list(ents.values()))))
@@ -58,9 +61,9 @@ def plan(question: str, retriever) -> List[PlannerResult]:
                 start_types,
                 kw_types,
                 max_hops=hop_cap,
-                allow_same_type_hop=same_type_pair)
+                allow_same_type_hop=allow_same_type_hop)
     if not paths:
-        paths = enumerate_type_paths(start_types, kw_types)   # max_hops=10 默认值
+        paths = enumerate_type_paths(start_types, kw_types, allow_same_type_hop=allow_same_type_hop)   # max_hops=10 默认值
     if not paths:
         raise RuntimeError("No valid type-path found")
 
