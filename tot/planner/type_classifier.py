@@ -27,21 +27,34 @@ def _get_model(llm_version: str | None) -> str:
 
 def _call_llm(keywords: List[str], llm_version: str | None = None) -> Dict[str, List[str]]:
     """Return the raw classification result from the LLM."""
+    N = len(keywords)
+
+    # few-shot example to show desired output
+    few_shot = """
+
+Example >>
+keywords: ["liver", "Anatomies", "TP53"]
+assistant: {"types":["Anatomy"],"entities":["liver","TP53"]}
+""".strip()
+
     sys_prompt = "You are a biomedical KG assistant."
     user_prompt = f"""
-Node-type list (11 canonical forms, treat their plural or lower-case variants as the SAME type):
+Node-type list (11 canonical forms; plural / lower-case counts as SAME):
 {NODE_TYPES}
 
-Keywords extracted:
+**{N} keywords** extracted:
 {keywords}
 
-Task:
-Return a JSON object with two **non-overlapping** arrays:
-  \"types\":    unique keywords whose lemma matches one of the node-types (case- and plural-insensitive).
-  \"entities\": the remaining keywords only.
-Do NOT place any keyword in both arrays.
-Do NOT explain anything, output JSON only.
-"""
+Task
+  • Put each keyword either in "types" (if it IS one of the 11 node-types)
+    or in "entities" (otherwise).
+  • The two arrays must be non-overlapping **and cover all {N} keywords**:
+        len(types) + len(entities) == {N}
+
+Output JSON **only**, no extra commentary.
+
+{few_shot}
+""".strip()
     rsp = client.chat.completions.create(
         model=_get_model(llm_version),
         temperature=0,
