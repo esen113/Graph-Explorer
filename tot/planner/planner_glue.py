@@ -24,7 +24,11 @@ def plan(question: str, retriever) -> List[PlannerResult]:
     # —— 1. 预处理 —— #
     kws      = extract_keywords_llm(question)
     label    = classify_keywords_simple(kws)
-    ents     = resolve_entities_llm(label.get("entities", []), retriever)
+    ents     = resolve_entities_llm(
+        label.get("entities", []),
+        retriever,
+        question
+    )
     # ---------- 收集“所有出现过的 node-type” ----------
     kw_types = [t.title() for t in label.get("types", [])]
     for tok in label.get("entities", []):
