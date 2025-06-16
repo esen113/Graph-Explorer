@@ -74,50 +74,50 @@ def _gather(retriever: Any, token: str, k: int = 3) -> List[str]:
     return lines
 
 
+# ---------- LLM helper ----------------------------------------------
+def _ask_single(token: str,
+                retriever,
+                top_k: int,
+                client,
+                model: str = "gpt-3.5-turbo") -> str:
+    """
+    仅对 *一个* token 询问 LLM，返回 11 类 node-type 里的一种，
+    若判断不了则返回 "UNKNOWN"
+    """
+    cand_lines = _gather(retriever, token, k=top_k)
+    user_prompt = (
+        f'Token: "{token}"\n'
+        + (os.linesep.join(cand_lines) or "(no candidates)") +
+        f'\n\nReturn ONLY one of: {", ".join(NODE_TYPES)}'
+    )
+
+    rsp = client.chat.completions.create(
+        model=model,
+        temperature=0,
+        messages=[
+            {"role": "system",
+             "content": "You are a biomedical KG assistant. Output JSON mapping *exactly this token* to one node-type."},
+            {"role": "user", "content": user_prompt}
+        ],
+        response_format={"type": "json_object"}
+    )
+    return _safe_json(rsp.choices[0].message.content).get(token, "UNKNOWN")
+
+
 # ---------- public API ---------------------------------------------
 def resolve_entities_llm(entity_tokens: List[str],
                          retriever,
                          top_k: int = 3,
                          model: str = "gpt-3.5-turbo") -> Dict[str, str]:
     """
-    让 LLM 在候选中为每个 token 选择 11 种 node-type 之一。
-    返回 {'Paresis': 'Symptom', ...}
+    对 tokens 逐个调用 _ask_single，保证每个 token 都有结果。
     """
-    # 1) collect candidate summaries
-    prompt_lines: List[str] = []
-    for tok in entity_tokens:
-        prompt_lines.append(f'Token: "{tok}"')
-        cands = _gather(retriever, tok, k=top_k)
-        prompt_lines += [f"  {i+1}. {c}" for i, c in enumerate(cands)] or ["  (no candidates)"]
-
-    # 2) build prompt
-    messages = [
-        {"role": "system",
-         "content": (
-             "You are a biomedical KG assistant.\n"
-             "\u26a0\ufe0f  DO NOT alter, split, or create new keys.\n"
-             "\u26a0\ufe0f  Each key MUST be identical to the quoted token.\n"
-             "Return ONLY a JSON object mapping each token to *one* node type. "
-             "If no candidate is relevant, map it to \"UNKNOWN\"."
-         )},
-        {"role": "user",
-         "content": ("Node-type list: " + ", ".join(NODE_TYPES)
-                     + "\n\nBelow are candidate nodes:\n\n"
-                     + "\n".join(prompt_lines))}
-    ]
-
-    # 3) call OpenAI
     from openai import OpenAI
     client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""))
 
-    rsp = client.chat.completions.create(
-          model=model,
-          messages=messages,
-          temperature=0,
-          response_format={"type": "json_object"}  # 强制输出 JSON
-    )
-    raw = _safe_json(rsp.choices[0].message.content)
-    # 过滤 & 对齐：只保留原 token
-    return {tok: raw.get(tok, "UNKNOWN")
-            for tok in entity_tokens
-            if raw.get(tok, "UNKNOWN") != "UNKNOWN"}
+    result = {}
+    for tok in entity_tokens:
+        typ = _ask_single(tok, retriever, top_k, client, model)
+        if typ != "UNKNOWN":
+            result[tok] = typ
+    return result
