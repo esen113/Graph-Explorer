@@ -78,6 +78,7 @@ def _gather(retriever: Any, token: str, k: int = 3) -> List[str]:
 
 # ---------- LLM helper ----------------------------------------------
 def _ask_single(token: str,
+                question: str,
                 retriever,
                 top_k: int,
                 client,
@@ -88,9 +89,11 @@ def _ask_single(token: str,
     """
     cand_lines = _gather(retriever, token, k=top_k)
     user_prompt = (
+        f'Question: "{question}"\n'
         f'Token: "{token}"\n'
         + (os.linesep.join(cand_lines) or "(no candidates)") +
-        f'\n\nReturn ONLY one of: {", ".join(NODE_TYPES)}'
+        f'\n\nReturn a JSON object mapping THIS token to ONE of: '
+        f'{", ".join(NODE_TYPES)}'
     )
 
     rsp = client.chat.completions.create(
@@ -98,7 +101,11 @@ def _ask_single(token: str,
         temperature=0,
         messages=[
             {"role": "system",
-             "content": "You are a biomedical KG assistant. Output JSON mapping *exactly this token* to one node-type."},
+             "content": (
+                 "You are a biomedical KG assistant. "
+                 "Given the **question context**, decide which node-type the token belongs to. "
+                 "Return JSON with the token as key and one node-type as value."
+             )},
             {"role": "user", "content": user_prompt}
         ],
         response_format={"type": "json_object"}
@@ -109,6 +116,7 @@ def _ask_single(token: str,
 # ---------- public API ---------------------------------------------
 def resolve_entities_llm(entity_tokens: List[str],
                          retriever,
+                         question: str,
                          top_k: int = 3,
                          model: str = "gpt-3.5-turbo") -> Dict[str, str]:
     """
@@ -119,7 +127,7 @@ def resolve_entities_llm(entity_tokens: List[str],
 
     result = {}
     for tok in entity_tokens:
-        typ = _ask_single(tok, retriever, top_k, client, model)
+        typ = _ask_single(tok, question, retriever, top_k, client, model)
         if typ != "UNKNOWN":
             result[tok] = typ
     return result
