@@ -20,7 +20,10 @@ def _only_types(values: List[Any]) -> List[str]:
     return [v[0] if isinstance(v, tuple) else v for v in values]
 
 
-def plan(question: str, retriever) -> List[PlannerResult]:
+def plan(question: str,
+         retriever,
+         return_entities: bool = False
+         ) -> List[PlannerResult] | tuple[List[PlannerResult], dict]:
     # —— 1. 预处理 —— #
     kws      = extract_keywords_llm(question)
     label    = classify_keywords_simple(kws)
@@ -90,7 +93,7 @@ def plan(question: str, retriever) -> List[PlannerResult]:
                 entity_bind=bind
             )
         )
-    return results
+    return (results, ents) if return_entities else results
 
 
 if __name__ == "__main__":

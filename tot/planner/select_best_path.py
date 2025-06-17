@@ -47,13 +47,15 @@ def path2text(pr: PlannerResult, idx: int) -> str:
     return f"{idx}. {triples}"
 
 
-def build_prompt(batch: List[PlannerResult], question: str) -> str:
+def build_prompt(batch: List[PlannerResult], question: str, entity_summary: str = "") -> str:
     """Assemble the prompt for the LLM."""
     header = textwrap.dedent(
         f"""
         {AGENT_CONTEXT}
 
         Question: {question}
+
+        {entity_summary}
 
         Below are {len(batch)} candidate reasoning paths (indexed 1-{len(batch)}).
         Choose the SINGLE path id that is **most likely** to answer the question.
@@ -84,22 +86,29 @@ def ask_llm(prompt: str) -> int:
 # ============ 3. Main Process ============ #
 def pick_best_path(question: str, retriever) -> PlannerResult:
     """Call ``plan`` and select the best path via LLM voting."""
-    all_paths: List[PlannerResult] = plan(question, retriever)
+    all_paths, ents = plan(question, retriever, return_entities=True)
     if not all_paths:
         raise RuntimeError("PlannerGlue returned no paths")
+
+    if ents:
+        entity_summary = "Entity mapping detected: " + ", ".join(
+            f"{k} → {v}" for k, v in ents.items()
+        )
+    else:
+        entity_summary = "(No entity resolved)"
 
     batches = split_batches(all_paths, MAX_PER_BATCH)
 
     winners: List[PlannerResult] = []
     for b_idx, batch in enumerate(batches, 1):
-        prompt = build_prompt(batch, question)
+        prompt = build_prompt(batch, question, entity_summary)
         best_id = ask_llm(prompt)
         assert 1 <= best_id <= len(batch), "best_id out of range"
         winners.append(batch[best_id - 1])
         print(f"✔ Batch {b_idx}: LLM chose path #{best_id}")
 
     if FINAL_PLAYOFF and len(winners) > 1:
-        final_prompt = build_prompt(winners, question)
+        final_prompt = build_prompt(winners, question, entity_summary)
         best_idx = ask_llm(final_prompt)
         print(f"🏆 Play-off selected final path #{best_idx}")
         return winners[best_idx - 1]
