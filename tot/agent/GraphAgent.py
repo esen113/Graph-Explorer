@@ -34,6 +34,7 @@ from dataclasses import dataclass,field
 from langchain.chat_models import ChatOpenAI
 from langchain.schema import HumanMessage, SystemMessage
 from langchain.prompts import ChatPromptTemplate
+from tot.planner.select_best_path import pick_best_path
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,11 @@ class GraphAgent:
             use_gpu         = args.faiss_gpu
         )
 
+        # optional planner hint
+        self.use_planner_hint = getattr(args, "use_planner_hint", False)
+        self.best_path_hint: List[tuple] = []
+        self.entity_hint: Dict[str, str] = {}
+
         # root_state_tpl 初始化：加上 allow_multi_src=False
         self.root_state_tpl = {
             "retrieved":{},
@@ -266,6 +272,8 @@ class GraphAgent:
         self.finished = False
         self.answer = ""
         self.best_path = ""
+        self.best_path_hint = []
+        self.entity_hint = {}
         self.stopped = False
         self.root: SearchNode = None
 
@@ -339,7 +347,25 @@ class GraphAgent:
         ).to_messages()
         base_text= msgs[-1].content if msgs else ""
 
-        return ev_header + q_line + base_text
+        # ---------- Suggested-Path ----------
+        if self.best_path_hint:
+            path_str = " | ".join(
+                f"({s},{r},{t})" for s, r, t in self.best_path_hint
+            )
+            hint_block = f"Suggested-Path (planner vote):\n{path_str}\n\n"
+        else:
+            hint_block = ""
+
+        # ---------- Entity-Mapping ----------
+        if self.entity_hint:
+            ent_lines = [f"{k} → {v}" for k, v in self.entity_hint.items()]
+            ent_block = (
+                "Entity-Mapping (resolver):\n" + ", ".join(ent_lines) + "\n\n"
+            )
+        else:
+            ent_block = ""
+
+        return hint_block + ent_block + ev_header + q_line + base_text
 
     def _prompt(self, scratch:str, phase:str) -> str:
         text = self._render_prompt(scratch)
@@ -823,6 +849,18 @@ class GraphAgent:
 
         self.question= question
         self.key= answer
+
+        if self.use_planner_hint:
+            try:
+                best_pr, ents_map = pick_best_path(
+                    question,
+                    self.retriever,
+                    return_entities=True
+                )
+                self.best_path_hint = best_pr.triples
+                self.entity_hint = ents_map
+            except Exception as e:
+                logger.warning("Planner hint failed: %s", e)
 
         # root
         root_st= copy.deepcopy(self.root_state_tpl)

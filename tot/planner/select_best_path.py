@@ -84,7 +84,12 @@ def ask_llm(prompt: str) -> int:
 
 
 # ============ 3. Main Process ============ #
-def pick_best_path(question: str, retriever) -> PlannerResult:
+def pick_best_path(
+    question: str,
+    retriever,
+    *,
+    return_entities: bool = False,
+) -> PlannerResult | tuple[PlannerResult, dict]:
     """Call ``plan`` and select the best path via LLM voting."""
     all_paths, ents = plan(question, retriever, return_entities=True)
     if not all_paths:
@@ -111,9 +116,13 @@ def pick_best_path(question: str, retriever) -> PlannerResult:
         final_prompt = build_prompt(winners, question, entity_summary)
         best_idx = ask_llm(final_prompt)
         print(f"🏆 Play-off selected final path #{best_idx}")
-        return winners[best_idx - 1]
+        best = winners[best_idx - 1]
+    else:
+        best = winners[0]
 
-    return winners[0]
+    if return_entities:
+        return best, ents
+    return best
 
 
 # ---------------- demo ----------------
