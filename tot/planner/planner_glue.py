@@ -31,45 +31,44 @@ def plan(
     question: str, retriever, return_entities: bool = False
 ) -> List[PlannerResult] | tuple[List[PlannerResult], dict]:
     # —— 1. 预处理 —— #
-    kws = extract_keywords_llm(question)
+    kws   = extract_keywords_llm(question)
     label = classify_keywords_simple(kws)
-    ents = resolve_entities_llm(label.get("entities", []), retriever, question)
-    # ---------- 收集“所有出现过的 node-type” ----------
-    kw_types = [t.title() for t in label.get("types", [])]
-    _extend_unique(kw_types, [tok.title() for tok in label.get("entities", []) if tok.title() in NODE_TYPES])
-    # ★★★ 把实体对应的 node-type 也补进 kw_types ★★★
-    entity_types = [t.title() for t in _only_types(ents.values())]
-    _extend_unique(kw_types, entity_types)
-    # -----------------------------------------------------------------
-    # -----------------------------------------------
+    ents  = resolve_entities_llm(label.get("entities", []), question, retriever)
+
+    entity_types  = list(dict.fromkeys(_only_types(ents.values())))
+    concept_types = [t.title() for t in label.get("types", [])]
+    kw_types = list(dict.fromkeys(concept_types + entity_types))
 
     # 判断“同型双关键词”是否放行同型 hop
     only_two_keywords = len(kws) == 2
     same_node_type = len(set(entity_types or kw_types)) == 1
     t = (entity_types or kw_types)[0] if (entity_types or kw_types) else None
-    self_edge_exists = any(edge for edge, (src, dst) in reverse_map.items() if src == dst == t)
+    self_edge_exists = any(
+        edge for edge, (src, dst) in reverse_map.items() if src == dst == t
+    )
     allow_same_type_hop = only_two_keywords and same_node_type and self_edge_exists
 
-    # —— 2. 起点策略 —— #
-    unique_types = list(dict.fromkeys(_only_types(list(ents.values()))))
-    if len(unique_types) == 1:  # 同类型多实体 → 保留该类型作起点
-        start_types = unique_types
-    else:  # 异类型 → 不设起点
+    # —— 2. 决定 start_types & 匹配模式 —— #
+    if len(entity_types) == 1:
+        start_types = entity_types
+        match_policy = "ordered_subseq"
+    else:
         start_types = []
+        match_policy = "cover_all_unordered"
 
     # —— 3. 路径列举 —— #
-    hop_cap = len(kw_types) + 2  # 也可以改成 +1
-    paths = enumerate_type_paths(start_types, kw_types, max_hops=hop_cap, allow_same_type_hop=allow_same_type_hop)
-    if not paths:
-        paths = enumerate_type_paths(
-            start_types, kw_types, allow_same_type_hop=allow_same_type_hop
-        )  # max_hops=10 默认值
+    hop_cap = len(kw_types) + 3
+    paths = enumerate_type_paths(
+        start_types=start_types,
+        kw_types=kw_types,
+        max_hops=hop_cap,
+        allow_same_type_hop=allow_same_type_hop,
+        match_policy=match_policy,
+        keyword_types=set(kw_types),
+        entity_anchor=set(entity_types),
+    )
     if not paths:
         raise RuntimeError("No valid type-path found")
-
-    # --- Ensure the first node type belongs to one of the entity types ---
-    anchor_types = set(_only_types(ents.values()))
-    paths = [p for p in paths if p["types"][0] in anchor_types]
 
     # —— 4. 打包全部结果 —— #
     # ① 生成 type → 多个实体名 的映射

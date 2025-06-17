@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Enumerate type-paths based on schema constraints"""
 # ------------------------------------------------
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Set, Tuple, Literal
 from collections import deque
 import itertools 
 
@@ -86,12 +86,23 @@ for _, (src, dst) in reverse_map.items():
     adj.setdefault(dst, set()).add(src)
 
 
-def enumerate_type_paths(start_types: List[str],
-                         end_types: List[str],
-                         max_hops: int = 10,
-                         allow_same_type_hop: bool = False):
+def enumerate_type_paths(
+    start_types: List[str],
+    kw_types: List[str],
+    max_hops: int = 10,
+    allow_same_type_hop: bool = False,
+    *,
+    match_policy: Literal["ordered_subseq", "cover_all_unordered"] = "ordered_subseq",
+    keyword_types: Set[str] | None = None,
+    entity_anchor: Set[str] | None = None,
+):
     """
-    Return all simple paths that cover every type in start_types ∪ end_types,
+    Return all simple paths that cover every type in ``kw_types`` (and
+    ``start_types``), together with the edge predicates. Paths whose
+    first and last types are not from this set are discarded. When
+    ``allow_same_type_hop`` is ``True``, consecutive nodes of the same type
+    are allowed. The ``match_policy`` controls how keyword types are matched
+    along the path.
     together with the edge predicates. Paths whose first and last types are not
     from this set are discarded. When ``allow_same_type_hop`` is ``True``,
     consecutive nodes of the same type are allowed.
@@ -107,40 +118,63 @@ def enumerate_type_paths(start_types: List[str],
     }
     """
     # 必须覆盖的类型
-    required = set(start_types) | set(end_types) or set(adj.keys())
+    keyword_types = keyword_types or set(kw_types)
+    entity_anchor = entity_anchor or set(start_types)
+    required = set(start_types) | keyword_types or set(adj.keys())
     starts   = start_types or list(adj.keys())
 
-    queue = deque([[s] for s in starts])
-    seen_paths: Set[Tuple[str, ...]] = set()
     results: List[Dict[str, List]] = []
+    seen_paths: Set[Tuple[str, ...]] = set()
 
-    while queue:
-        path = queue.popleft()
-        if len(path) > max_hops:
-            continue
+    def _record(path: List[str]):
+        key = tuple(path)
+        if key in seen_paths:
+            return
+        seen_paths.add(key)
+        pred_lists = [sorted(edge_idx[(u, v)]) for u, v in zip(path, path[1:])]
+        for combo in itertools.product(*pred_lists):
+            triples = []
+            for (u, v), pred in zip(zip(path, path[1:]), combo):
+                triples.append((u, pred, v))
+            results.append({"types": path, "triples": triples})
 
-        if required.issubset(path):
-            if path[0] not in required or path[-1] not in required:
+    if match_policy == "cover_all_unordered":
+        start_candidates = start_types or list(entity_anchor or adj.keys())
+        queue = deque(
+            [([s], {s} if s in keyword_types else set()) for s in start_candidates]
+        )
+        while queue:
+            path, seen = queue.popleft()
+            cur = path[-1]
+            if len(path) > max_hops:
                 continue
-            key = tuple(path)
-            if key not in seen_paths:      # 去重
-                seen_paths.add(key)
-
-                # ------- 把类型序列转换成三元组 -------
-                pred_lists = [sorted(edge_idx[(u, v)])
-                          for u, v in zip(path, path[1:])]
-                for combo in itertools.product(*pred_lists):
-                  triples = []
-                  for (u, v), pred in zip(zip(path, path[1:]), combo):
-                    triples.append((u, pred, v))
-                  results.append({'types': path, 'triples': triples})
-            continue                        # 已满足要求，不再向下扩展
-
-        for nxt in adj.get(path[-1], []):
-            # 若 allow_same_type_hop=False，禁止同型跳边；
-            # 否则可相邻但仍不能回到更早的节点，避免死循环
-            if nxt not in path or (allow_same_type_hop and nxt == path[-1]):
-                queue.append(path + [nxt])
+            if seen.issuperset(keyword_types) and cur in keyword_types:
+                _record(path)
+                continue
+            for nxt in adj.get(cur, []):
+                if nxt not in path or (allow_same_type_hop and nxt == cur):
+                    new_seen = set(seen)
+                    if nxt in keyword_types:
+                        new_seen.add(nxt)
+                    queue.append((path + [nxt], new_seen))
+    else:  # ordered_subseq
+        queue = deque(
+            [([s], 1 if kw_types and s == kw_types[0] else 0) for s in starts]
+        )
+        while queue:
+            path, idx = queue.popleft()
+            cur = path[-1]
+            if len(path) > max_hops:
+                continue
+            if idx >= len(kw_types) and required.issubset(path) and cur in keyword_types:
+                _record(path)
+                continue
+            for nxt in adj.get(cur, []):
+                if nxt not in path or (allow_same_type_hop and nxt == cur):
+                    next_idx = idx
+                    if idx < len(kw_types) and nxt == kw_types[idx]:
+                        next_idx += 1
+                    queue.append((path + [nxt], next_idx))
 
     return results
 
