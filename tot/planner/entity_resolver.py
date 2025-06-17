@@ -23,6 +23,8 @@ NODE_TYPES = [
 
 # 最低相似度阈值（可按需要微调）
 MIN_SCORE = 0.30
+# ★ 新增：高置信度直接命中的阈值
+HI_SIM_THRESH = 0.70
 
 
 # ---------- util ----------------------------------------------------
@@ -84,14 +86,34 @@ def _ask_single(token: str,
                 client,
                 model: str = "gpt-3.5-turbo") -> str:
     """
-    仅对 *一个* token 询问 LLM，返回 11 类 node-type 里的一种，
-    若判断不了则返回 "UNKNOWN"
+    先用检索的高置信度结果做快速裁决：
+      • 取前 top_k 个候选，过滤 score ≥ HI_SIM_THRESH
+      • 若过滤后仍有结果且 node-type 全一致 → 直接返回该类型
+      • 否则走原有 LLM 判断流程
     """
-    cand_lines = _gather(retriever, token, k=top_k)
+    # ---------- 1) 检索候选 ----------
+    pairs = retriever.search_many_score(token, k=top_k)
+
+    # 只保留高分
+    hi_pairs = [(s, n) for s, n in pairs if s is not None and s >= HI_SIM_THRESH]
+
+    if hi_pairs:
+        # 统计高分候选的 node-type
+        types = [n.get("type") for _, n in hi_pairs if n]
+        maj_type = types[0]
+        if all(t == maj_type for t in types):
+            return maj_type.title()
+
+    # ---------- 2) 走原有 LLM 逻辑 ----------
+    cand_lines = [
+        f"name={n.get('name','')} | type={n.get('type','')} | score={s:.2f}"
+        for s, n in pairs if n and s is not None and s >= MIN_SCORE
+    ] or ["(no candidates)"]
+
     user_prompt = (
         f'Question: "{question}"\n'
         f'Token: "{token}"\n'
-        + (os.linesep.join(cand_lines) or "(no candidates)") +
+        + "\n".join(cand_lines) +
         f'\n\nReturn a JSON object mapping THIS token to ONE of: '
         f'{", ".join(NODE_TYPES)}'
     )
