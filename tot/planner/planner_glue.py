@@ -33,7 +33,12 @@ def plan(
     # —— 1. 预处理 —— #
     kws   = extract_keywords_llm(question)
     label = classify_keywords_simple(kws)
-    ents  = resolve_entities_llm(label.get("entities", []), question, retriever)
+    ents  = resolve_entities_llm(
+        entity_tokens=label.get("entities", []),
+        retriever=retriever,
+        question=question,
+        top_k=3,
+    )
 
     entity_types  = list(dict.fromkeys(_only_types(ents.values())))
     concept_types = [t.title() for t in label.get("types", [])]
