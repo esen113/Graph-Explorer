@@ -8,6 +8,7 @@ entity_resolver.py
 --------
 resolve_entities_llm(entity_tokens: List[str],
                      retriever,
+                     question: str,
                      top_k: int = 3,
                      model: str = "gpt-3.5-turbo") -> Dict[str, str]
 """
@@ -141,9 +142,27 @@ def resolve_entities_llm(entity_tokens: List[str],
                          question: str,
                          top_k: int = 3,
                          model: str = "gpt-3.5-turbo") -> Dict[str, str]:
+    """根据问题上下文判定每个实体 token 的节点类型。
+
+    Parameters
+    ----------
+    entity_tokens : List[str]
+        待判定的实体名称列表。
+    retriever : Any
+        提供 ``search_many_score`` 等检索接口的对象。
+    question : str
+        原始问题文本。
+    top_k : int, default ``3``
+        为每个实体检索的候选节点数。
+    model : str, default ``"gpt-3.5-turbo"``
+        调用的 OpenAI 模型名称。
     """
-    对 tokens 逐个调用 _ask_single，保证每个 token 都有结果。
-    """
+    if not hasattr(retriever, "search_many_score") and hasattr(question, "search_many_score"):
+        raise TypeError(
+            "参数顺序应为 (entity_tokens, retriever, question)。"
+            " 似乎将 question 和 retriever 位置写反了。"
+        )
+
     from openai import OpenAI
     client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""))
 
