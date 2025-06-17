@@ -157,7 +157,7 @@ class GraphAgent:
         )
 
         # optional planner hint
-        self.use_planner_hint = getattr(args, "use_planner_hint", False)
+        self.use_planner_hint = getattr(args, "use_planner_hint", True)
         self.best_path_hint: List[tuple] = []
         self.entity_hint: Dict[str, str] = {}
 
