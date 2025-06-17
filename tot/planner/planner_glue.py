@@ -57,7 +57,7 @@ def plan(
         match_policy = "cover_all_unordered"
 
     # —— 3. 路径列举 —— #
-    hop_cap = len(kw_types) + 3
+    hop_cap = len(kw_types)
     paths = enumerate_type_paths(
         start_types=start_types,
         kw_types=kw_types,
