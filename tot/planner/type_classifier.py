@@ -50,6 +50,10 @@ Task
     or in "entities" (otherwise).
   • The two arrays must be non-overlapping **and cover all {N} keywords**:
         len(types) + len(entities) == {N}
+  • A keyword may go to "types" _only if it _exactly_ matches one of the
+   11 canonical names (after lower-casing & singularizing).  Otherwise,
+   even if semantically related, put it into "entities
+
 
 Output JSON **only**, no extra commentary.
 
