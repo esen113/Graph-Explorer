@@ -4,7 +4,7 @@
 import json
 from typing import List
 
-def extract_keywords_llm(question: str, llm) -> List[str]:
+def extract_keywords(question: str, llm) -> List[str]:
     """Return raw keyword list (no type/entity judgment)."""
     sys_prompt = """
 You are a biomedical keyword extractor.

@@ -61,7 +61,7 @@ def _normalize(token: str) -> str:
     return re.sub(r"\s+", " ", token).strip()
 
 
-def classify_keywords_simple(keywords: List[str], llm) -> Dict[str, List[str]]:
+def classify_keywords(keywords: List[str], llm) -> Dict[str, List[str]]:
     """Return {"types": [...], "entities": [...]} with collisions removed."""
     raw = _call_llm(keywords, llm)
     types: Dict[str, str] = { _normalize(t): t for t in raw.get("types", []) }

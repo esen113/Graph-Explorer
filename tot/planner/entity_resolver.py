@@ -6,11 +6,11 @@ entity_resolver.py
 
 公开函数
 --------
-resolve_entities_llm(entity_tokens: List[str],
-                     retriever,
-                     question: str,
-                     top_k: int = 3,
-                     model: str = "gpt-3.5-turbo") -> Dict[str, str]
+resolve_entities(entity_tokens: List[str],
+                 retriever,
+                 question: str,
+                 top_k: int = 3,
+                 model: str = "gpt-3.5-turbo") -> Dict[str, str]
 """
 from typing import Dict, List, Any
 import json, re, ast
@@ -130,7 +130,7 @@ def _ask_single(token: str,
 
 
 # ---------- public API ---------------------------------------------
-def resolve_entities_llm(entity_tokens: List[str],
+def resolve_entities(entity_tokens: List[str],
                          retriever,
                          question: str,
                          llm,

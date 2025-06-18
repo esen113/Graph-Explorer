@@ -31,7 +31,6 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
 from dataclasses import dataclass,field
-from langchain.schema import HumanMessage, SystemMessage
 from langchain.prompts import ChatPromptTemplate
 from tot.planner.select_best_path import pick_best_path
 
@@ -120,10 +119,9 @@ class Node:
 
 
 class GraphAgent:
-    def __init__(self, args, prompt_tmpl: ChatPromptTemplate, llm):
+    def __init__(self, llm, args, prompt_tmpl):
         self.max_steps   = 200
-        self.llm_version = args.llm_version
-
+        
         # few-shot & definition
         self.examples  = EXAMPLES.get(args.dataset,"")
         self.graph_def = GRAPH_DEFINITION.get(args.dataset,"")
@@ -974,11 +972,3 @@ class GraphAgent:
 
     def is_correct(self)->bool:
         return EM(self.answer, self.key)
-
-    def _build_agent_prompt(self, q:str=""):
-        if q:
-            self.question= q
-        return [
-            SystemMessage(content="GraphAgent"),
-            HumanMessage(content=self._render_prompt(""))
-        ]
