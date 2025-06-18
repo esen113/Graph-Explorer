@@ -157,24 +157,27 @@ def enumerate_type_paths(
                     if nxt in keyword_types:
                         new_seen.add(nxt)
                     queue.append((path + [nxt], new_seen))
-    else:  # ordered_subseq
-        queue = deque(
-            [([s], 1 if kw_types and s == kw_types[0] else 0) for s in starts]
-        )
+    else:  # ordered_subseq  ——> 改成“seen-set 无序覆盖”
+        # 初始化：每条候选起点 path 记录一个 seen 集合
+        queue = deque([([s], {s} & keyword_types) for s in starts])
         while queue:
-            path, idx = queue.popleft()
+            path, seen = queue.popleft()
             cur = path[-1]
+
+            # hop 限制：跳数不能超过关键词总数
             if len(path) > max_hops:
                 continue
-            if idx >= len(kw_types) and required.issubset(path) and cur in keyword_types:
+
+            # 成功条件：seen 已覆盖全部关键词类型
+            if seen.issuperset(keyword_types):
                 _record(path)
                 continue
+
+            # 拓展下一跳
             for nxt in adj.get(cur, []):
                 if nxt not in path or (allow_same_type_hop and nxt == cur):
-                    next_idx = idx
-                    if idx < len(kw_types) and nxt == kw_types[idx]:
-                        next_idx += 1
-                    queue.append((path + [nxt], next_idx))
+                    new_seen = seen | ({nxt} if nxt in keyword_types else set())
+                    queue.append((path + [nxt], new_seen))
 
     return results
 
