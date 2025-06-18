@@ -2,20 +2,9 @@
 """Extracts raw keywords from HL question via LLM"""
 # ------------------------------------------------
 import json
-import os
 from typing import List
-from openai import OpenAI
 
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""))
-
-
-def _get_model(llm_version: str | None) -> str:
-    """Return the model name from arg or OPENAI_MODEL env."""
-    if llm_version:
-        return llm_version
-    return os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
-
-def extract_keywords_llm(question: str, llm_version: str | None = None) -> List[str]:
+def extract_keywords_llm(question: str, llm) -> List[str]:
     """Return raw keyword list (no type/entity judgment)."""
     sys_prompt = """
 You are a biomedical keyword extractor.
@@ -37,19 +26,8 @@ Q: "What compounds treat fever?"
 A: ["Compound", "fever"]
 """.strip()
 
-    user_prompt = f'Question: "{question}"'
-
-    rsp = client.chat.completions.create(
-        model=_get_model(llm_version),
-        temperature=0,
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-    )
-    return json.loads(rsp.choices[0].message.content)
+    prompt = sys_prompt + "\n\nQuestion: \"" + question + "\""
+    rsp = llm.invoke(prompt, temperature=0)
+    return json.loads(rsp)
 
 
-if __name__ == "__main__":
-    q = "What drugs treat fever?"
-    print(extract_keywords_llm(q))

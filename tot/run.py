@@ -58,7 +58,11 @@ def main():
     ap.add_argument("--dataset", default="biomedical")
     ap.add_argument("--path", required=True,
                     help="Dataset folder containing graph.json & data.json")
-    ap.add_argument("--openai_api_key", required=True)
+    ap.add_argument("--openai_api_key")
+    ap.add_argument("--llm_backend", choices=["openai", "hf_local"],
+                    default="openai")
+    ap.add_argument("--model_path",
+                    help="Local model path (required when llm_backend=hf_local)")
     ap.add_argument("--save_file", required=True)
 
     # optional
@@ -74,7 +78,15 @@ def main():
     ap.add_argument("--faiss_gpu", action="store_true")
 
     args = ap.parse_args()
-    os.environ["OPENAI_API_KEY"] = args.openai_api_key
+
+    from tot.llm_factory import get_llm
+    if args.llm_backend == "openai":
+        llm = get_llm("openai", api_key=args.openai_api_key)
+    else:
+        llm = get_llm("hf_local", model_path=args.model_path)
+
+    if args.llm_backend == "openai" and args.openai_api_key:
+        os.environ["OPENAI_API_KEY"] = args.openai_api_key
 
     # 读取 data.json
     qa_file = os.path.join(args.path, "data.json")
@@ -100,7 +112,7 @@ def main():
         prompt_tmpl = graph_agent_prompt
 
     # 初始化 Agent
-    agent = GraphAgent(args, prompt_tmpl)
+    agent = GraphAgent(args, prompt_tmpl, llm)
 
     stats = {"correct": 0, "incorrect": 0, "halted": 0}
     outputs = []

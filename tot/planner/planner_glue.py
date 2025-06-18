@@ -28,15 +28,16 @@ def _extend_unique(seq: List[str], items: List[str]) -> None:
 
 
 def plan(
-    question: str, retriever, return_entities: bool = False
+    question: str, retriever, llm, return_entities: bool = False
 ) -> List[PlannerResult] | tuple[List[PlannerResult], dict]:
     # —— 1. 预处理 —— #
-    kws   = extract_keywords_llm(question)
-    label = classify_keywords_simple(kws)
+    kws   = extract_keywords_llm(question, llm)
+    label = classify_keywords_simple(kws, llm)
     ents  = resolve_entities_llm(
         entity_tokens=label.get("entities", []),
         retriever=retriever,
         question=question,
+        llm=llm,
         top_k=3,
     )
 
@@ -88,22 +89,3 @@ def plan(
     return (results, ents) if return_entities else results
 
 
-if __name__ == "__main__":
-
-    class DummyRetriever:
-        def find_node_by_name(self, name):
-            class N:
-                def __init__(self, t):
-                    self.type = t
-
-            return N("Gene")  # 所有实体都是 Gene
-
-    plans = plan("TP53, KRAS 相关通路", DummyRetriever())
-
-    def show(ntype: str, bind: dict[str, List[str]]):
-        names = bind.get(ntype, [])
-        return f"{ntype}({'|'.join(names)})" if names else ntype
-
-    for pr in plans:
-        for s, r, t in pr.triples:
-            print(show(s, pr.entity_bind), r, show(t, pr.entity_bind))
