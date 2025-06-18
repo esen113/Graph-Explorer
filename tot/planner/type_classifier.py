@@ -2,14 +2,10 @@
 """Classifies keyword tokens into NODE_TYPE vs ENTITY"""
 # --------------------------------------------------
 import json
-import os
 import re
 from typing import Dict, List
 
 import inflect
-from openai import OpenAI
-
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", "sk-..."))
 p = inflect.engine()
 
 NODE_TYPES = [
@@ -19,13 +15,7 @@ NODE_TYPES = [
 ]
 
 
-def _get_model(llm_version: str | None) -> str:
-    """Return model name from arg or OPENAI_MODEL env."""
-    if llm_version:
-        return llm_version
-    return os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
-
-def _call_llm(keywords: List[str], llm_version: str | None = None) -> Dict[str, List[str]]:
+def _call_llm(keywords: List[str], llm) -> Dict[str, List[str]]:
     """Return the raw classification result from the LLM."""
     N = len(keywords)
 
@@ -59,15 +49,9 @@ Output JSON **only**, no extra commentary.
 
 {few_shot}
 """.strip()
-    rsp = client.chat.completions.create(
-        model=_get_model(llm_version),
-        temperature=0,
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    )
-    return json.loads(rsp.choices[0].message.content)
+    prompt = sys_prompt + "\n" + user_prompt
+    rsp = llm.invoke(prompt, temperature=0)
+    return json.loads(rsp)
 
 
 def _normalize(token: str) -> str:
@@ -77,9 +61,9 @@ def _normalize(token: str) -> str:
     return re.sub(r"\s+", " ", token).strip()
 
 
-def classify_keywords_simple(keywords: List[str], llm_version: str | None = None) -> Dict[str, List[str]]:
+def classify_keywords_simple(keywords: List[str], llm) -> Dict[str, List[str]]:
     """Return {"types": [...], "entities": [...]} with collisions removed."""
-    raw = _call_llm(keywords, llm_version)
+    raw = _call_llm(keywords, llm)
     types: Dict[str, str] = { _normalize(t): t for t in raw.get("types", []) }
     entities: List[str] = []
     for e in raw.get("entities", []):

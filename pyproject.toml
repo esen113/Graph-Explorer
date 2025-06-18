@@ -21,7 +21,9 @@ dependencies = [
     # 检索/Embedding
     "sentence-transformers>=2.5",    # 与 torch2.x 兼容
     # 轻量 Faiss：Linux & x86 Mac ok，M1 可选跳过
-    "faiss-cpu; platform_machine!='arm64'"
+    "faiss-cpu; platform_machine!='arm64'",
+    "transformers>=4.41",
+    "accelerate>=0.29",
 ]
 
 # ——★ 可选 GPU 额外依赖 ★——
@@ -32,7 +34,7 @@ gpu = [
     "torchvision>=0.18",
     "torchaudio>=2.2",
     # 纯 CUDA 插件（可按需）
-    "bitsandbytes>=0.43.0",
+    "bitsandbytes>=0.43.1",
     "xformers>=0.0.25"
 ]
 

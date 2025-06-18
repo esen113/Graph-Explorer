@@ -11,8 +11,6 @@ import textwrap
 from typing import List
 
 from tot.planner.planner_glue import plan, PlannerResult
-from langchain.chat_models import ChatOpenAI
-from langchain.schema import HumanMessage, SystemMessage
 
 # ============ 1. Configuration ============ #
 MAX_PER_BATCH = 20           # Threshold
@@ -68,13 +66,9 @@ def build_prompt(batch: List[PlannerResult], question: str, entity_summary: str 
     return header + "\n" + body
 
 
-def ask_llm(prompt: str) -> int:
+def ask_llm(prompt: str, llm) -> int:
     """Send the prompt to an LLM and parse the returned JSON."""
-    llm = ChatOpenAI(model_name=LLM_MODEL, temperature=LLM_TEMPERATURE, max_tokens=100)
-    resp = llm([
-        SystemMessage(content="You are ChatGPT."),
-        HumanMessage(content=prompt),
-    ]).content.strip()
+    resp = llm.invoke(prompt, temperature=LLM_TEMPERATURE)
 
     try:
         best_id = json.loads(resp)["best_id"]
@@ -88,10 +82,11 @@ def pick_best_path(
     question: str,
     retriever,
     *,
+    llm,
     return_entities: bool = False,
 ) -> PlannerResult | tuple[PlannerResult, dict]:
     """Call ``plan`` and select the best path via LLM voting."""
-    all_paths, ents = plan(question, retriever, return_entities=True)
+    all_paths, ents = plan(question, retriever, llm, return_entities=True)
     if not all_paths:
         raise RuntimeError("PlannerGlue returned no paths")
 
@@ -107,14 +102,14 @@ def pick_best_path(
     winners: List[PlannerResult] = []
     for b_idx, batch in enumerate(batches, 1):
         prompt = build_prompt(batch, question, entity_summary)
-        best_id = ask_llm(prompt)
+        best_id = ask_llm(prompt, llm)
         assert 1 <= best_id <= len(batch), "best_id out of range"
         winners.append(batch[best_id - 1])
         print(f"✔ Batch {b_idx}: LLM chose path #{best_id}")
 
     if FINAL_PLAYOFF and len(winners) > 1:
         final_prompt = build_prompt(winners, question, entity_summary)
-        best_idx = ask_llm(final_prompt)
+        best_idx = ask_llm(final_prompt, llm)
         print(f"🏆 Play-off selected final path #{best_idx}")
         best = winners[best_idx - 1]
     else:
@@ -126,19 +121,3 @@ def pick_best_path(
 
 
 # ---------------- demo ----------------
-if __name__ == "__main__":
-    from tot.agent.retriever import Retriever
-
-    retr = Retriever(
-        embedding_pkl="tot/data/my_precomputed_embeddings.pkl",
-        graph=json.load(open("tot/data/graph.json")),
-        embed_model_name="sentence-transformers/all-mpnet-base-v2",
-        use_gpu=False,
-    )
-
-    q = "Can you tell me the disease connected to SCT and based in the lymph node?"
-    best = pick_best_path(q, retr)
-
-    print("\n===== BEST PATH =====")
-    for tri in best.triples:
-        print("  ", tri)

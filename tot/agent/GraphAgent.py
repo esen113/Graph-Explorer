@@ -31,7 +31,6 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
 from dataclasses import dataclass,field
-from langchain.chat_models import ChatOpenAI
 from langchain.schema import HumanMessage, SystemMessage
 from langchain.prompts import ChatPromptTemplate
 from tot.planner.select_best_path import pick_best_path
@@ -121,7 +120,7 @@ class Node:
 
 
 class GraphAgent:
-    def __init__(self, args, prompt_tmpl: ChatPromptTemplate):
+    def __init__(self, args, prompt_tmpl: ChatPromptTemplate, llm):
         self.max_steps   = 200
         self.llm_version = args.llm_version
 
@@ -130,12 +129,7 @@ class GraphAgent:
         self.graph_def = GRAPH_DEFINITION.get(args.dataset,"")
 
         self.agent_prompt= prompt_tmpl
-        self.llm = ChatOpenAI(
-            model_name  = self.llm_version,
-            temperature = 0.0,
-            top_p       = 0.85,
-            max_tokens  = 350
-        )
+        self.llm = llm
 
         # 加载图
         with open(os.path.join(args.path,"graph.json"), encoding="utf-8") as f:
@@ -380,9 +374,11 @@ class GraphAgent:
         )
 
     def _call_llm(self, prompt: str, phase: str) -> str:
-        resp = self.llm([HumanMessage(content=prompt)]).content.strip()
+        resp = self.llm.invoke(prompt, temperature=0)
         self._log(phase, resp)
-        self.full_log.append(f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}")
+        self.full_log.append(
+            f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}"
+        )
         return resp
 
     def _parse_action(self, line:str)->dict:
@@ -855,6 +851,7 @@ class GraphAgent:
                 best_pr, ents_map = pick_best_path(
                     question,
                     self.retriever,
+                    llm=self.llm,
                     return_entities=True
                 )
                 self.best_path_hint = best_pr.triples

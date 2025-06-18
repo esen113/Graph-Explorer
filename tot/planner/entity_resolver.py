@@ -13,7 +13,7 @@ resolve_entities_llm(entity_tokens: List[str],
                      model: str = "gpt-3.5-turbo") -> Dict[str, str]
 """
 from typing import Dict, List, Any
-import os, json, re, ast, openai
+import json, re, ast
 
 
 NODE_TYPES = [
@@ -84,7 +84,7 @@ def _ask_single(token: str,
                 question: str,
                 retriever,
                 top_k: int,
-                client,
+                llm,
                 model: str = "gpt-3.5-turbo") -> str:
     """
     先用检索的高置信度结果做快速裁决：
@@ -119,27 +119,21 @@ def _ask_single(token: str,
         f'{", ".join(NODE_TYPES)}'
     )
 
-    rsp = client.chat.completions.create(
-        model=model,
-        temperature=0,
-        messages=[
-            {"role": "system",
-             "content": (
-                 "You are a biomedical KG assistant. "
-                 "Given the **question context**, decide which node-type the token belongs to. "
-                 "Return JSON with the token as key and one node-type as value."
-             )},
-            {"role": "user", "content": user_prompt}
-        ],
-        response_format={"type": "json_object"}
+    sys_prompt = (
+        "You are a biomedical KG assistant. "
+        "Given the **question context**, decide which node-type the token belongs to. "
+        "Return JSON with the token as key and one node-type as value."
     )
-    return _safe_json(rsp.choices[0].message.content).get(token, "UNKNOWN")
+    prompt = sys_prompt + "\n" + user_prompt
+    rsp = llm.invoke(prompt, temperature=0)
+    return _safe_json(rsp).get(token, "UNKNOWN")
 
 
 # ---------- public API ---------------------------------------------
 def resolve_entities_llm(entity_tokens: List[str],
                          retriever,
                          question: str,
+                         llm,
                          top_k: int = 3,
                          model: str = "gpt-3.5-turbo") -> Dict[str, str]:
     """根据问题上下文判定每个实体 token 的节点类型。
@@ -163,12 +157,9 @@ def resolve_entities_llm(entity_tokens: List[str],
             " 似乎将 question 和 retriever 位置写反了。"
         )
 
-    from openai import OpenAI
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", ""))
-
     result = {}
     for tok in entity_tokens:
-        typ = _ask_single(tok, question, retriever, top_k, client, model)
+        typ = _ask_single(tok, question, retriever, top_k, llm, model)
         if typ != "UNKNOWN":
             result[tok] = typ
     return result

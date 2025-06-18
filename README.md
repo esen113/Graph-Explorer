@@ -28,7 +28,7 @@ After installation you can run the CLI entry point:
 python -m tot.run --help
 ```
 
-Provide your dataset path and OpenAI API key to start a run.
+Provide your dataset path and either an OpenAI API key or a local model path to start a run.
 
 ## Quick Start
 
@@ -41,10 +41,19 @@ bash scripts/get_data.sh
 This will place `graph.json`, `my_precomputed_embeddings.pkl` and other files
 under `tot/data/`.
 
-Then run the example program:
+Then run the example program. Using the OpenAI API:
 
 ```bash
 python -m tot.run --path tot/data --openai_api_key YOUR_KEY --save_file result.json
+```
+
+To run with a local Llama‑3 model:
+
+```bash
+python -m tot.run --path tot/data \
+       --llm_backend hf_local \
+       --model_path ~/models/Llama-3-8B \
+       --save_file result.json
 ```
 
 You may also use the convenience wrapper script which expects the
