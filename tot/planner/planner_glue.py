@@ -4,10 +4,10 @@
 from dataclasses import dataclass, field
 from typing import Any, List, Tuple
 
-from .entity_resolver import resolve_entities_llm
-from .keyword_extractor import extract_keywords_llm
+from .entity_resolver import resolve_entities
+from .keyword_extractor import extract_keywords
 from .path_finder import enumerate_type_paths, reverse_map
-from .type_classifier import NODE_TYPES, classify_keywords_simple
+from .type_classifier import NODE_TYPES, classify_keywords
 
 
 @dataclass
@@ -31,9 +31,9 @@ def plan(
     question: str, retriever, llm, return_entities: bool = False
 ) -> List[PlannerResult] | tuple[List[PlannerResult], dict]:
     # —— 1. 预处理 —— #
-    kws   = extract_keywords_llm(question, llm)
-    label = classify_keywords_simple(kws, llm)
-    ents  = resolve_entities_llm(
+    kws   = extract_keywords(question, llm)
+    label = classify_keywords(kws, llm)
+    ents  = resolve_entities(
         entity_tokens=label.get("entities", []),
         retriever=retriever,
         question=question,

@@ -27,7 +27,8 @@ class HFWrapper:
         )
 
     def invoke(self, prompt, **kw):
-        return self.pipe(prompt, **kw)[0]["generated_text"][len(prompt):]
+        gen = self.pipe(prompt, **kw)[0]["generated_text"]
+        return gen[len(prompt):].strip()
 
 
 def get_llm(backend, **p):

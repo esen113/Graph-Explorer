@@ -58,11 +58,13 @@ def main():
     ap.add_argument("--dataset", default="biomedical")
     ap.add_argument("--path", required=True,
                     help="Dataset folder containing graph.json & data.json")
-    ap.add_argument("--openai_api_key")
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--openai_api_key", help="OpenAI API Key")
+    group.add_argument("--model_path", help="Path to local HF model")
+
     ap.add_argument("--llm_backend", choices=["openai", "hf_local"],
-                    default="openai")
-    ap.add_argument("--model_path",
-                    help="Local model path (required when llm_backend=hf_local)")
+                    default="openai",
+                    help="openai=远程 GPT，hf_local=本地 HuggingFace 权重")
     ap.add_argument("--save_file", required=True)
 
     # optional
@@ -81,12 +83,14 @@ def main():
 
     from tot.llm_factory import get_llm
     if args.llm_backend == "openai":
+        if not args.openai_api_key:
+            ap.error("--openai_api_key is required when llm_backend=openai")
         llm = get_llm("openai", api_key=args.openai_api_key)
-    else:
-        llm = get_llm("hf_local", model_path=args.model_path)
-
-    if args.llm_backend == "openai" and args.openai_api_key:
         os.environ["OPENAI_API_KEY"] = args.openai_api_key
+    else:
+        if not args.model_path:
+            ap.error("--model_path is required when llm_backend=hf_local")
+        llm = get_llm("hf_local", model_path=args.model_path)
 
     # 读取 data.json
     qa_file = os.path.join(args.path, "data.json")
@@ -112,7 +116,7 @@ def main():
         prompt_tmpl = graph_agent_prompt
 
     # 初始化 Agent
-    agent = GraphAgent(args, prompt_tmpl, llm)
+    agent = GraphAgent(llm, args, prompt_tmpl)
 
     stats = {"correct": 0, "incorrect": 0, "halted": 0}
     outputs = []
