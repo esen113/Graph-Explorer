@@ -81,15 +81,17 @@ def main():
 
     args = ap.parse_args()
 
+    if args.llm_backend == "openai" and not args.openai_api_key:
+        ap.error("--openai requires --openai_api_key")
+
+    if args.llm_backend == "hf_local" and not args.model_path:
+        ap.error("--hf_local requires --model_path")
+
     from tot.llm_factory import get_llm
     if args.llm_backend == "openai":
-        if not args.openai_api_key:
-            ap.error("--openai_api_key is required when llm_backend=openai")
-        llm = get_llm("openai", api_key=args.openai_api_key)
         os.environ["OPENAI_API_KEY"] = args.openai_api_key
+        llm = get_llm("openai", api_key=args.openai_api_key)
     else:
-        if not args.model_path:
-            ap.error("--model_path is required when llm_backend=hf_local")
         llm = get_llm("hf_local", model_path=args.model_path)
 
     # 读取 data.json
