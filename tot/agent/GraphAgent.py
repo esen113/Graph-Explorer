@@ -371,7 +371,11 @@ class GraphAgent:
         )
 
     def _call_llm(self, prompt: str, phase: str) -> str:
-        resp = self.llm.invoke(prompt, temperature=0).strip()
+        resp = self.llm.invoke(
+            prompt,
+            temperature=0,
+            expect_json=(phase == "action")
+        ).strip()
         self._log(phase, resp)
         self.full_log.append(
             f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}"

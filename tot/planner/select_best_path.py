@@ -68,7 +68,7 @@ def build_prompt(batch: List[PlannerResult], question: str, entity_summary: str 
 
 def ask_llm(prompt: str, llm) -> int:
     """Send the prompt to an LLM and parse the returned JSON."""
-    resp = llm.invoke(prompt, temperature=LLM_TEMPERATURE)
+    resp = llm.invoke(prompt, temperature=LLM_TEMPERATURE, expect_json=True)
 
     try:
         best_id = json.loads(resp)["best_id"]
