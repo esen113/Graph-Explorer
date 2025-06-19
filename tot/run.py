@@ -15,6 +15,7 @@ import os
 import json
 import argparse
 import logging
+from io import StringIO
 import jsonlines
 from tqdm import tqdm
 
@@ -23,6 +24,21 @@ from tot.prompts.graph_prompts import (
     graph_agent_prompt,
     graph_agent_prompt_zeroshot,
 )
+
+class ListHandler(logging.Handler):
+    """把 logging 记录塞进传入的 list。"""
+
+    def __init__(self, target_list):
+        super().__init__(level=logging.DEBUG)
+        self.target_list = target_list
+        self.setFormatter(logging.Formatter("%(asctime)s  [planner]  %(message)s"))
+
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            self.target_list.append(msg)
+        except Exception:
+            self.handleError(record)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -120,6 +136,9 @@ def main():
     # 初始化 Agent
     agent = GraphAgent(llm, args, prompt_tmpl)
 
+    planner_logger = logging.getLogger("tot.planner")
+    planner_logger.setLevel(logging.DEBUG)
+
     stats = {"correct": 0, "incorrect": 0, "halted": 0}
     outputs = []
 
@@ -131,8 +150,15 @@ def main():
         # reset agent state between questions
         agent._hard_reset()
 
+        # === 把 planner 的 DEBUG log 接管到 agent.debug_log ===
+        list_handler = ListHandler(agent.debug_log)
+        planner_logger.addHandler(list_handler)
+
         # 调用 TOT
         agent.run(question, gt_answer)
+
+        # -------- 解除挂钩 ----------
+        planner_logger.removeHandler(list_handler)
 
         # =========== 保存日志 ===============
         # 1) TOT chain: 从 agent.root 提取走过的节点
