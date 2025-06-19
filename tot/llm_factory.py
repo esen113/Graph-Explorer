@@ -5,10 +5,15 @@ class OpenAIWrapper:
         self.client = openai.OpenAI()
         self.model = model
 
-    def invoke(self, prompt, **kw):
+    def invoke(self, prompt, *, expect_json=False, **kw):
+        extra = {}
+        if expect_json:
+            extra["response_format"] = {"type": "json_object"}
+
         rsp = self.client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
+            **extra,
             **kw
         )
         return rsp.choices[0].message.content
@@ -26,7 +31,7 @@ class HFWrapper:
             max_new_tokens=512, do_sample=False
         )
 
-    def invoke(self, prompt, **kw):
+    def invoke(self, prompt, *, expect_json=False, **kw):
         gen = self.pipe(prompt, **kw)[0]["generated_text"]
         return gen[len(prompt):].strip()
 
