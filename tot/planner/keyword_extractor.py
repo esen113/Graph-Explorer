@@ -3,6 +3,9 @@
 # ------------------------------------------------
 import json
 from typing import List
+import logging
+
+logger = logging.getLogger("tot.planner")
 
 def extract_keywords(question: str, llm) -> List[str]:
     """Return raw keyword list (no type/entity judgment)."""

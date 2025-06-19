@@ -9,6 +9,9 @@ import math
 import json
 import textwrap
 from typing import List
+import logging
+
+logger = logging.getLogger("tot.planner")
 
 from tot.planner.planner_glue import plan, PlannerResult
 

@@ -3,6 +3,9 @@
 # ------------------------------------------------
 from dataclasses import dataclass, field
 from typing import Any, List, Tuple
+import logging
+
+logger = logging.getLogger("tot.planner")
 
 from .entity_resolver import resolve_entities
 from .keyword_extractor import extract_keywords
@@ -64,6 +67,12 @@ def plan(
 
     # —— 3. 路径列举 —— #
     hop_cap =len(kws.get("biomedical_keywords", []))
+    logger.debug(
+        "[planner] kw_types=%s  start_types=%s  hop_cap=%d",
+        kw_types,
+        start_types,
+        hop_cap,
+    )
     paths = enumerate_type_paths(
         start_types=start_types,
         kw_types=kw_types,

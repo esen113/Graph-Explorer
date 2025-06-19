@@ -14,6 +14,9 @@ resolve_entities(entity_tokens: List[str],
 """
 from typing import Dict, List, Any
 import json, re, ast
+import logging
+
+logger = logging.getLogger("tot.planner")
 
 
 NODE_TYPES = [
