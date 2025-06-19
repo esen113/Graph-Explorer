@@ -3,7 +3,10 @@
 # ------------------------------------------------
 from typing import Dict, List, Set, Tuple, Literal
 from collections import deque
-import itertools 
+import itertools
+import logging
+
+logger = logging.getLogger("tot.planner")
 
 type_constraints: Dict[str, Set[str]] = {
     "Anatomy": {

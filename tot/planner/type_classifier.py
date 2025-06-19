@@ -4,6 +4,9 @@
 import json
 import re
 from typing import Dict, List
+import logging
+
+logger = logging.getLogger("tot.planner")
 
 import inflect
 p = inflect.engine()

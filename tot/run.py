@@ -40,7 +40,7 @@ class ListHandler(logging.Handler):
         except Exception:
             self.handleError(record)
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
 
 
