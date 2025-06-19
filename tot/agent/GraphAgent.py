@@ -31,7 +31,6 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
 from dataclasses import dataclass,field
-from langchain.prompts import ChatPromptTemplate
 from tot.planner.select_best_path import pick_best_path
 
 logger = logging.getLogger(__name__)
@@ -372,7 +371,7 @@ class GraphAgent:
         )
 
     def _call_llm(self, prompt: str, phase: str) -> str:
-        resp = self.llm.invoke(prompt, temperature=0)
+        resp = self.llm.invoke(prompt, temperature=0).strip()
         self._log(phase, resp)
         self.full_log.append(
             f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}"
