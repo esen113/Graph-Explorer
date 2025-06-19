@@ -50,7 +50,7 @@ Output JSON **only**, no extra commentary.
 {few_shot}
 """.strip()
     prompt = sys_prompt + "\n" + user_prompt
-    rsp = llm.invoke(prompt, temperature=0)
+    rsp = llm.invoke(prompt, temperature=0, expect_json=True)
     return json.loads(rsp)
 
 

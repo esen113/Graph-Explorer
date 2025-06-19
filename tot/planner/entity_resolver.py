@@ -125,7 +125,7 @@ def _ask_single(token: str,
         "Return JSON with the token as key and one node-type as value."
     )
     prompt = sys_prompt + "\n" + user_prompt
-    rsp = llm.invoke(prompt, temperature=0)
+    rsp = llm.invoke(prompt, temperature=0, expect_json=True)
     return _safe_json(rsp).get(token, "UNKNOWN")
 
 

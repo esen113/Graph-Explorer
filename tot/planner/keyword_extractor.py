@@ -27,7 +27,7 @@ A: ["Compound", "fever"]
 """.strip()
 
     prompt = sys_prompt + "\n\nQuestion: \"" + question + "\""
-    rsp = llm.invoke(prompt, temperature=0)
+    rsp = llm.invoke(prompt, temperature=0, expect_json=True)
     return json.loads(rsp)
 
 
