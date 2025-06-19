@@ -23,7 +23,7 @@ NODE_TYPES = [
 ]
 
 # 最低相似度阈值（可按需要微调）
-MIN_SCORE = 0.30
+MIN_SCORE = 0.70
 # ★ 新增：高置信度直接命中的阈值
 HI_SIM_THRESH = 0.70
 
