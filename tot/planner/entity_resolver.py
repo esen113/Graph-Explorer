@@ -109,7 +109,11 @@ def _ask_single(token: str,
     cand_lines = [
         f"name={n.get('name','')} | type={n.get('type','')} | score={s:.2f}"
         for s, n in pairs if n and s is not None and s >= MIN_SCORE
-    ] or ["(no candidates)"]
+    ]
+
+    # ★ 若 cand_lines 为空，直接忽略这个 token
+    if not cand_lines:          # => 没有任何像样候选
+        return "UNKNOWN"
 
     user_prompt = (
         f'Question: "{question}"\n'
