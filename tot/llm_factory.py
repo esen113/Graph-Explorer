@@ -1,5 +1,5 @@
 class OpenAIWrapper:
-    def __init__(self, api_key, model="gpt-4o-mini"):
+    def __init__(self, api_key, model="gpt-3.5-turbo"):
         import openai, os
         os.environ["OPENAI_API_KEY"] = api_key
         self.client = openai.OpenAI()
