@@ -32,6 +32,8 @@ class HFWrapper:
         )
 
     def invoke(self, prompt, *, expect_json=False, **kw):
+        if expect_json:
+            prompt = prompt.rstrip() + "\n\n(Respond in pure JSON only.)"
         gen = self.pipe(prompt, **kw)[0]["generated_text"]
         return gen[len(prompt):].strip()
 

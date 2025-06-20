@@ -56,6 +56,11 @@ python -m tot.run --path tot/data \
        --save_file result.json
 ```
 
+When the program requires JSON responses (the same places where the OpenAI
+backend sets `expect_json=True`), the local model backend automatically adds
+the line `(Respond in pure JSON only.)` to the prompt so that HuggingFace models
+also return valid JSON.
+
 You may also use the convenience wrapper script which expects the
 `OPENAI_API_KEY` environment variable:
 
