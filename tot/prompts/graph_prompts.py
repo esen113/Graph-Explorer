@@ -82,6 +82,10 @@ _Workflow guideline_
 3. **Decide** your next step based on that Observation:
    - If you want more neighbors, use `Hop{"src":[…], "rel":"REL", "k":1, "reverse":false}`
    - If you need to traverse the relation in reverse, set `"reverse":true`
+   - **If the Observation starts with
+      `ERROR: maybe_you_need_reverse`,
+      you must immediately retry the SAME Hop
+      but with `"reverse": true` (or `false` if you had `true`).**
    - If you want a node’s specific attribute, use `NodeFeature{"id":"…","attr":"…"}`
    - If you need to retrieve another keyword, do `RetrieveNode{"keyword":"…"}` again (with a different keyword).
    - **Note:** The first time you do `Hop`, you must only pick **one** source node. After **one successful Hop**, you **may** hop multiple source nodes at once if needed.
