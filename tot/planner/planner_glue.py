@@ -66,7 +66,7 @@ def plan(
         match_policy = "cover_all_unordered"
 
     # —— 3. 路径列举 —— #
-    hop_cap =len(kws.get("biomedical_keywords", []))
+    hop_cap = sum(len(v) for v in kws.values())
     logger.debug(
         "[planner] kw_types=%s  start_types=%s  hop_cap=%d",
         kw_types,
