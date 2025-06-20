@@ -18,6 +18,7 @@ dependencies = [
     # 基础工具
     "tqdm", "jsonlines", "networkx",
     "numpy>=1.24", "pandas>=2.0", "inflect",
+    "gdown>=4.7",                # 2023-12+ 版本无 oauth2client 依赖
     # 检索/Embedding
     "sentence-transformers>=2.5",    # 与 torch2.x 兼容
     # 轻量 Faiss：Linux & x86 Mac ok，M1 可选跳过
