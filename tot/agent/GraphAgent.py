@@ -119,7 +119,7 @@ class Node:
 
 class GraphAgent:
     def __init__(self, llm, args, prompt_tmpl):
-        self.max_steps   = 200
+        self.max_steps   = getattr(args, "max_steps", 200)
         
         # few-shot & definition
         self.examples  = EXAMPLES.get(args.dataset,"")
