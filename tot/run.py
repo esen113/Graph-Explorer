@@ -106,7 +106,9 @@ def main():
     from tot.llm_factory import get_llm
     if args.llm_backend == "openai":
         os.environ["OPENAI_API_KEY"] = args.openai_api_key
-        llm = get_llm("openai", api_key=args.openai_api_key)
+        llm = get_llm(
+            "openai", api_key=args.openai_api_key, model=args.llm_version
+        )
     else:
         llm = get_llm("hf_local", model_path=args.model_path)
 
