@@ -86,6 +86,8 @@ def main():
     # optional
     ap.add_argument("--llm_version", default="gpt-3.5-turbo")
     ap.add_argument("--max_steps", type=int, default=10)
+    ap.add_argument("--temperature", type=float, default=0.0,
+                    help="LLM sampling temperature")
     ap.add_argument("--zero_shot", action="store_true")
     ap.add_argument("--test", action="store_true",
                     help="Run a quick test on a single QA pair")

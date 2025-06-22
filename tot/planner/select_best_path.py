@@ -69,9 +69,9 @@ def build_prompt(batch: List[PlannerResult], question: str, entity_summary: str 
     return header + "\n" + body
 
 
-def ask_llm(prompt: str, llm) -> int:
+def ask_llm(prompt: str, llm, *, temperature: float = LLM_TEMPERATURE) -> int:
     """Send the prompt to an LLM and parse the returned JSON."""
-    resp = llm.invoke(prompt, temperature=LLM_TEMPERATURE, expect_json=True)
+    resp = llm.invoke(prompt, temperature=temperature, expect_json=True)
 
     try:
         best_id = json.loads(resp)["best_id"]
@@ -86,10 +86,11 @@ def pick_best_path(
     retriever,
     *,
     llm,
+    temperature: float = LLM_TEMPERATURE,
     return_entities: bool = False,
 ) -> PlannerResult | tuple[PlannerResult, dict]:
     """Call ``plan`` and select the best path via LLM voting."""
-    all_paths, ents = plan(question, retriever, llm, return_entities=True)
+    all_paths, ents = plan(question, retriever, llm, temperature=temperature, return_entities=True)
     if not all_paths:
         raise RuntimeError("PlannerGlue returned no paths")
 
@@ -105,14 +106,14 @@ def pick_best_path(
     winners: List[PlannerResult] = []
     for b_idx, batch in enumerate(batches, 1):
         prompt = build_prompt(batch, question, entity_summary)
-        best_id = ask_llm(prompt, llm)
+        best_id = ask_llm(prompt, llm, temperature=temperature)
         assert 1 <= best_id <= len(batch), "best_id out of range"
         winners.append(batch[best_id - 1])
         print(f"✔ Batch {b_idx}: LLM chose path #{best_id}")
 
     if FINAL_PLAYOFF and len(winners) > 1:
         final_prompt = build_prompt(winners, question, entity_summary)
-        best_idx = ask_llm(final_prompt, llm)
+        best_idx = ask_llm(final_prompt, llm, temperature=temperature)
         print(f"🏆 Play-off selected final path #{best_idx}")
         best = winners[best_idx - 1]
     else:
