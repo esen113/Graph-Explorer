@@ -64,14 +64,62 @@ def _normalize(token: str) -> str:
     return re.sub(r"\s+", " ", token).strip()
 
 
-def classify_keywords(keywords: List[str], llm, *, temperature: float = 0.0) -> Dict[str, List[str]]:
-    """Return {"types": [...], "entities": [...]} with collisions removed."""
-    raw = _call_llm(keywords, llm, temperature=temperature)
-    types: Dict[str, str] = { _normalize(t): t for t in raw.get("types", []) }
-    entities: List[str] = []
-    for e in raw.get("entities", []):
-        if _normalize(e) not in types:
-            entities.append(e)
-    return {"types": list(types.values()), "entities": entities}
+def classify_keywords(keywords: List[str],
+                      llm,
+                      *,
+                      temperature: float = 0.0,
+                      max_retry: int = 3) -> Dict[str, List[str]]:
+    """调 LLM 把关键词分成 {"types": [...], "entities": [...]}。
+
+    若 len(types)+len(entities) != len(keywords)（或有重叠），会自动反馈错误
+    信息给 LLM，最多重试 ``max_retry`` 次。
+    """
+
+    norm_set = {_normalize(k) for k in keywords}
+
+    def _validate(raw) -> Dict[str, List[str]] | None:
+        # 去重、去交集
+        types = {_normalize(t): t for t in raw.get("types", [])}
+        entities = []
+        for e in raw.get("entities", []):
+            if _normalize(e) not in types:
+                entities.append(e)
+
+        merged = set(types.keys()) | {_normalize(e) for e in entities}
+        if merged == norm_set:
+            return {"types": list(types.values()), "entities": entities}
+        return None
+
+    # ----------- 主循环尝试 -----------
+    feedback = None
+    for attempt in range(1, max_retry + 1):
+        # 第 1 次用原 prompt，后续把 feedback 拼到末尾
+        raw = (_call_llm(keywords, llm, temperature=temperature)
+               if feedback is None
+               else json.loads(llm.invoke(feedback, expect_json=True)))
+
+        result = _validate(raw)
+        if result:
+            if attempt > 1:
+                logger.debug(f"[classify_keywords] fixed in retry #{attempt}")
+            return result
+
+        miss = norm_set - (set(map(_normalize, raw.get("types", []))) |
+                           set(map(_normalize, raw.get("entities", []))))
+        dup = set(map(_normalize, raw.get("types", []))) & \
+              set(map(_normalize, raw.get("entities", [])))
+
+        feedback = (
+            "Your last JSON is invalid because "
+            f"len(types)+len(entities) != {len(keywords)} "
+            "or the two arrays overlap.\n\n"
+            f"Missing keywords: {list(miss)}\n"
+            f"Duplicated keywords: {list(dup)}\n\n"
+            "Please output a *corrected* JSON object only."
+        )
+
+    # 如果多次仍失败，返回最后一次去重版本，避免流程中断
+    logger.warning("[classify_keywords] fallback after max retries")
+    return _validate(raw) or {"types": [], "entities": keywords}
 
 
