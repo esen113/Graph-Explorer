@@ -843,7 +843,7 @@ class GraphAgent:
 
     # ---------------- TOT 主循环 ----------------
     def run(self, question: str, answer: str):
-
+        print(f">>> [GraphAgent.run] start. question={question!r}, gt_answer={answer!r}")
         self.question= question
         self.key= answer
 
@@ -876,6 +876,7 @@ class GraphAgent:
         step=0
 
         while step< self.max_steps and not self.finished and not self.stopped:
+            print(f">>> [GraphAgent.run] LOOP step={step}, finished={self.finished}, stopped={self.stopped}")
             step+=1
             # (1) Thought
             t = self._call_llm(self._prompt(current.scratchpad, "thought"), "thought")

@@ -182,6 +182,8 @@ def main():
 
         # 3) full prompt/response log
         if hasattr(agent, "full_log"):
+            # —— DEBUG：打印 full_log 长度 —— #
+            print(f">>> saving full_log for qid={qid}, len(full_log)={len(agent.full_log)}")
             with open(os.path.join(log_dir, f"{qid}_full.txt"), "w", encoding="utf-8") as fp:
                 for seg in agent.full_log:
                     fp.write(seg + "\n\n")
