@@ -17,12 +17,27 @@ NODE_TYPES = [
     "Pharmacologic Class", "Side Effect", "Symptom",
 ]
 
+# ------ canonical normalization ------
+CANONICAL_NORM = {
+    re.sub(r"\s+", " ", p.singular_noun(t.lower()) or t.lower()).strip(): t
+    for t in NODE_TYPES
+}
 
-def _call_llm(keywords: List[str], llm, *, temperature: float = 0.0) -> Dict[str, List[str]]:
-    """Return the raw classification result from the LLM."""
-    N = len(keywords)
 
-    # few-shot example to show desired output
+def _normalize(token: str) -> str:
+    """Return lower-case singular form with collapsed whitespace."""
+    token = token.lower()
+    token = p.singular_noun(token) or token
+    return re.sub(r"\s+", " ", token).strip()
+
+
+def as_canonical(word: str) -> str | None:
+    """大小写、复数统一后，若是合法 node-type 则返回其规范写法，否则 None"""
+    n = _normalize(word)
+    return CANONICAL_NORM.get(n)
+
+
+def _build_prompt(keywords: List[str], N: int) -> str:
     few_shot = """
 
 Example >>
@@ -30,7 +45,6 @@ keywords: ["liver", "Anatomies", "TP53"]
 assistant: {"types":["Anatomy"],"entities":["liver","TP53"]}
 """.strip()
 
-    sys_prompt = "You are a biomedical KG assistant."
     user_prompt = f"""
 Node-type list (11 canonical forms; plural / lower-case counts as SAME):
 {NODE_TYPES}
@@ -39,29 +53,17 @@ Node-type list (11 canonical forms; plural / lower-case counts as SAME):
 {keywords}
 
 Task
-  • Put each keyword either in "types" (if it IS one of the 11 node-types)
+  • Put each keyword either in "types" (if it IS or maps to one of the 11 node-types)
     or in "entities" (otherwise).
-  • The two arrays must be non-overlapping **and cover all {N} keywords**:
-        len(types) + len(entities) == {N}
-  • A keyword may go to "types" _only if it _exactly_ matches one of the
-   11 canonical names (after lower-casing & singularizing).  Otherwise,
-   even if semantically related, put it into "entities
-
-
+  • Arrays must be non-overlapping and cover all {N} keywords.
+  • If a keyword is a simple plural/case variant or a near synonym
+    (e.g. illness → Disease), convert it to the canonical node-type
+    spelling and put it in "types".
 Output JSON **only**, no extra commentary.
 
 {few_shot}
 """.strip()
-    prompt = sys_prompt + "\n" + user_prompt
-    rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
-    return json.loads(rsp)
-
-
-def _normalize(token: str) -> str:
-    """Return lower-case singular form with collapsed whitespace."""
-    token = token.lower()
-    token = p.singular_noun(token) or token
-    return re.sub(r"\s+", " ", token).strip()
+    return "You are a biomedical KG assistant.\n" + user_prompt
 
 
 def classify_keywords(keywords: List[str],
@@ -77,49 +79,62 @@ def classify_keywords(keywords: List[str],
 
     norm_set = {_normalize(k) for k in keywords}
 
-    def _validate(raw) -> Dict[str, List[str]] | None:
-        # 去重、去交集
-        types = {_normalize(t): t for t in raw.get("types", [])}
-        entities = []
-        for e in raw.get("entities", []):
-            if _normalize(e) not in types:
-                entities.append(e)
+    def _validate(raw) -> tuple[Dict[str, List[str]] | None,
+                                list, list, set, set]:
+        # a) 结构去重
+        types_map = {}
+        for t in raw.get("types", []):
+            canon = as_canonical(t) or t
+            types_map[_normalize(t)] = canon
+        entities = [e for e in raw.get("entities", [])
+                    if _normalize(e) not in types_map]
 
-        merged = set(types.keys()) | {_normalize(e) for e in entities}
-        if merged == norm_set:
-            return {"types": list(types.values()), "entities": entities}
-        return None
+        merged = set(types_map) | {_normalize(e) for e in entities}
+
+        # b) 语义合法性
+        bad_types = [t for t in raw.get("types", [])
+                     if as_canonical(t) is None]
+        bad_entities = [e for e in raw.get("entities", [])
+                        if as_canonical(e) is not None]
+
+        if merged == norm_set and not bad_types and not bad_entities:
+            return {"types": list(types_map.values()), "entities": entities}, \
+                   [], [], set(), set()
+
+        miss = norm_set - merged
+        dup = set(types_map) & {_normalize(e) for e in entities}
+        return None, bad_types, bad_entities, miss, dup
 
     # ----------- 主循环尝试 -----------
-    feedback = None
-    for attempt in range(1, max_retry + 1):
-        # 第 1 次用原 prompt，后续把 feedback 拼到末尾
-        raw = (_call_llm(keywords, llm, temperature=temperature)
-               if feedback is None
-               else json.loads(llm.invoke(feedback, expect_json=True)))
+    base_prompt = _build_prompt(keywords, len(keywords))
+    feedback_tail = ""
 
-        result = _validate(raw)
+    for attempt in range(1, max_retry + 1):
+        prompt = base_prompt + feedback_tail
+        rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
+        raw = json.loads(rsp)
+
+        result, bad_t, bad_e, miss, dup = _validate(raw)
         if result:
             if attempt > 1:
                 logger.debug(f"[classify_keywords] fixed in retry #{attempt}")
             return result
 
-        miss = norm_set - (set(map(_normalize, raw.get("types", []))) |
-                           set(map(_normalize, raw.get("entities", []))))
-        dup = set(map(_normalize, raw.get("types", []))) & \
-              set(map(_normalize, raw.get("entities", [])))
+        parts = []
+        if miss or dup:
+            parts.append(f"Missing keywords: {list(miss)}")
+            parts.append(f"Duplicated keywords: {list(dup)}")
+        if bad_t:
+            parts.append(f"❌ Invalid types (not canonical): {bad_t}")
+        if bad_e:
+            parts.append(f"❌ entities must NOT contain node-types: {bad_e}")
 
-        feedback = (
-            "Your last JSON is invalid because "
-            f"len(types)+len(entities) != {len(keywords)} "
-            "or the two arrays overlap.\n\n"
-            f"Missing keywords: {list(miss)}\n"
-            f"Duplicated keywords: {list(dup)}\n\n"
-            "Please output a *corrected* JSON object only."
-        )
+        feedback_tail = "\n\nYour last JSON is invalid.\n" + \
+                        "\n".join(parts) + \
+                        "\nPlease output a *corrected* JSON object only."
 
     # 如果多次仍失败，返回最后一次去重版本，避免流程中断
     logger.warning("[classify_keywords] fallback after max retries")
-    return _validate(raw) or {"types": [], "entities": keywords}
+    return _validate(raw)[0] or {"types": [], "entities": keywords}
 
 
