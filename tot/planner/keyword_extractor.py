@@ -7,7 +7,7 @@ import logging
 
 logger = logging.getLogger("tot.planner")
 
-def extract_keywords(question: str, llm) -> List[str]:
+def extract_keywords(question: str, llm, *, temperature: float = 0.0) -> List[str]:
     """Return raw keyword list (no type/entity judgment)."""
     sys_prompt = """
 You are a biomedical keyword extractor.
@@ -30,7 +30,7 @@ A: ["Compound", "fever"]
 """.strip()
 
     prompt = sys_prompt + "\n\nQuestion: \"" + question + "\""
-    rsp = llm.invoke(prompt, temperature=0, expect_json=True)
+    rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
     return json.loads(rsp)
 
 

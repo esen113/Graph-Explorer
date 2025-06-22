@@ -18,7 +18,7 @@ NODE_TYPES = [
 ]
 
 
-def _call_llm(keywords: List[str], llm) -> Dict[str, List[str]]:
+def _call_llm(keywords: List[str], llm, *, temperature: float = 0.0) -> Dict[str, List[str]]:
     """Return the raw classification result from the LLM."""
     N = len(keywords)
 
@@ -53,7 +53,7 @@ Output JSON **only**, no extra commentary.
 {few_shot}
 """.strip()
     prompt = sys_prompt + "\n" + user_prompt
-    rsp = llm.invoke(prompt, temperature=0, expect_json=True)
+    rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
     return json.loads(rsp)
 
 
@@ -64,9 +64,9 @@ def _normalize(token: str) -> str:
     return re.sub(r"\s+", " ", token).strip()
 
 
-def classify_keywords(keywords: List[str], llm) -> Dict[str, List[str]]:
+def classify_keywords(keywords: List[str], llm, *, temperature: float = 0.0) -> Dict[str, List[str]]:
     """Return {"types": [...], "entities": [...]} with collisions removed."""
-    raw = _call_llm(keywords, llm)
+    raw = _call_llm(keywords, llm, temperature=temperature)
     types: Dict[str, str] = { _normalize(t): t for t in raw.get("types", []) }
     entities: List[str] = []
     for e in raw.get("entities", []):

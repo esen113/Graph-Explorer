@@ -88,6 +88,8 @@ def _ask_single(token: str,
                 retriever,
                 top_k: int,
                 llm,
+                *,
+                temperature: float = 0.0,
                 model: str = "gpt-3.5-turbo") -> str:
     """
     先用检索的高置信度结果做快速裁决：
@@ -132,7 +134,7 @@ def _ask_single(token: str,
         "Return JSON with the token as key and one node-type as value."
     )
     prompt = sys_prompt + "\n" + user_prompt
-    rsp = llm.invoke(prompt, temperature=0, expect_json=True)
+    rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
     return _safe_json(rsp).get(token, "UNKNOWN")
 
 
@@ -141,6 +143,8 @@ def resolve_entities(entity_tokens: List[str],
                          retriever,
                          question: str,
                          llm,
+                         *,
+                         temperature: float = 0.0,
                          top_k: int = 3,
                          model: str = "gpt-3.5-turbo") -> Dict[str, str]:
     """根据问题上下文判定每个实体 token 的节点类型。
@@ -166,7 +170,15 @@ def resolve_entities(entity_tokens: List[str],
 
     result = {}
     for tok in entity_tokens:
-        typ = _ask_single(tok, question, retriever, top_k, llm, model)
+        typ = _ask_single(
+            tok,
+            question,
+            retriever,
+            top_k,
+            llm,
+            temperature=temperature,
+            model=model,
+        )
         if typ != "UNKNOWN":
             result[tok] = typ
     return result

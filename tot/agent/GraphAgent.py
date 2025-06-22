@@ -127,6 +127,7 @@ class GraphAgent:
 
         self.agent_prompt= prompt_tmpl
         self.llm = llm
+        self.temperature = getattr(args, "temperature", 0.0)
 
         # 加载图
         with open(os.path.join(args.path,"graph.json"), encoding="utf-8") as f:
@@ -373,7 +374,7 @@ class GraphAgent:
     def _call_llm(self, prompt: str, phase: str) -> str:
         resp = self.llm.invoke(
             prompt,
-            temperature=0,
+            temperature=self.temperature,
             expect_json=(phase == "action")
         ).strip()
         self._log(phase, resp)
@@ -853,6 +854,7 @@ class GraphAgent:
                     question,
                     self.retriever,
                     llm=self.llm,
+                    temperature=self.temperature,
                     return_entities=True
                 )
                 self.best_path_hint = best_pr.triples

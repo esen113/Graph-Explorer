@@ -31,16 +31,22 @@ def _extend_unique(seq: List[str], items: List[str]) -> None:
 
 
 def plan(
-    question: str, retriever, llm, return_entities: bool = False
+    question: str,
+    retriever,
+    llm,
+    *,
+    temperature: float = 0.0,
+    return_entities: bool = False,
 ) -> List[PlannerResult] | tuple[List[PlannerResult], dict]:
     # —— 1. 预处理 —— #
-    kws   = extract_keywords(question, llm)
-    label = classify_keywords(kws, llm)
+    kws   = extract_keywords(question, llm, temperature=temperature)
+    label = classify_keywords(kws, llm, temperature=temperature)
     ents  = resolve_entities(
         entity_tokens=label.get("entities", []),
         retriever=retriever,
         question=question,
         llm=llm,
+        temperature=temperature,
         top_k=3,
     )
 

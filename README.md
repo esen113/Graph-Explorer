@@ -46,6 +46,7 @@ Then run the example program. Using the OpenAI API:
 ```bash
 python -m tot.run --path tot/data --openai_api_key YOUR_KEY --save_file result.json
 ```
+The optional `--temperature` flag controls LLM sampling temperature (default `0.0`).
 
 To run with a local Llama‑3 model:
 
