@@ -31,6 +31,21 @@ A: ["Compound", "fever"]
 
     prompt = sys_prompt + "\n\nQuestion: \"" + question + "\""
     rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
-    return json.loads(rsp)
+    result = json.loads(rsp)
+
+    # -- 兼容 "字典包数组" & 直接数组 两种格式 --
+    if isinstance(result, dict):
+        # 遍历字典的所有 value，取第一个 "字符串列表" 的字段
+        for v in result.values():
+            if isinstance(v, list) and all(isinstance(x, str) for x in v):
+                result = v
+                break
+
+    # 若最终不是 list[str]，说明 LLM 格式不符合约定，抛错方便排查
+    if not (isinstance(result, list) and
+            all(isinstance(x, str) for x in result)):
+        raise ValueError("LLM did not return a valid keyword list")
+
+    return result
 
 
