@@ -43,11 +43,11 @@ def _safe_json(text: str):
         return ast.literal_eval(text)
 
 
-def _gather(retriever: Any, token: str, k: int = 3) -> List[str]:
+def _gather(retriever: Any, token: str, k: int = 3) -> List[tuple[float, Any]]:
     """
-    返回形如 'name=... | type=... | score=...' 的候选行，低于阈值的过滤掉。
-    优先使用新接口 search_many_score/search_single_score，
-    向后兼容旧接口 search_many/search_single。
+    返回 ``(score, node)`` 形式的候选列表，过滤掉低于阈值的项。
+    优先使用新接口 ``search_many_score``/``search_single_score``，
+    向后兼容旧接口 ``search_many``/``search_single``。
     """
     pairs = []
     if hasattr(retriever, "search_many_score"):
@@ -70,16 +70,12 @@ def _gather(retriever: Any, token: str, k: int = 3) -> List[str]:
         except Exception:
             pairs = []
 
-    lines = []
+    filtered = []
     for score, node in pairs:
         if score is None or score < MIN_SCORE or not node:
             continue
-        name  = node.get("name") if isinstance(node, dict) else getattr(node, "name", "")
-        if not name and isinstance(node, dict):
-            name = node.get("id", "")
-        ntype = node.get("type") if isinstance(node, dict) else getattr(node, "type", "")
-        lines.append(f"name={name} | type={ntype} | score={score:.2f}")
-    return lines
+        filtered.append((score, node))
+    return filtered
 
 
 # ---------- LLM helper ----------------------------------------------
@@ -97,13 +93,13 @@ def _ask_single(token: str,
     且 LLM 返回的 node-type **必须** 来自检索到的候选集合。
     """
     # ---------- 1) 检索候选 ----------
-    pairs = retriever.search_many_score(token, k=top_k)
+    pairs = _gather(retriever, token, k=top_k)
     # 高置信度早裁决
     hi_pairs = [(s, n) for s, n in pairs if s and s >= HI_SIM_THRESH]
     if hi_pairs:
         # 取得分最高的节点类型直接返回
         top_type = max(hi_pairs, key=lambda x: x[0])[1].get("type")
-        return top_type.title()
+        return top_type
 
     # ---------- 2) 准备 LLM 输入 ----------
     cand_lines = [
@@ -114,7 +110,7 @@ def _ask_single(token: str,
         return "UNKNOWN"
 
     cand_types = {
-        re.search(r"type=(\w+)", l).group(1).title() for l in cand_lines
+        re.search(r"type=([^|]+)", l).group(1).strip() for l in cand_lines
     }
 
     base_block = "\n".join(cand_lines)
@@ -133,13 +129,17 @@ def _ask_single(token: str,
 
     # ---------- 3) 循环校验 + 反馈 ----------
     prompt = _make_prompt()
+    cand_types_lower = {c.casefold() for c in cand_types}
     for attempt in range(1, max_retry + 1):
         rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
-        typ = _safe_json(rsp).get(token, "").title()
-        if typ in cand_types:
+        typ_raw = _safe_json(rsp).get(token, "")
+        typ = typ_raw.strip()
+        if typ.casefold() in cand_types_lower:
             if attempt > 1:
                 logger.debug(f"[entity_resolver] {token} fixed on retry #{attempt}")
-            return typ
+            for c in cand_types:
+                if c.casefold() == typ.casefold():
+                    return c
 
         prompt = _make_prompt(
             f'\nYour answer "{typ}" is INVALID. '
