@@ -40,7 +40,12 @@ def plan(
 ) -> List[PlannerResult] | tuple[List[PlannerResult], dict]:
     # —— 1. 预处理 —— #
     kws   = extract_keywords(question, llm, temperature=temperature)
-    label = classify_keywords(kws, llm, temperature=temperature)
+    if isinstance(kws, dict):
+        kw_tokens = kws.get("biomedical_keywords", [])
+    else:
+        kw_tokens = kws
+        kws = {"biomedical_keywords": kw_tokens}
+    label = classify_keywords(kw_tokens, llm, temperature=temperature)
     ents  = resolve_entities(
         entity_tokens=label.get("entities", []),
         retriever=retriever,
@@ -55,7 +60,7 @@ def plan(
     kw_types = list(dict.fromkeys(concept_types + entity_types))
 
     # 判断“同型双关键词”是否放行同型 hop
-    only_two_keywords = len(kws) == 2
+    only_two_keywords = len(kw_tokens) == 2
     same_node_type = len(set(entity_types or kw_types)) == 1
     t = (entity_types or kw_types)[0] if (entity_types or kw_types) else None
     self_edge_exists = any(
