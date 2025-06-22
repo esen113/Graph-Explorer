@@ -68,7 +68,7 @@ class HFWrapper:
         out = self.pipe(prompt, **kw)[0]["generated_text"]
         print("<<< [HFWrapper] raw out:", out.replace("\n", "\\n")[:200])
         # —— end DEBUG —— #
-        return out[len(prompt):].strip()
+        return out.strip()
 
 
 def get_llm(backend, **p):
