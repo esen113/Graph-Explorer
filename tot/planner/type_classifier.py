@@ -11,17 +11,12 @@ logger = logging.getLogger("tot.planner")
 import inflect
 p = inflect.engine()
 
+
 NODE_TYPES = [
     "Anatomy", "Biological Process", "Cellular Component", "Compound",
     "Disease", "Gene", "Molecular Function", "Pathway",
     "Pharmacologic Class", "Side Effect", "Symptom",
 ]
-
-# ------ canonical normalization ------
-CANONICAL_NORM = {
-    re.sub(r"\s+", " ", p.singular_noun(t.lower()) or t.lower()).strip(): t
-    for t in NODE_TYPES
-}
 
 
 def _normalize(token: str) -> str:
@@ -29,6 +24,13 @@ def _normalize(token: str) -> str:
     token = token.lower()
     token = p.singular_noun(token) or token
     return re.sub(r"\s+", " ", token).strip()
+
+
+# ------ canonical normalization ------
+CANONICAL_NORM = {
+    re.sub(r"\s+", " ", p.singular_noun(t.lower()) or t.lower()).strip(): t
+    for t in NODE_TYPES
+}
 
 
 def as_canonical(word: str) -> str | None:
@@ -70,11 +72,11 @@ def classify_keywords(keywords: List[str],
                       llm,
                       *,
                       temperature: float = 0.0,
-                      max_retry: int = 3) -> Dict[str, List[str]]:
+                      max_retry: int = 5) -> Dict[str, List[str]]:
     """调 LLM 把关键词分成 {"types": [...], "entities": [...]}。
 
     若 len(types)+len(entities) != len(keywords)（或有重叠），会自动反馈错误
-    信息给 LLM，最多重试 ``max_retry`` 次。
+    信息给 LLM，最多重试 ``max_retry`` 次（默认 5）。
     """
 
     norm_set = {_normalize(k) for k in keywords}
@@ -108,11 +110,13 @@ def classify_keywords(keywords: List[str],
     # ----------- 主循环尝试 -----------
     base_prompt = _build_prompt(keywords, len(keywords))
     feedback_tail = ""
+    last_raw = None
 
     for attempt in range(1, max_retry + 1):
         prompt = base_prompt + feedback_tail
         rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
         raw = json.loads(rsp)
+        last_raw = raw
 
         result, bad_t, bad_e, miss, dup = _validate(raw)
         if result:
@@ -135,6 +139,20 @@ def classify_keywords(keywords: List[str],
 
     # 如果多次仍失败，返回最后一次去重版本，避免流程中断
     logger.warning("[classify_keywords] fallback after max retries")
-    return _validate(raw)[0] or {"types": [], "entities": keywords}
+    if last_raw:
+        types_f = list(dict.fromkeys(last_raw.get("types", [])))
+        # canonicalize deduplicated types
+        types_f = [as_canonical(t) or t for t in types_f]
+        norm_types = {_normalize(t) for t in types_f}
+        seen = set()
+        entities_f = []
+        for e in last_raw.get("entities", []):
+            n = _normalize(e)
+            if n in norm_types or n in seen:
+                continue
+            seen.add(n)
+            entities_f.append(e)
+        return {"types": types_f, "entities": entities_f}
+    return {"types": [], "entities": keywords}
 
 
