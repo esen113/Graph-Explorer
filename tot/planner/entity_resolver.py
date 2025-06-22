@@ -90,52 +90,66 @@ def _ask_single(token: str,
                 llm,
                 *,
                 temperature: float = 0.0,
-                model: str = "gpt-3.5-turbo") -> str:
+                model: str = "gpt-3.5-turbo",
+                max_retry: int = 3) -> str:
     """
-    先用检索的高置信度结果做快速裁决：
-      • 取前 top_k 个候选，过滤 score ≥ HI_SIM_THRESH
-      • 若过滤后仍有结果且 node-type 全一致 → 直接返回该类型
-      • 否则走原有 LLM 判断流程
+    先用检索的高置信度结果做快速裁决；否则让 LLM 判定，
+    且 LLM 返回的 node-type **必须** 来自检索到的候选集合。
     """
     # ---------- 1) 检索候选 ----------
     pairs = retriever.search_many_score(token, k=top_k)
-
-    # 只保留高分
-    hi_pairs = [(s, n) for s, n in pairs if s is not None and s >= HI_SIM_THRESH]
-
+    # 高置信度早裁决
+    hi_pairs = [(s, n) for s, n in pairs if s and s >= HI_SIM_THRESH]
     if hi_pairs:
-        # 统计高分候选的 node-type
-        types = [n.get("type") for _, n in hi_pairs if n]
-        maj_type = types[0]
-        if all(t == maj_type for t in types):
-            return maj_type.title()
+        # 取得分最高的节点类型直接返回
+        top_type = max(hi_pairs, key=lambda x: x[0])[1].get("type")
+        return top_type.title()
 
-    # ---------- 2) 走原有 LLM 逻辑 ----------
+    # ---------- 2) 准备 LLM 输入 ----------
     cand_lines = [
         f"name={n.get('name','')} | type={n.get('type','')} | score={s:.2f}"
-        for s, n in pairs if n and s is not None and s >= MIN_SCORE
+        for s, n in pairs if n and s and s >= MIN_SCORE
     ]
-
-    # ★ 若 cand_lines 为空，直接忽略这个 token
-    if not cand_lines:          # => 没有任何像样候选
+    if not cand_lines:                        # 没有像样候选
         return "UNKNOWN"
 
-    user_prompt = (
-        f'Question: "{question}"\n'
-        f'Token: "{token}"\n'
-        + "\n".join(cand_lines) +
-        f'\n\nReturn a JSON object mapping THIS token to ONE of: '
-        f'{", ".join(NODE_TYPES)}'
-    )
+    cand_types = {
+        re.search(r"type=(\w+)", l).group(1).title() for l in cand_lines
+    }
 
-    sys_prompt = (
-        "You are a biomedical KG assistant. "
-        "Given the **question context**, decide which node-type the token belongs to. "
-        "Return JSON with the token as key and one node-type as value."
+    base_block = "\n".join(cand_lines)
+    choose_hint = "Allowed node-types: " + ", ".join(sorted(cand_types))
+
+    def _make_prompt(extra_msg: str = "") -> str:
+        return (
+            "You are a biomedical KG assistant.\n\n"
+            f'Question: "{question}"\n'
+            f'Token: "{token}"\n'
+            + base_block + "\n\n"
+            + choose_hint + ".\n"
+            "Return JSON ONLY: {\"<token>\": \"<one_type>\"}\n"
+            + extra_msg
+        )
+
+    # ---------- 3) 循环校验 + 反馈 ----------
+    prompt = _make_prompt()
+    for attempt in range(1, max_retry + 1):
+        rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
+        typ = _safe_json(rsp).get(token, "").title()
+        if typ in cand_types:
+            if attempt > 1:
+                logger.debug(f"[entity_resolver] {token} fixed on retry #{attempt}")
+            return typ
+
+        prompt = _make_prompt(
+            f'\nYour answer "{typ}" is INVALID. '
+            "Choose EXACTLY ONE from the allowed list above. Try again."
+        )
+
+    logger.warning(
+        f"[entity_resolver] {token}: no valid type after {max_retry} retries"
     )
-    prompt = sys_prompt + "\n" + user_prompt
-    rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
-    return _safe_json(rsp).get(token, "UNKNOWN")
+    return "UNKNOWN"
 
 
 # ---------- public API ---------------------------------------------
