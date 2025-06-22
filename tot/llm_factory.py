@@ -61,10 +61,14 @@ class HFWrapper:
         )
 
     def invoke(self, prompt, *, expect_json=False, **kw):
+        # —— DEBUG 打印 prompt & 原始输出 —— #
+        print(">>> [HFWrapper] prompt:", prompt.replace("\n", "\\n")[:200])
         if expect_json:
             prompt = prompt.rstrip() + "\n\n(Respond in pure JSON only.)"
-        gen = self.pipe(prompt, **kw)[0]["generated_text"]
-        return gen[len(prompt):].strip()
+        out = self.pipe(prompt, **kw)[0]["generated_text"]
+        print("<<< [HFWrapper] raw out:", out.replace("\n", "\\n")[:200])
+        # —— end DEBUG —— #
+        return out[len(prompt):].strip()
 
 
 def get_llm(backend, **p):
