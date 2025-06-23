@@ -97,6 +97,8 @@ def main():
     ap.add_argument("--embedding_pkl", default="my_precomputed_embeddings.pkl")
     ap.add_argument("--embed_model_name", default="sentence-transformers/all-mpnet-base-v2")
     ap.add_argument("--faiss_gpu", action="store_true")
+    ap.add_argument("--no_fallback_resolve", action="store_true",
+                    help="Disable fallback entity resolver when planner hint fails")
 
     args = ap.parse_args()
 

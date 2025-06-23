@@ -150,6 +150,7 @@ class GraphAgent:
 
         # optional planner hint
         self.use_planner_hint = getattr(args, "use_planner_hint", True)
+        self.no_fallback_resolve = getattr(args, "no_fallback_resolve", False)
         self.best_path_hint: List[tuple] = []
         self.entity_hint: Dict[str, str] = {}
 
@@ -882,12 +883,46 @@ class GraphAgent:
                     self.retriever,
                     llm=self.llm,
                     temperature=self.temperature,
-                    return_entities=True
+                    return_entities=True,
                 )
-                self.best_path_hint = best_pr.triples
-                self.entity_hint = ents_map
+                self.entity_hint = ents_map or {}
+                if (
+                    best_pr
+                    and getattr(best_pr, "triples", None)
+                    and bool(best_pr.triples)
+                ):
+                    self.best_path_hint = best_pr.triples
             except Exception as e:
                 logger.warning("Planner hint failed: %s", e)
+
+        if not self.entity_hint and not getattr(self, "no_fallback_resolve", False):
+            try:
+                from tot.planner.keyword_extractor import extract_keywords
+                from tot.planner.type_classifier import classify_keywords
+                from tot.planner.entity_resolver import resolve_entities
+
+                toks = extract_keywords(question, self.llm, temperature=self.temperature)
+                if isinstance(toks, dict):
+                    toks = toks.get("biomedical_keywords", [])
+                toks = sorted(set(toks))
+                if not toks:
+                    self.entity_hint = {}
+                else:
+                    label = classify_keywords(toks, self.llm, temperature=self.temperature)
+                    ents = label.get("entities", [])
+                    if ents:
+                        self.entity_hint = resolve_entities(
+                            ents,
+                            self.retriever,
+                            question,
+                            self.llm,
+                            temperature=self.temperature,
+                        )
+                    else:
+                        self.entity_hint = {}
+            except Exception as e:
+                logger.debug("Fallback entity resolve failed: %s", e)
+                self.entity_hint = {}
 
         # root
         root_st= copy.deepcopy(self.root_state_tpl)
