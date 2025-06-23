@@ -42,7 +42,6 @@ except ImportError:
     EXAMPLES = {}
 
 _ERROR_MESSAGES = {
-    "rel_invalid": "rel_invalid: The relation is not in last_relations.",
     "rel_banned":  "rel_banned: The relation is banned by ban_edges.",
     "attr_invalid":"attr_invalid: The attribute is not in last_features.",
     "k_too_large": "k_too_large: 'k' must be ≤ 3.",
@@ -427,8 +426,6 @@ class GraphAgent:
     # ---------------- Validate + Execute ----------------
     def _error(self, code:str, fn=None, st=None)->str:
         msg= _ERROR_MESSAGES.get(code, f"ERROR[{code}]")
-        if code=="rel_invalid" and st:
-            msg+= f"\nAvailable relations: {st.get('last_relations',[])}"
         return msg
 
     def _validate_hop_reverse(self, src_type:str, relation:str)->bool:
@@ -459,11 +456,7 @@ class GraphAgent:
         if (node_id, rel) in self.ban_edges:
             return (False, "rel_banned")
 
-        # 2) rel in last_relations
-        if rel not in st["last_relations"]:
-            return (False, "rel_invalid")
-
-        # 3) node-type / 方向检查
+        # 2) node-type / 方向检查
         if rel not in self.undirected_relations:
             if not is_reverse:
                 allow = self.type_constraints.get(node_type, set())
@@ -473,7 +466,7 @@ class GraphAgent:
                 if not self._validate_hop_reverse(node_type, rel):
                     return (False, "invalid_node_type")
 
-        # 4) neighbor existence (only enforced for directed relations)
+        # 3) neighbor existence (only enforced for directed relations)
         neigh = self.gfunc.graph_index[node_id]["neighbors"]
         if rel not in self.undirected_relations:
             if rel not in neigh or not neigh[rel]:
