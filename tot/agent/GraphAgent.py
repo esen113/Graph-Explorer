@@ -659,7 +659,9 @@ class GraphAgent:
                     mark = " (auto-reverse)"
                 else:
                     mark = ""
-                detail_lines.append(f"✔ from {nid} → {results or '∅'}" + mark)
+                cnt = len(results)
+                # 如果希望只在有结果时显示数量，可写成  f"✔ from {nid} → ({cnt}) {results or '∅'}"
+                detail_lines.append(f"✔ from {nid} → {cnt} hits {results or '∅'}" + mark)
 
             for (nid, reason) in bad_ids:
                 detail_lines.append(f"✖ from {nid} → {reason}")
