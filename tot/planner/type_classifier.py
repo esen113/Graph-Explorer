@@ -3,7 +3,7 @@
 # --------------------------------------------------
 import json
 import re
-from typing import Dict, List
+from typing import Dict, List, Tuple
 import logging
 
 logger = logging.getLogger("tot.planner")
@@ -81,31 +81,39 @@ def classify_keywords(keywords: List[str],
 
     norm_set = {_normalize(k) for k in keywords}
 
-    def _validate(raw) -> tuple[Dict[str, List[str]] | None,
-                                list, list, set, set]:
-        # a) 结构去重
-        types_map = {}
-        for t in raw.get("types", []):
-            canon = as_canonical(t) or t
-            types_map[_normalize(t)] = canon
-        entities = [e for e in raw.get("entities", [])
-                    if _normalize(e) not in types_map]
+    # ---------- New validator: one-shot covers 3 error types ----------
+    def _validate_v2(raw: dict, kw_orig: set[str]) -> Tuple[dict | None, str]:
+        """
+        返回 (result|None, feedback_msg)
+        feedback_msg 同时包含 Missing / Extra / Wrong-bucket 三类信息，
+        若 result 不为 None 则说明校验通过。
+        """
+        types   = [t.strip() for t in raw.get("types", [])]
+        entities= [e.strip() for e in raw.get("entities", [])]
+        types_l = {_normalize(t) for t in types}
+        ents_l  = {_normalize(e) for e in entities}
 
-        merged = set(types_map) | {_normalize(e) for e in entities}
+        missing = kw_orig - types_l - ents_l
+        extra   = (types_l | ents_l) - kw_orig
+        # wrong-bucket 判定：
+        # • entity 列里出现了「其实是 node-type」的词
+        # • types 列里放了非 node-type（例如 illness 之类的近义词）
+        wrong   = [e for e in entities if as_canonical(e)] + \
+                  [t for t in types    if not as_canonical(t)]
+        # 重复同时出现在两桶 → dup
+        dup     = types_l & ents_l
 
-        # b) 语义合法性
-        bad_types = [t for t in raw.get("types", [])
-                     if as_canonical(t) is None]
-        bad_entities = [e for e in raw.get("entities", [])
-                        if as_canonical(e) is not None]
+        if not (missing or extra or wrong or dup):
+            # 通过；types 统一 canonical、去重并排序，避免 diff 抖动
+            types_can = sorted({as_canonical(t) or t for t in types})
+            return {"types": types_can, "entities": entities}, ""
 
-        if merged == norm_set and not bad_types and not bad_entities:
-            return {"types": list(types_map.values()), "entities": entities}, \
-                   [], [], set(), set()
-
-        miss = norm_set - merged
-        dup = set(types_map) & {_normalize(e) for e in entities}
-        return None, bad_types, bad_entities, miss, dup
+        fb = []
+        if missing: fb.append(f"Missing: {sorted(missing)}")
+        if extra:   fb.append(f"Extra: {sorted(extra)}")
+        if wrong:   fb.append(f"Wrong-bucket: {sorted(wrong)}")
+        if dup:     fb.append(f"Duplicated: {sorted(dup)}")
+        return None, " | ".join(fb)
 
     # ----------- 主循环尝试 -----------
     base_prompt = _build_prompt(keywords, len(keywords))
@@ -118,31 +126,28 @@ def classify_keywords(keywords: List[str],
         raw = json.loads(rsp)
         last_raw = raw
 
-        result, bad_t, bad_e, miss, dup = _validate(raw)
+        result, fb_msg = _validate_v2(raw, norm_set)
         if result:
             if attempt > 1:
-                logger.debug(f"[classify_keywords] fixed in retry #{attempt}")
+                logger.debug(
+                    "[classify_keywords] fixed in retry #%d, fb=%s",
+                    attempt, fb_msg
+                )
             return result
 
-        parts = []
-        if miss or dup:
-            parts.append(f"Missing keywords: {list(miss)}")
-            parts.append(f"Duplicated keywords: {list(dup)}")
-        if bad_t:
-            parts.append(f"❌ Invalid types (not canonical): {bad_t}")
-        if bad_e:
-            parts.append(f"❌ entities must NOT contain node-types: {bad_e}")
-
-        feedback_tail = "\n\nYour last JSON is invalid.\n" + \
-                        "\n".join(parts) + \
-                        "\nPlease output a *corrected* JSON object only."
+        feedback_tail = (
+            "\n\nYour last JSON is invalid.\n"
+            f"Keywords: {keywords}\n"
+            f"{fb_msg}\n"
+            "Please output a *corrected* JSON object only. "
+            "Do not add or remove keys other than 'types' / 'entities'."
+        )
 
     # 如果多次仍失败，返回最后一次去重版本，避免流程中断
     logger.warning("[classify_keywords] fallback after max retries")
     if last_raw:
-        types_f = list(dict.fromkeys(last_raw.get("types", [])))
-        # canonicalize deduplicated types
-        types_f = [as_canonical(t) or t for t in types_f]
+        # canonicalize + 去重 + 排序
+        types_f = sorted({as_canonical(t) or t for t in last_raw.get("types", [])})
         norm_types = {_normalize(t) for t in types_f}
         seen = set()
         entities_f = []
