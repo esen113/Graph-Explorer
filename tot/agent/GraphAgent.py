@@ -60,7 +60,10 @@ _ERROR_MESSAGES = {
     "maybe_you_need_reverse":
         "Forward direction is invalid, but reverse might work. Try reverse=true.",
     "MIXED_TYPE_SRC_HOP":
-        "multi-source hop requires all src nodes to share the same node_type"
+        "multi-source hop requires all src nodes to share the same node_type",
+    "need_hop_after_retrieve": "You must Hop right after a RetrieveNode.",
+    "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
+    "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed."
 }
 
 def _norm(s: Any) -> str:
@@ -120,7 +123,6 @@ class Node:
 class GraphAgent:
     def __init__(self, llm, args, prompt_tmpl):
         self.max_steps   = getattr(args, "max_steps", 200)
-        
         # few-shot & definition
         self.examples  = EXAMPLES.get(args.dataset,"")
         self.graph_def = GRAPH_DEFINITION.get(args.dataset,"")
@@ -365,8 +367,23 @@ class GraphAgent:
 
         return hint_block + ent_block + ev_header + q_line + base_text
 
-    def _prompt(self, scratch:str, phase:str) -> str:
+    def _prompt(self, scratch:str, phase:str, st=None) -> str:
         text = self._render_prompt(scratch)
+        if phase == "thought" and st:
+            err = st.get("last_err_code")
+            _tips = {
+                "need_hop_after_retrieve":
+                    "System-Tip: You just retrieved candidates; now Hop with ONE of them.",
+                "need_hop_chain":
+                    "System-Tip: Keep hopping (or Finish); don\u2019t start another Retrieve.",
+                "repeated_retrieve":
+                    "System-Tip: Avoid consecutive RetrieveNode; reuse the shown candidates.",
+            }
+            if err in _tips:
+                text += (
+                    "\n\n" + _tips[err]
+                    + "\nStart your next Thought like: 'Thought: I should Hop \u2026'"
+                )
         self.debug_log.append(f"[PROMPT-{phase.upper()}] len={len(text.split())}tok")
         return (
             text
@@ -496,6 +513,18 @@ class GraphAgent:
         """
         val_extra = {}
 
+        # ---------- ★ 0. 顺序合法性检查 ----------
+        prev_name = st.get("last_action", {}).get("name")
+        if prev_name == "RetrieveNode":
+            if fn == "RetrieveNode":
+                return (False, "repeated_retrieve", val_extra)
+            if fn != "Hop":
+                return (False, "need_hop_after_retrieve", val_extra)
+        elif prev_name == "Hop":
+            if fn not in {"Hop", "Finish"}:
+                return (False, "need_hop_chain", val_extra)
+        # -----------------------------------------
+
         if fn=="NodeFeature":
             if args.get("id") not in st["retrieved"]:
                 return (False,"id_not_retrieved", val_extra)
@@ -546,12 +575,17 @@ class GraphAgent:
         # 调用 _validate，获取额外信息
         ok, err, val_extra = self._validate(fn, args_local, st)
         if not ok:
-            return (self._error(err, fn, st), False, None, 0)
+            obs_text = self._error(err, fn, st)
+            st["last_err_code"] = err
+            return (obs_text, False, None, 0)
 
         if fn=="RetrieveNode":
             kw= args_local.get("keyword","").strip()
             if kw in self.used_keywords_global:
-                return ("ERROR: repeated keyword",False,None,0)
+                obs_text = "ERROR: repeated keyword"
+                st["last_err_code"] = "repeated_keyword"
+                st["last_action"] = action
+                return (obs_text, False, None, 0)
             self.used_keywords_global.add(kw)
 
             pairs = self.retriever.search_and_filter(
@@ -560,7 +594,10 @@ class GraphAgent:
                 min_score=0.50
             )[:4]
             if not pairs:
-                return (self._error("not_found"), False, None, 0)
+                obs_text = self._error("not_found")
+                st["last_err_code"] = "not_found"
+                st["last_action"] = action
+                return (obs_text, False, None, 0)
 
             nodes=[]
             relu, featu= set(), set()
@@ -591,8 +628,10 @@ class GraphAgent:
                 nodes.append(node_obj)
             st["last_relations"]= list(relu)
             st["last_features"]= list(featu)
-            obs= self._format_candidates(nodes)
-            return (obs, False, None, len(pairs))
+            obs_text = self._format_candidates(nodes)
+            st.pop("last_err_code", None)
+            st["last_action"] = action
+            return (obs_text, False, None, len(pairs))
 
         if fn=="Hop":
             rel = args_local.get("rel","")
@@ -674,7 +713,6 @@ class GraphAgent:
             same_union   = (set(union_results) == set(st.get("last_union", [])))
 
             st["stuck"]  = same_action and same_union
-            st["last_action"] = curr_action
             st["last_union"]  = list(union_results)
             # -------------------------------------
 
@@ -701,6 +739,11 @@ class GraphAgent:
                         + f"Hop results via rel={rel} (reverse={rev}):\n"
                         + "\n".join(detail_lines)
                     )
+                if reason:
+                    st["last_err_code"] = reason
+                else:
+                    st["last_err_code"] = "all_src_failed"
+                st["last_action"] = action
                 return (obs_text, False, None, 0)
             # ---------- NEW END ----------
 
@@ -736,6 +779,8 @@ class GraphAgent:
                 + "\n".join(union_lines)
             )
             # ---------- NEW END ----------
+            st.pop("last_err_code", None)
+            st["last_action"] = action
             return (obs_text, False, None, len(union_results))
 
         if fn=="NodeFeature":
@@ -743,13 +788,25 @@ class GraphAgent:
             attr= args_local.get("attr","")
             val= self.gfunc.get_feature(tid, attr)
             if val is None:
-                return("value_missing: The requested feature is missing.",False,None,0)
-            return(f"{attr}: {val}",False,None,0)
+                obs_text = "value_missing: The requested feature is missing."
+                st["last_err_code"] = "value_missing"
+                st["last_action"] = action
+                return (obs_text, False, None, 0)
+            obs_text = f"{attr}: {val}"
+            st.pop("last_err_code", None)
+            st["last_action"] = action
+            return (obs_text, False, None, 0)
 
         if fn=="Finish":
-            return(f"Finish: {args_local.get('final answer','')}",True,args_local.get("final answer",""),0)
+            obs_text = f"Finish: {args_local.get('final answer','')}"
+            st.pop("last_err_code", None)
+            st["last_action"] = action
+            return (obs_text, True, args_local.get("final answer",""), 0)
 
-        return("ERROR: unknown_fn",False,None,0)
+        obs_text = "ERROR: unknown_fn"
+        st["last_err_code"] = "unknown_fn"
+        st["last_action"] = action
+        return (obs_text, False, None, 0)
 
     # ---------------- stuck + reflection ----------------
     def _stuck_detector(self, node:SearchNode, obs:str):
@@ -945,9 +1002,9 @@ class GraphAgent:
             print(f">>> [GraphAgent.run] LOOP step={step}, finished={self.finished}, stopped={self.stopped}")
             step+=1
             # (1) Thought
-            t = self._call_llm(self._prompt(current.scratchpad, "thought"), "thought")
+            t = self._call_llm(self._prompt(current.scratchpad, "thought", current.state), "thought")
             # (2) Action
-            aline = self._call_llm(self._prompt(current.scratchpad + "\nThought: " + t, "action"), "action")
+            aline = self._call_llm(self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state), "action")
             try:
                 aobj= self._parse_action(aline)
             except json.JSONDecodeError:
