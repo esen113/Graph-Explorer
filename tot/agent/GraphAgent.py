@@ -250,6 +250,11 @@ class GraphAgent:
         #  (如有其它方式存储罕见关系，可在此补充遍历 self.graph)
         # -----------------------------------------------------------------
 
+        # 目前先把所有关系都视作可双向
+        self.undirected_relations: Set[str] = set(self.allowed_relations)
+        # 开关：是否启用自动反跳
+        self.auto_reverse_enabled = True
+
     # ======★ 状态初始化与重置 ★======
     def _init_state(self):
         """Initialize all mutable runtime fields."""
@@ -440,19 +445,21 @@ class GraphAgent:
         if rel not in st["last_relations"]:
             return (False, "rel_invalid")
 
-        # 3) node-type check
-        if not is_reverse:
-            allow= self.type_constraints.get(node_type, set())
-            if rel not in allow:
-                return (False,"invalid_node_type")
-        else:
-            if not self._validate_hop_reverse(node_type, rel):
-                return (False,"invalid_node_type")
+        # 3) node-type / 方向检查
+        if rel not in self.undirected_relations:
+            if not is_reverse:
+                allow = self.type_constraints.get(node_type, set())
+                if rel not in allow:
+                    return (False, "invalid_node_type")
+            else:
+                if not self._validate_hop_reverse(node_type, rel):
+                    return (False, "invalid_node_type")
 
-        # 4) check neighbor
-        neigh= self.gfunc.graph_index[node_id]["neighbors"]
-        if rel not in neigh or not neigh[rel]:
-            return (False,"no_such_neighbor")
+        # 4) neighbor existence (only enforced for directed relations)
+        neigh = self.gfunc.graph_index[node_id]["neighbors"]
+        if rel not in self.undirected_relations:
+            if rel not in neigh or not neigh[rel]:
+                return (False, "no_such_neighbor")
 
         return (True,"")
 
@@ -462,17 +469,16 @@ class GraphAgent:
             return (False,"id_not_retrieved")
 
         node_type= self.g_evidence.get(node_id,{}).get("type","")
-        ok, reason= self._check_hop_direction(node_type, rel, rev, node_id, st)
+        ok, reason = self._check_hop_direction(node_type, rel, rev, node_id, st)
         if ok:
-            return (True,"")
+            return (True, "")
         else:
-            # Opposite direction check => maybe_you_need_reverse
-            alt_rev= not rev
-            alt_ok, alt_reason= self._check_hop_direction(node_type, rel, alt_rev, node_id, st)
-            if alt_ok:
+            alt_rev = not rev
+            alt_ok, _ = self._check_hop_direction(node_type, rel, alt_rev, node_id, st)
+            if alt_ok and rel not in self.undirected_relations:
+                # Only suggest reverse for directed relations
                 return (False, "maybe_you_need_reverse")
-            else:
-                return (False, reason)
+            return (False, reason)
 
     def _same_node_type(self, ids: List[str]) -> bool:
         """Return True iff every id in *ids* has the same node_type."""
@@ -599,7 +605,22 @@ class GraphAgent:
             detail_lines = []
             # 逐个 src 处理
             for nid in ok_ids:
+                tried_auto_reverse = False
+                auto_reverse_fail = False
                 results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=rev))
+
+                if (
+                    self.auto_reverse_enabled
+                    and not results
+                    and (rel in self.undirected_relations)
+                ):
+                    results = list(
+                        self.gfunc.hop_k([nid], rel, k=kval, reverse=not rev)
+                    )
+                    tried_auto_reverse = True
+                    if not results:
+                        auto_reverse_fail = True
+
                 union_results.update(results)
                 for d in results:
                     st["retrieved"][d] = True
@@ -631,7 +652,13 @@ class GraphAgent:
                 old_fea= set(st.get("last_features",[]))
                 st["last_relations"]= list(old_rel.union(relu))
                 st["last_features"]= list(old_fea.union(featu))
-                detail_lines.append(f"✔ from {nid} → {results}")
+                if tried_auto_reverse and auto_reverse_fail:
+                    mark = " (auto-reverse-fail)"
+                elif tried_auto_reverse:
+                    mark = " (auto-reverse)"
+                else:
+                    mark = ""
+                detail_lines.append(f"✔ from {nid} → {results or '∅'}" + mark)
 
             for (nid, reason) in bad_ids:
                 detail_lines.append(f"✖ from {nid} → {reason}")
@@ -957,7 +984,7 @@ class GraphAgent:
             if node.last_action and node.last_action.get("name")=="Hop":
                 rel= node.last_action["args"].get("rel","")
                 srcs= node.last_action["args"].get("src",[])
-                if srcs:
+                if srcs and rel not in self.undirected_relations:
                     self.ban_edges.add((srcs[0], rel))
             return False
         any_ok= False
@@ -968,7 +995,7 @@ class GraphAgent:
             if node.last_action and node.last_action.get("name")=="Hop":
                 rel= node.last_action["args"].get("rel","")
                 srcs= node.last_action["args"].get("src",[])
-                if srcs:
+                if srcs and rel not in self.undirected_relations:
                     self.ban_edges.add((srcs[0], rel))
             return False
         return True
