@@ -18,6 +18,7 @@ import logging
 from io import StringIO
 import jsonlines
 from tqdm import tqdm
+from openai import BadRequestError
 
 from tot.agent.GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
 from tot.prompts.graph_prompts import (
@@ -158,8 +159,25 @@ def main():
         list_handler = ListHandler(agent.debug_log)
         planner_logger.addHandler(list_handler)
 
-        # 调用 TOT
-        agent.run(question, gt_answer)
+        # —— 调用 TOT，捕获 400 ↘︎
+        try:
+            agent.run(question, gt_answer)
+        except BadRequestError as e:
+            # 只拦截 context length 超限，其余错误保持抛出
+            if "context length" in str(e):
+                logger.warning("Skip qid=%s : prompt too long (%s)", qid, e)
+                stats["halted"] += 1
+                outputs.append({
+                    "qid": qid,
+                    "question": question,
+                    "model_answer": None,
+                    "gt_answer": gt_answer,
+                    "finished": False,
+                    "error": "context_length_exceeded",
+                })
+                continue            # 立刻进入下一题
+            else:
+                raise
 
         # -------- 解除挂钩 ----------
         planner_logger.removeHandler(list_handler)

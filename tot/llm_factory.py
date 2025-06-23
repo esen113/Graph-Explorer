@@ -2,26 +2,59 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
 from accelerate import init_empty_weights, infer_auto_device_map
 import torch
 
+import os
+import datetime
+import pathlib
+import tiktoken
+import logging
+from openai import BadRequestError
+
+logger = logging.getLogger(__name__)
+
 
 class OpenAIWrapper:
     def __init__(self, api_key, model="gpt-3.5-turbo"):
-        import openai, os
+        import openai
         os.environ["OPENAI_API_KEY"] = api_key
         self.client = openai.OpenAI()
         self.model = model
+        # 用 tiktoken 预先拿到对应 encoder；如果模型没专用编码器就退到 cl100k
+        try:
+            self.enc = tiktoken.encoding_for_model(model)
+        except KeyError:
+            self.enc = tiktoken.get_encoding("cl100k_base")
 
+    # --------- ↓↓↓ 仅改动 invoke ↓↓↓ ---------
     def invoke(self, prompt, *, expect_json=False, **kw):
         extra = {}
         if expect_json:
             extra["response_format"] = {"type": "json_object"}
 
-        rsp = self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            **extra,
-            **kw
-        )
-        return rsp.choices[0].message.content
+        # 1) 统计 token 数
+        n_tok = len(self.enc.encode(prompt))
+        logger.debug("[OpenAIWrapper] prompt tokens=%d", n_tok)
+
+        try:
+            rsp = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                **extra,
+                **kw
+            )
+            return rsp.choices[0].message.content.strip()
+        except BadRequestError as e:
+            # 2) 若触发 context 长度错误，把 prompt 落盘
+            if "context length" in str(e):
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                dump_dir = pathlib.Path("oversize_prompts")
+                dump_dir.mkdir(exist_ok=True)
+                fname = dump_dir / f"ctxlen_{n_tok}_{ts}.txt"
+                fname.write_text(prompt, encoding="utf-8")
+                logger.warning(
+                    "[OpenAIWrapper] context_length_exceeded! prompt saved to %s",
+                    fname,
+                )
+            raise   # 让上层逻辑决定怎么处理
 
 
 class HFWrapper:
