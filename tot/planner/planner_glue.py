@@ -55,18 +55,17 @@ def plan(
         top_k=3,
     )
 
-    entity_types  = list(dict.fromkeys(_only_types(ents.values())))
+    entity_types  = _only_types(ents.values())
     concept_types = [t.title() for t in label.get("types", [])]
-    kw_types = list(dict.fromkeys(concept_types + entity_types))
+    kw_types = concept_types + entity_types
+    distinct_types = list(dict.fromkeys(kw_types))
 
     # 判断“同型双关键词”是否放行同型 hop
-    only_two_keywords = len(kw_tokens) == 2
-    same_node_type = len(set(entity_types or kw_types)) == 1
-    t = (entity_types or kw_types)[0] if (entity_types or kw_types) else None
-    self_edge_exists = any(
-        edge for edge, (src, dst) in reverse_map.items() if src == dst == t
-    )
-    allow_same_type_hop = only_two_keywords and same_node_type and self_edge_exists
+    duplicate_types = {t for t in kw_types if kw_types.count(t) >= 2}
+    self_edge_types = {
+        src for edge, (src, dst) in reverse_map.items() if src == dst
+    }
+    allow_same_type_hop = bool(duplicate_types & self_edge_types)
 
     # —— 2. 决定 start_types & 匹配模式 —— #
     if len(entity_types) == 1:
@@ -77,7 +76,10 @@ def plan(
         match_policy = "cover_all_unordered"
 
     # —— 3. 路径列举 —— #
-    hop_cap = sum(len(v) for v in kws.values())
+    distinct_cnt = len(distinct_types)
+    dup_cnt      = len(kw_types) - distinct_cnt
+    EXTRA_CAP    = 1
+    hop_cap      = distinct_cnt + min(dup_cnt, EXTRA_CAP)
     logger.debug(
         "[planner] kw_types=%s  start_types=%s  hop_cap=%d",
         kw_types,
