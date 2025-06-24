@@ -30,6 +30,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
+from collections import deque
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass,field
 from tot.planner.select_best_path import pick_best_path
@@ -157,6 +158,9 @@ class GraphAgent:
         self.best_path_hint: List[tuple] = []
         self.entity_hint: Dict[str, str] = {}
 
+        # size of the sliding window for union hash history
+        self.union_window = getattr(args, "union_window", 3)
+
         # root_state_tpl 初始化：加上 allow_multi_src=False
         self.root_state_tpl = {
             "retrieved": {},
@@ -281,6 +285,8 @@ class GraphAgent:
         self.entity_hint = {}
         self.stopped = False
         self.root: SearchNode = None
+
+
 
     def _hard_reset(self):
         """
@@ -740,17 +746,6 @@ class GraphAgent:
             for (nid, reason) in bad_ids:
                 detail_lines.append(f"✖ from {nid} → {reason}")
 
-            # ---------- NEW stuck logic ----------
-            curr_action  = action
-            last_action  = st.get("last_action")
-            same_action  = (curr_action == last_action)
-
-            same_union   = (set(union_results) == set(st.get("last_union", [])))
-
-            st["stuck"]  = same_action and same_union
-            st["last_union"]  = list(union_results)
-            # -------------------------------------
-
             # 若全部失败 / union 为空 => 第一行就返回 ERROR
             # ---------- NEW ★ 覆盖逻辑 ----------
             if len(ok_ids) == 0 or len(union_results) == 0:
@@ -781,6 +776,12 @@ class GraphAgent:
                 st["last_action"] = action
                 return (obs_text, False, None, 0)
             # ---------- NEW END ----------
+
+            # ---- record union hash for stuck detection ----
+            if union_results:
+                h = hash(frozenset(union_results))
+                uh = st.setdefault("union_hist", deque(maxlen=self.union_window))
+                uh.append(h)
 
             if union_results:
                 st["retr_phase"] = "POSTHOP"
@@ -818,7 +819,6 @@ class GraphAgent:
                 + "\n".join(union_lines)
             )
             # ---------- NEW END ----------
-            st.setdefault("union_hist", []).append(list(union_results))
             st.pop("last_err_code", None)
             st["last_action"] = action
             return (obs_text, False, None, len(union_results))
@@ -859,6 +859,14 @@ class GraphAgent:
         })
         c= len(node.state["retrieved"])
 
+        # ---- new union repeat detection ----
+        union_hist = node.state.get("union_hist", [])
+        too_repetitive = False
+        if node.parent and len(union_hist) == self.union_window:
+            same_union = len(set(union_hist)) == 1
+            same_action = node.last_action == getattr(node.parent, "last_action", None)
+            too_repetitive = same_union and same_action
+
         is_err= obs.startswith("ERROR") or ("Mixed action types detected" in obs)
         if is_err:
             sd["error_streak"]+=1
@@ -871,6 +879,8 @@ class GraphAgent:
         old_ret= sd["retr_cnt_hist"]
 
         reasons=[]
+        if too_repetitive:
+            reasons.append("union_repeat")
         if sd["error_streak"]>=10:
             reasons.append("error_streak≥3")
         if obs in old_obs:
@@ -1027,8 +1037,9 @@ class GraphAgent:
                 self.entity_hint = {}
 
         # root
-        root_st= copy.deepcopy(self.root_state_tpl)
-        root_st["stuck_detector"]={
+        root_st = copy.deepcopy(self.root_state_tpl)
+        root_st["union_hist"] = deque(maxlen=self.union_window)
+        root_st["stuck_detector"] = {
             "obs_history":[],
             "retr_cnt_hist":[],
             "error_streak":0,

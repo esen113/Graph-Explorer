@@ -23,6 +23,7 @@ def test_entity_hint_preserved(monkeypatch):
     agent = GA.GraphAgent.__new__(GA.GraphAgent)
     agent.use_planner_hint = True
     agent.no_fallback_resolve = False
+    agent.union_window = 3
     agent.retriever = None
     agent.llm = types.SimpleNamespace()
     agent.temperature = 0.0
