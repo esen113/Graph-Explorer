@@ -369,7 +369,14 @@ class GraphAgent:
 
         return hint_block + ent_block + ev_header + q_line + base_text
 
-    def _prompt(self, scratch:str, phase:str, st=None) -> str:
+    def _prompt(
+        self,
+        scratch: str,
+        phase: str,
+        st=None,
+        *,
+        append_sys_hint: bool = True
+    ) -> str:
         text = self._render_prompt(scratch)
         if phase == "thought" and st:
             err = st.get("last_err_code")
@@ -387,14 +394,15 @@ class GraphAgent:
                     + "\nStart your next Thought like: 'Thought: I should Hop \u2026'"
                 )
         self.debug_log.append(f"[PROMPT-{phase.upper()}] len={len(text.split())}tok")
-        return (
-            text
-            + (
-                "\n\nSystem: Respond with 'Thought: <your thought>' only."
-                if phase == "thought"
-                else "\n\nSystem: Output ONE Action JSON."
-            )
-        )
+
+        sys_hint = ""
+        if append_sys_hint:
+            if phase == "thought":
+                sys_hint = "\n\nSystem: Respond with 'Thought: <your thought>' only."
+            elif phase == "action":
+                sys_hint = "\n\nSystem: Output ONE Action JSON."
+
+        return text + sys_hint
 
     def _call_llm(self, prompt: str, phase: str) -> str:
         resp = self.llm.invoke(
@@ -837,83 +845,83 @@ class GraphAgent:
             reasons.append("deep_neg≥3")
 
         if reasons:
-            sd["stuck"]= True
-            node.delta+= f"\n[STUCK: {','.join(reasons)}]"
+            sd["stuck"] = True
+            sd["reasons"] = reasons
+            node.delta += f"\n[STUCK: {','.join(reasons)}]"
         else:
-            sd["stuck"]= False
+            sd["stuck"] = False
+            sd["reasons"] = []
 
         old_obs.append(obs)
         sd["obs_history"]= old_obs[-6:]
         old_ret.append(c)
         sd["retr_cnt_hist"]= old_ret[-6:]
 
-    def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int)->str:
-        reflection_inst= (
-            "You are stuck.\n"
-            f"Depth={node.depth}, attempt={attempt}\n"
-            f"Failed Action (raw): {fail_action.get('_raw_aline','<none>')}\n"
-            f"Observation (exec-return): {obs}\n\n"
-            "Please reflect (in plain text) on why it might fail, or how to fix it.\n"
-            "No JSON, just reflection text."
+    def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int) -> str:
+        reasons = node.state.get("stuck_detector", {}).get("reasons", [])
+        reason_txt = (
+            "Stuck-reasons: " + ", ".join(reasons) + "\n" if reasons else ""
         )
-        big_scratch= node.scratchpad + "\n[Reflection Request]\n" + reflection_inst
-        return self._prompt(big_scratch, "thought")
 
-    def _reflection_action_prompt(self, node:SearchNode, reflection_text:str)->str:
-        new_action_inst=(
-            f"You just wrote this reflection:\n<reflection>\n{reflection_text}\n</reflection>\n\n"
-            "Now propose ONE new Action JSON (with 'name' and 'args'), "
-            "ensuring it aligns with or addresses your reflection above."
+        prompt = (
+            "You are stuck in the search task.\n"
+            f"{reason_txt}"
+            f"Depth = {node.depth}, Reflection attempt #{attempt}\n"
+            f"Failed raw Action \u2192 {fail_action.get('_raw_aline', '<none>')}\n"
+            f"Returned Observation \u2192 {obs}\n\n"
+            "Analyse **briefly** why it failed **AND** output ONE new Action JSON that fixes it.\n"
+            "\u683c\u5f0f\u8981\u6c42\uff1a\u5148\u5199\u4e00\u884c 'Reason: ...'\uff08\u2264 2 \u53e5\uff09\uff0c\u4e0b\u4e00\u884c\u76f4\u63a5\u7ed9 Action JSON.\n"
+            "\u793a\u4f8b\uff1a\n"
+            "Reason: rel_invalid, need to try reverse hop.\n"
+            '{"name": "Hop", "args": {"src": ["123"], "rel": "Disease-localizes-Anatomy", "k": 1, "reverse": true}}\n'
         )
-        big_scratch= node.scratchpad + "\n[Reflection Action]\n" + new_action_inst
-        return self._prompt(big_scratch, "action")
 
-    def _reflection_and_retry(self, node:SearchNode, fail_action:dict, fail_obs:str, max_ref=2)->"SearchNode":
+
+        big_scratch = node.scratchpad + "\n[Reflection]\n" + prompt
+        # 关闭系统 JSON 指令，避免和我们自订格式冲突
+        return self._prompt(big_scratch, "thought", append_sys_hint=False)
+
+    def _reflection_and_retry(self, node:SearchNode, fail_action:dict, fail_obs:str, max_ref=2) -> "SearchNode":
         for i in range(max_ref):
-            # (A) Reflection text
-            rpromptA= self._reflection_text_prompt(node, fail_action, fail_obs, i+1)
-            reflection_text = self._call_llm(rpromptA, "reflection")
-            self.debug_log.append(f"Reflection: {reflection_text}")
-            reflection_delta= node.delta+ "\n[Reflection Text]: "+ reflection_text
-            child_ref= SearchNode(copy.deepcopy(node.state), reflection_delta, node.depth+1, node)
-            node.children.append(child_ref)
+            rprompt = self._reflection_text_prompt(node, fail_action, fail_obs, i + 1)
+            resp = self._call_llm(rprompt, "reflection")
 
-            # (C) new Action
-            rpromptC= self._reflection_action_prompt(child_ref, reflection_text)
-            rresp = self._call_llm(rpromptC, "action")
-            try:
-                new_a= self._parse_action(rresp)
-            except json.JSONDecodeError:
-                parse_fail= SearchNode(
-                    copy.deepcopy(child_ref.state),
-                    child_ref.delta+f"\n[Action parse fail => got: {rresp}]",
-                    child_ref.depth+1,
-                    child_ref
-                )
-                parse_fail.failed= True
-                child_ref.children.append(parse_fail)
+            # === 先在所有非空行里找首个以 '{' 开头的行 ===
+            lines = [l for l in resp.splitlines() if l.strip()]
+            json_line = next((l.strip() for l in lines if l.lstrip().startswith("{")), None)
+            if not json_line:
+                # 找不到合法 JSON，继续下一轮 reflection
                 continue
 
-            new_st= copy.deepcopy(child_ref.state)
-            ob2, dn2, an2, newc2 = self._exec_single(new_a, new_st)
-            self._log("observation", ob2)
-            child_delta= (
-                child_ref.delta
-                + f"\nAction: {json.dumps(new_a, ensure_ascii=False)}\nObservation: {ob2}"
+            reason_line = next((l for l in lines if l.lower().startswith("reason")), "")
+
+            try:
+                new_a = self._parse_action(json_line)
+            except json.JSONDecodeError:
+                continue
+
+            new_st = copy.deepcopy(node.state)
+            ob2, dn2, an2, _ = self._exec_single(new_a, new_st)
+            child_delta = (
+                node.delta
+                + f"\n[Reflection] {reason_line}"
+                + f"\nAction: {json_line}\nObservation: {ob2}"
             )
-            child2= SearchNode(new_st, child_delta, child_ref.depth+1, child_ref)
-            child2.last_action= new_a
-            child2.finished= dn2
-            child2.answer= an2
+            child = SearchNode(new_st, child_delta, node.depth + 1, node)
+            child.last_action = new_a
+            child.finished = dn2
+            child.answer = an2
 
-            self._stuck_detector(child2, ob2)
-            child_ref.children.append(child2)
+            self._stuck_detector(child, ob2)
+            node.children.append(child)
 
-            if not ob2.startswith("ERROR") and not child2.state["stuck_detector"]["stuck"]:
-                return child2
+            if not ob2.startswith("ERROR") and not child.state["stuck_detector"]["stuck"]:
+                return child
             else:
-                child2.failed= True
+                child.failed = True
         return None
+
+
 
     def _backtrack(self, node:SearchNode)->"SearchNode":
         node.failed= True
