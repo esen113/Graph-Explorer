@@ -99,6 +99,8 @@ def main():
     ap.add_argument("--faiss_gpu", action="store_true")
     ap.add_argument("--no_fallback_resolve", action="store_true",
                     help="Disable fallback entity resolver when planner hint fails")
+    ap.add_argument("--eval_mode", default="exact", choices=["exact", "gpt4"],
+                    help="Scoring method: exact or gpt4")
 
     args = ap.parse_args()
 
@@ -146,7 +148,7 @@ def main():
     planner_logger = logging.getLogger("tot.planner")
     planner_logger.setLevel(logging.DEBUG)
 
-    stats = {"correct": 0, "incorrect": 0, "halted": 0}
+    stats = {"score_sum": 0.0, "halted": 0}
     outputs = []
 
     for idx, qa in tqdm(enumerate(qa_pairs), desc="Running TOT", total=len(qa_pairs)):
@@ -176,11 +178,15 @@ def main():
                     "gt_answer": gt_answer,
                     "finished": False,
                     "error": "context_length_exceeded",
+                    "gpt4_score": 0.0,
                 })
+                # keep numerator & denominator consistent
+                stats["score_sum"] += 0.0
+                planner_logger.removeHandler(list_handler)
                 continue            # 立刻进入下一题
             else:
+                planner_logger.removeHandler(list_handler)
                 raise
-
         # -------- 解除挂钩 ----------
         planner_logger.removeHandler(list_handler)
 
@@ -211,13 +217,11 @@ def main():
                     fp.write(seg + "\n\n")
 
         # =========== 判断结果 ================
-        if agent.is_finished():
-            if agent.is_correct():
-                stats["correct"] += 1
-            else:
-                stats["incorrect"] += 1
-        else:
+        if not agent.is_finished():
             stats["halted"] += 1
+
+        # unfinished runs yield score=0.0, which is fine for averaging
+        stats["score_sum"] += agent.get_score()
 
         outputs.append({
             "qid": qid,
@@ -225,14 +229,16 @@ def main():
             "model_answer": agent.answer,
             "gt_answer": gt_answer,
             "finished": agent.is_finished(),
+            "gpt4_score": agent.get_score(),
         })
 
     # 结果写出
     with jsonlines.open(args.save_file, "w") as w:
         w.write_all(outputs)
 
-    print(f"Done. correct={stats['correct']}, incorrect={stats['incorrect']}, "
-          f"halted={stats['halted']} / total={len(outputs)}")
+    avg_score = stats["score_sum"] / len(outputs)
+    print(f"Avg GPT4score: {avg_score:.4f}")
+    print(f"Done. halted={stats['halted']} / total={len(outputs)}")
 
 
 if __name__ == "__main__":
