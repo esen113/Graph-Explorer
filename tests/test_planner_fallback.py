@@ -32,6 +32,9 @@ def test_entity_hint_preserved(monkeypatch):
         "last_features": [],
         "allow_multi_src": False,
         "retrieved_nodes": [],
+        "union_hist": [],
+        "retr_phase": "INIT",
+        "retr_after_hop": False,
     }
     agent.allowed_relations = set()
     agent.reverse_map = {}
