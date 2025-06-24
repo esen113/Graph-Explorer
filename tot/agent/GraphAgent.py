@@ -30,6 +30,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
+from gpt4_eval import gpt4_score
 from dataclasses import dataclass,field
 from tot.planner.select_best_path import pick_best_path
 
@@ -129,6 +130,7 @@ class GraphAgent:
         self.agent_prompt= prompt_tmpl
         self.llm = llm
         self.temperature = getattr(args, "temperature", 0.0)
+        self.eval_mode = getattr(args, "eval_mode", "exact")
 
         # 加载图
         with open(os.path.join(args.path,"graph.json"), encoding="utf-8") as f:
@@ -270,6 +272,7 @@ class GraphAgent:
         self.hop_counter = 0
         self.finished = False
         self.answer = ""
+        self.score = 0.0
         self.best_path = ""
         self.best_path_hint = []
         self.entity_hint = {}
@@ -924,6 +927,9 @@ class GraphAgent:
 
     # ---------------- TOT 主循环 ----------------
     def run(self, question: str, answer: str):
+        # —— 每次新样本必须把 score 归零，否则异常/跳题会把上一次分值带过来 —— #
+        self.score = 0.0
+
         print(f">>> [GraphAgent.run] start. question={question!r}, gt_answer={answer!r}")
         self.question= question
         self.key= answer
@@ -1064,6 +1070,12 @@ class GraphAgent:
 
         self._mark_failures(root)
 
+        mode = getattr(self, "eval_mode", "exact")
+        if mode == "gpt4":
+            self.score = gpt4_score(self.question, self.key, self.answer)
+        else:
+            self.score = 1.0 if EM(self.answer, self.key) else 0.0
+
     def _mark_failures(self, node:SearchNode)->bool:
         if node.finished:
             return True
@@ -1090,5 +1102,9 @@ class GraphAgent:
     def is_finished(self)->bool:
         return self.finished
 
-    def is_correct(self)->bool:
-        return EM(self.answer, self.key)
+    def get_score(self) -> float:
+        """返回 0.0–1.0 的分值"""
+        return getattr(self, "score", 0.0)
+
+    def is_correct(self) -> bool:
+        return self.get_score() >= 0.5
