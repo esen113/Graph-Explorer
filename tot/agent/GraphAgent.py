@@ -159,11 +159,14 @@ class GraphAgent:
 
         # root_state_tpl 初始化：加上 allow_multi_src=False
         self.root_state_tpl = {
-            "retrieved":{},
-            "last_relations":[],
-            "last_features":[],
+            "retrieved": {},
+            "last_relations": [],
+            "last_features": [],
             "allow_multi_src": False,
-            "retrieved_nodes": []
+            "retrieved_nodes": [],
+            "union_hist": [],
+            "retr_phase": "INIT",      # INIT | POSTHOP | DONE
+            "retr_after_hop": False,
         }
 
         # ------- mutable runtime state -------
@@ -519,15 +522,28 @@ class GraphAgent:
 
         # ---------- ★ 0. 顺序合法性检查 ----------
         prev_name = st.get("last_action", {}).get("name")
+        phase = st.get("retr_phase", "INIT")
         if prev_name == "RetrieveNode":
-            if fn == "RetrieveNode":
-                return (False, "repeated_retrieve", val_extra)
-            if fn != "Hop":
+            if fn != "Hop" and phase != "INIT":
                 return (False, "need_hop_after_retrieve", val_extra)
         elif prev_name == "Hop":
             if fn not in {"Hop", "Finish"}:
                 return (False, "need_hop_chain", val_extra)
         # -----------------------------------------
+
+        if fn=="RetrieveNode":
+            if st.get("last_action", {}).get("name") == "RetrieveNode":
+                return (False, "repeated_retrieve", val_extra)
+
+            phase = st.get("retr_phase", "INIT")
+            if phase == "INIT":
+                pass
+            elif phase == "POSTHOP":
+                if st.get("retr_after_hop"):
+                    return (False, "retr_budget_exhausted", val_extra)
+            else:  # phase == "DONE"
+                return (False, "retr_budget_exhausted", val_extra)
+            return (True, "", val_extra)
 
         if fn=="NodeFeature":
             if args.get("id") not in st["retrieved"]:
@@ -633,6 +649,9 @@ class GraphAgent:
             st["last_relations"]= list(relu)
             st["last_features"]= list(featu)
             obs_text = self._format_candidates(nodes)
+            if st.get("retr_phase") == "POSTHOP":
+                st["retr_after_hop"] = True
+                st["retr_phase"] = "DONE"
             st.pop("last_err_code", None)
             st["last_action"] = action
             return (obs_text, False, None, len(pairs))
@@ -763,6 +782,10 @@ class GraphAgent:
                 return (obs_text, False, None, 0)
             # ---------- NEW END ----------
 
+            if union_results:
+                st["retr_phase"] = "POSTHOP"
+                st["retr_after_hop"] = False
+
             # 首次单节点成功 => 解锁 allow_multi_src
             src_list= args_local.get("src",[])
             if len(src_list)==1 and len(ok_ids)==1:
@@ -795,6 +818,7 @@ class GraphAgent:
                 + "\n".join(union_lines)
             )
             # ---------- NEW END ----------
+            st.setdefault("union_hist", []).append(list(union_results))
             st.pop("last_err_code", None)
             st["last_action"] = action
             return (obs_text, False, None, len(union_results))
