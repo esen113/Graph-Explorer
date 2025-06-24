@@ -658,11 +658,23 @@ class GraphAgent:
                     and not results
                     and (rel in self.undirected_relations)
                 ):
-                    results = list(
-                        self.gfunc.hop_k([nid], rel, k=kval, reverse=not rev)
+                    alt_rev = not rev
+                    node_type = (
+                        self.g_evidence.get(nid, {}).get("type")
+                        or self.gfunc.graph_index[nid]["features"].get("node_type", "")
                     )
-                    tried_auto_reverse = True
-                    if not results:
+                    ok_dir, _ = self._check_hop_direction(
+                        node_type, rel, alt_rev, nid, st
+                    )
+                    if ok_dir:
+                        results = list(
+                            self.gfunc.hop_k([nid], rel, k=kval, reverse=alt_rev)
+                        )
+                        tried_auto_reverse = True
+                        if not results:
+                            auto_reverse_fail = True
+                    else:
+                        tried_auto_reverse = True
                         auto_reverse_fail = True
 
                 union_results.update(results)
