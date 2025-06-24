@@ -100,3 +100,10 @@ def test_auto_reverse_fail():
     res, detail = hop_stub(gfunc, "P1", "Gene-participates-Pathway", undirected_relations=ALL_REL)
     assert set(res) == set()
     assert "(auto-reverse-fail)" in detail
+
+
+def test_hop_k_no_neighbor_returns_empty():
+    gfunc = build_graph()
+    # G1 has no outgoing Gene-participates-Pathway edges
+    results = gfunc.hop_k(["G1"], "Gene-participates-Pathway")
+    assert results == set()

@@ -67,6 +67,8 @@ class graph_funcs:
     def hop_k(self, ids, rel, k=1, reverse=False):
         """
         如果 reverse=True，则调用 hop_once_reverse; 否则 hop_once 正向。
+        当某个节点在指定方向上没有邻居时，返回空集合，
+        而不是把原节点自身回传，避免产生自环假象。
         """
         cur = set(ids)
         for _ in range(k):
@@ -77,6 +79,7 @@ class graph_funcs:
             else:
                 nxt = self.hop_once(cur, rel)
             if not nxt:
+                cur = set()
                 break
             cur = nxt
         return cur
