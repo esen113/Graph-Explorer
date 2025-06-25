@@ -630,22 +630,23 @@ class GraphAgent:
         if not ok:
             obs_text = self._error(err, fn, st)
             st["last_err_code"] = err
-            return (obs_text, False, None, 0)
+            return (obs_text, False, None, 0, False)
 
         if fn=="RetrieveNode":
             kw= args_local.get("keyword","").strip()
+            old_total = len(st.get("retrieved", {}))
             # ---- NEW: forbid retrieving pure node-type keyword -------------------
             if kw.lower() in self._nodetype_keywords:
                 obs_text = self._error("nodetype_keyword")
                 st["last_err_code"] = "nodetype_keyword"
                 st["last_action"]   = action
-                return (obs_text, False, None, 0)
+                return (obs_text, False, None, 0, False)
             # ----------------------------------------------------------------------
             if kw in self.used_keywords_global:
                 obs_text = "ERROR: repeated keyword"
                 st["last_err_code"] = "repeated_keyword"
                 st["last_action"] = action
-                return (obs_text, False, None, 0)
+                return (obs_text, False, None, 0, False)
             self.used_keywords_global.add(kw)
 
             pairs = self.retriever.search_and_filter(
@@ -657,7 +658,7 @@ class GraphAgent:
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
                 st["last_action"] = action
-                return (obs_text, False, None, 0)
+                return (obs_text, False, None, 0, False)
 
             nodes=[]
             relu, featu= set(), set()
@@ -694,10 +695,13 @@ class GraphAgent:
                 st["retr_phase"] = "DONE"
             st.pop("last_err_code", None)
             st["last_action"] = action
-            return (obs_text, False, None, len(pairs))
+            new_total = len(st.get("retrieved", {}))
+            progress = new_total > old_total
+            return (obs_text, False, None, len(pairs), progress)
 
         if fn=="Hop":
             rel = args_local.get("rel","")
+            old_total = len(st.get("retrieved", {}))
             rev = bool(args_local.get("reverse",False))
             kval= int(args_local.get("k",1))
 
@@ -808,7 +812,7 @@ class GraphAgent:
                 else:
                     st["last_err_code"] = "all_src_failed"
                 st["last_action"] = action
-                return (obs_text, False, None, 0)
+                return (obs_text, False, None, 0, False)
             # ---------- NEW END ----------
 
             # ---- record union hash for stuck detection ----
@@ -855,7 +859,9 @@ class GraphAgent:
             # ---------- NEW END ----------
             st.pop("last_err_code", None)
             st["last_action"] = action
-            return (obs_text, False, None, len(union_results))
+            new_total = len(st.get("retrieved", {}))
+            progress = new_total > old_total
+            return (obs_text, False, None, len(union_results), progress)
 
         if fn=="NodeFeature":
             tid= args_local.get("id","")
@@ -865,25 +871,36 @@ class GraphAgent:
                 obs_text = "value_missing: The requested feature is missing."
                 st["last_err_code"] = "value_missing"
                 st["last_action"] = action
-                return (obs_text, False, None, 0)
+                return (obs_text, False, None, 0, False)
             obs_text = f"{attr}: {val}"
             st.pop("last_err_code", None)
             st["last_action"] = action
-            return (obs_text, False, None, 0)
+            return (obs_text, False, None, 0, False)
 
         if fn=="Finish":
             obs_text = f"Finish: {args_local.get('final answer','')}"
             st.pop("last_err_code", None)
             st["last_action"] = action
-            return (obs_text, True, args_local.get("final answer",""), 0)
+            return (obs_text, True, args_local.get("final answer",""), 0, False)
 
         obs_text = "ERROR: unknown_fn"
         st["last_err_code"] = "unknown_fn"
         st["last_action"] = action
-        return (obs_text, False, None, 0)
+        return (obs_text, False, None, 0, False)
 
     # ---------------- stuck + reflection ----------------
-    def _stuck_detector(self, node:SearchNode, obs:str):
+    def _reset_stuck_state(self, sd: dict):
+        """Forcefully clear the stuck_detector sliding window and counters."""
+        sd["obs_history"].clear()
+        sd["retr_cnt_hist"].clear()
+        if "union_hist" in sd:
+            sd["union_hist"].clear()
+        sd["error_streak"] = 0
+        sd["neg_streak"] = 0
+        sd["stuck"] = False
+
+    # ---------------- stuck + reflection ----------------
+    def _stuck_detector(self, node:SearchNode, obs:str, *, progress: bool = False):
         sd= node.state.setdefault("stuck_detector",{
             "obs_history":[],
             "retr_cnt_hist":[],
@@ -891,10 +908,19 @@ class GraphAgent:
             "neg_streak":0,
             "stuck":False
         })
+        if "union_hist" not in sd:
+            uh = node.state.get("union_hist")
+            if uh is None:
+                uh = deque(maxlen=self.union_window)
+                node.state["union_hist"] = uh
+            sd["union_hist"] = uh
+        if progress:
+            self._reset_stuck_state(sd)
+
         c= len(node.state["retrieved"])
 
         # ---- new union repeat detection ----
-        union_hist = node.state.get("union_hist", [])
+        union_hist = sd.get("union_hist", [])
         too_repetitive = False
         if node.parent and len(union_hist) == self.union_window:
             same_union = len(set(union_hist)) == 1
@@ -981,7 +1007,7 @@ class GraphAgent:
                 continue
 
             new_st = copy.deepcopy(node.state)
-            ob2, dn2, an2, _ = self._exec_single(new_a, new_st)
+            ob2, dn2, an2, _, progress = self._exec_single(new_a, new_st)
             child_delta = (
                 node.delta
                 + f"\n[Reflection] {reason_line}"
@@ -992,7 +1018,7 @@ class GraphAgent:
             child.finished = dn2
             child.answer = an2
 
-            self._stuck_detector(child, ob2)
+            self._stuck_detector(child, ob2, progress=progress)
             node.children.append(child)
 
             if not ob2.startswith("ERROR") and not child.state["stuck_detector"]["stuck"]:
@@ -1074,11 +1100,12 @@ class GraphAgent:
         root_st = copy.deepcopy(self.root_state_tpl)
         root_st["union_hist"] = deque(maxlen=self.union_window)
         root_st["stuck_detector"] = {
-            "obs_history":[],
-            "retr_cnt_hist":[],
-            "error_streak":0,
-            "neg_streak":0,
-            "stuck":False
+            "obs_history": [],
+            "retr_cnt_hist": [],
+            "union_hist": root_st["union_hist"],
+            "error_streak": 0,
+            "neg_streak": 0,
+            "stuck": False,
         }
         root= SearchNode(root_st,"",0,None)
         self.root= root
@@ -1102,7 +1129,7 @@ class GraphAgent:
                     current.delta+f"\nThought: {t}\nAction: {aline}\nObservation: {ob}",
                     current.depth+1, current
                 )
-                self._stuck_detector(fail_child, ob)
+                self._stuck_detector(fail_child, ob, progress=False)
                 fail_child.failed= True
                 current.children.append(fail_child)
                 fail_action = {"_raw_aline": aline}
@@ -1118,7 +1145,7 @@ class GraphAgent:
                 continue
 
             new_st= copy.deepcopy(current.state)
-            ob, done, an, newc = self._exec_single(aobj, new_st)
+            ob, done, an, newc, progress = self._exec_single(aobj, new_st)
             self._log("observation", ob)
             c_delta=(
                 current.delta
@@ -1131,7 +1158,7 @@ class GraphAgent:
             child.finished= done
             child.answer= an
 
-            self._stuck_detector(child, ob)
+            self._stuck_detector(child, ob, progress=progress)
             current.children.append(child)
 
             if done:
