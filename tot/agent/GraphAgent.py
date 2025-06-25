@@ -64,7 +64,8 @@ _ERROR_MESSAGES = {
         "multi-source hop requires all src nodes to share the same node_type",
     "need_hop_after_retrieve": "You must Hop right after a RetrieveNode.",
     "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
-    "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed."
+    "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
+    "nodetype_keyword": "you can only retrieve entity not nodetype"
 }
 
 def _norm(s: Any) -> str:
@@ -160,6 +161,21 @@ class GraphAgent:
 
         # size of the sliding window for union hash history
         self.union_window = getattr(args, "union_window", 3)
+
+        # \u3010NEW\u3011keywords representing node types
+        self._nodetype_keywords = {
+            "anatomy",
+            "biological process",
+            "cellular component",
+            "compound",
+            "disease",
+            "gene",
+            "molecular function",
+            "pathway",
+            "pharmacologic class",
+            "side effect",
+            "symptom",
+        }
 
         # root_state_tpl 初始化：加上 allow_multi_src=False
         self.root_state_tpl = {
@@ -618,6 +634,13 @@ class GraphAgent:
 
         if fn=="RetrieveNode":
             kw= args_local.get("keyword","").strip()
+            # ---- NEW: forbid retrieving pure node-type keyword -------------------
+            if kw.lower() in self._nodetype_keywords:
+                obs_text = self._error("nodetype_keyword")
+                st["last_err_code"] = "nodetype_keyword"
+                st["last_action"]   = action
+                return (obs_text, False, None, 0)
+            # ----------------------------------------------------------------------
             if kw in self.used_keywords_global:
                 obs_text = "ERROR: repeated keyword"
                 st["last_err_code"] = "repeated_keyword"
