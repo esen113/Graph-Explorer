@@ -35,7 +35,7 @@ def test_stuck_union_repeat(agent):
     node = GA.SearchNode(st, "", 1, parent)
     node.last_action = parent.last_action
 
-    agent._stuck_detector(node, "Observation: OK")
+    agent._stuck_detector(node, "Observation: OK", progress=False)
     sd = node.state["stuck_detector"]
     assert sd["stuck"]
     assert "union_repeat" in sd["reasons"]
@@ -51,5 +51,21 @@ def test_not_stuck_when_union_changes(agent):
     node = GA.SearchNode(st, "", 1, parent)
     node.last_action = parent.last_action
 
-    agent._stuck_detector(node, "Observation: ok")
+    agent._stuck_detector(node, "Observation: ok", progress=False)
     assert not node.state["stuck_detector"]["stuck"]
+
+
+def test_progress_resets_state(agent):
+    st = copy.deepcopy(agent.root_state_tpl)
+    st["union_hist"] = deque([1, 1, 1], maxlen=agent.union_window)
+    node = GA.SearchNode(st, "", 0, None)
+
+    agent._stuck_detector(node, "ERROR: foo", progress=False)
+    assert node.state["stuck_detector"]["error_streak"] == 1
+    assert len(node.state["stuck_detector"]["union_hist"]) == 3
+
+    agent._stuck_detector(node, "Observation: good", progress=True)
+    sd = node.state["stuck_detector"]
+    assert sd["error_streak"] == 0
+    assert sd["neg_streak"] == 0
+    assert list(sd["union_hist"]) == []
