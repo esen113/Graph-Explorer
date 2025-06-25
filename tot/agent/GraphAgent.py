@@ -391,11 +391,15 @@ class GraphAgent:
             err = st.get("last_err_code")
             _tips = {
                 "need_hop_after_retrieve":
-                    "System-Tip: You just retrieved candidates; now Hop with ONE of them.",
-                "need_hop_chain":
-                    "System-Tip: Keep hopping (or Finish); don\u2019t start another Retrieve.",
+                    "System-Tip: You just retrieved; now Hop with ONE candidate.",
+                "need_hop_chain": (
+                    "System-Tip: After a Hop, either Hop again or Finish. "
+                    "You may insert ONE Retrieve right after the first Hop if needed."
+                ),
                 "repeated_retrieve":
-                    "System-Tip: Avoid consecutive RetrieveNode; reuse the shown candidates.",
+                    "System-Tip: Don\u2019t call Retrieve twice in a row.",
+                "retr_budget_exhausted":
+                    "System-Tip: You already retrieved after this Hop; keep hopping or finish."
             }
             if err in _tips:
                 text += (
@@ -533,7 +537,14 @@ class GraphAgent:
             if fn != "Hop" and phase != "INIT":
                 return (False, "need_hop_after_retrieve", val_extra)
         elif prev_name == "Hop":
-            if fn not in {"Hop", "Finish"}:
+            # ✅ 允许 Hop 之后插 EXACTLY ONE Retrieve
+            if (
+                fn == "RetrieveNode"
+                and phase == "POSTHOP"
+                and not st.get("retr_after_hop", False)
+            ):
+                pass          # ← 放行这一次
+            elif fn not in {"Hop", "Finish"}:
                 return (False, "need_hop_chain", val_extra)
         # -----------------------------------------
 
