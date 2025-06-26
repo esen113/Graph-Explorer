@@ -7,7 +7,7 @@ import datetime
 import pathlib
 import tiktoken
 import logging
-from openai import BadRequestError
+from openai import BadRequestError, HTTPStatusError
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +42,20 @@ class OpenAIWrapper:
                 **kw
             )
             return rsp.choices[0].message.content.strip()
+        except HTTPStatusError as e:
+            if e.status_code == 400 and "context length" in str(e):
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                dump_dir = pathlib.Path("oversize_prompts")
+                dump_dir.mkdir(exist_ok=True)
+                fname = dump_dir / f"ctxlen_{n_tok}_{ts}.txt"
+                fname.write_text(prompt, encoding="utf-8")
+                logger.warning(
+                    "[OpenAIWrapper] context_length_exceeded! prompt saved to %s",
+                    fname,
+                )
+            raise
         except BadRequestError as e:
-            # 2) 若触发 context 长度错误，把 prompt 落盘
+            # 兼容旧 SDK
             if "context length" in str(e):
                 ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 dump_dir = pathlib.Path("oversize_prompts")
