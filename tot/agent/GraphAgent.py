@@ -429,7 +429,11 @@ class GraphAgent:
             if phase == "thought":
                 sys_hint = "\n\nSystem: Respond with 'Thought: <your thought>' only."
             elif phase == "action":
-                sys_hint = "\n\nSystem: Output ONE Action JSON."
+                sys_hint = (
+                    "\n\nSystem: If the previous Thought already output a valid "
+                    "Action JSON, copy **exactly the same JSON** here. "
+                    "Otherwise output ONE Action JSON."
+                )
 
         return text + sys_hint
 
@@ -1117,11 +1121,32 @@ class GraphAgent:
             print(f">>> [GraphAgent.run] LOOP step={step}, finished={self.finished}, stopped={self.stopped}")
             step+=1
             # (1) Thought
-            t = self._call_llm(self._prompt(current.scratchpad, "thought", current.state), "thought")
-            # (2) Action
-            aline = self._call_llm(self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state), "action")
+            t = self._call_llm(
+                self._prompt(current.scratchpad, "thought", current.state),
+                "thought",
+            )
+
+            # (2) Action (may reuse JSON from Thought)
             try:
-                aobj= self._parse_action(aline)
+                thought_json = None
+                aline = None
+                for ln in (l.strip() for l in t.splitlines() if l.strip()):
+                    if ln.startswith("{"):
+                        try:
+                            thought_json = self._parse_action(ln)
+                            aline = ln
+                            break
+                        except json.JSONDecodeError:
+                            pass
+
+                if thought_json is not None:
+                    aobj = thought_json
+                else:
+                    aline = self._call_llm(
+                        self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state),
+                        "action",
+                    )
+                    aobj = self._parse_action(aline)
             except json.JSONDecodeError:
                 ob= "parse error: Could not parse your JSON."
                 fail_child= SearchNode(
