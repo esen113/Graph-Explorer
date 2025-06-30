@@ -18,7 +18,7 @@ import logging
 from io import StringIO
 import jsonlines
 from tqdm import tqdm
-from openai import BadRequestError, HTTPStatusError
+from openai import BadRequestError, APIStatusError as HTTPStatusError
 
 from tot.agent.GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
 from tot.prompts.graph_prompts import (
