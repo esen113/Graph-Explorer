@@ -7,7 +7,7 @@ import datetime
 import pathlib
 import tiktoken
 import logging
-from openai import BadRequestError, HTTPStatusError
+from openai import BadRequestError, APIStatusError as HTTPStatusError
 
 logger = logging.getLogger(__name__)
 
