@@ -79,9 +79,12 @@ def main():
     group.add_argument("--openai_api_key", help="OpenAI API Key")
     group.add_argument("--model_path", help="Path to local HF model")
 
-    ap.add_argument("--llm_backend", choices=["openai", "hf_local"],
-                    default="openai",
-                    help="openai=远程 GPT，hf_local=本地 HuggingFace 权重")
+    ap.add_argument(
+        "--llm_backend",
+        choices=["openai", "hf_local", "hf_chat"],
+        default="openai",
+        help="openai=远程 GPT，hf_local=本地 HuggingFace 权重, hf_chat=使用聊天模板的本地 HuggingFace 模型",
+    )
     ap.add_argument("--save_file", required=True)
 
     # optional
@@ -107,8 +110,8 @@ def main():
     if args.llm_backend == "openai" and not args.openai_api_key:
         ap.error("--openai requires --openai_api_key")
 
-    if args.llm_backend == "hf_local" and not args.model_path:
-        ap.error("--hf_local requires --model_path")
+    if args.llm_backend in {"hf_local", "hf_chat"} and not args.model_path:
+        ap.error(f"--{args.llm_backend} requires --model_path")
 
     from tot.llm_factory import get_llm
     if args.llm_backend == "openai":
@@ -116,8 +119,10 @@ def main():
         llm = get_llm(
             "openai", api_key=args.openai_api_key, model=args.llm_version
         )
-    else:
+    elif args.llm_backend == "hf_local":
         llm = get_llm("hf_local", model_path=args.model_path)
+    else:
+        llm = get_llm("hf_chat", model_path=args.model_path)
 
     # 读取 data.json
     qa_file = os.path.join(args.path, "data.json")

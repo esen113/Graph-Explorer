@@ -2,6 +2,8 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
 from accelerate import init_empty_weights, infer_auto_device_map
 import torch
 
+from tot.chat_hf_wrapper import ChatHFWrapper
+
 import os
 import datetime
 import pathlib
@@ -117,4 +119,9 @@ class HFWrapper:
 
 
 def get_llm(backend, **p):
-    return {"openai": OpenAIWrapper, "hf_local": HFWrapper}[backend](**p)
+    backends = {
+        "openai": OpenAIWrapper,
+        "hf_local": HFWrapper,
+        "hf_chat": ChatHFWrapper,
+    }
+    return backends[backend](**p)
