@@ -1019,7 +1019,7 @@ Reason: wrong direction, need reverse Hop.
         # 关闭系统 JSON 指令，避免和我们自订格式冲突
         return self._prompt(big_scratch, "thought", append_sys_hint=False)
 
-    def _reflection_and_retry(self, node:SearchNode, fail_action:dict, fail_obs:str, max_ref=2) -> "SearchNode":
+    def _reflection_and_retry(self, node:SearchNode, fail_action:dict, fail_obs:str, max_ref=5) -> "SearchNode":
         for i in range(max_ref):
             rprompt = self._reflection_text_prompt(node, fail_action, fail_obs, i + 1)
             resp = self._call_llm(rprompt, "reflection")
