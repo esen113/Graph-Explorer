@@ -59,7 +59,7 @@ At every step write
 • **Thought** – what you still need to figure out
 • **ONE Action** – a single JSON function call
 
-Currently you can use **four** graph functions
+Currently you can use **Three** graph functions
 
 1. RetrieveNode{{"keyword":"..."}}
    ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
@@ -68,10 +68,7 @@ Currently you can use **four** graph functions
    ↔ walk *REL* for k ≤ 3 hops;
      if "reverse":true, it tries the inverse direction
 
-3. NodeFeature{{"id":"ID","attr":"name"}}
-   ↔ read the **name** attribute of a retrieved node.
-
-4. Finish{{"final answer":"..."}}
+3. Finish{{"final answer":"..."}}
    ↔ output the answer and stop.
 
 _Workflow guideline_
@@ -86,7 +83,6 @@ _Workflow guideline_
       `ERROR: maybe_you_need_reverse`,
       you must immediately retry the SAME Hop
       but with `"reverse": true` (or `false` if you had `true`).**
-   - If you want a node’s specific attribute, use `NodeFeature{"id":"…","attr":"…"}`
    - If you need to retrieve another keyword, do `RetrieveNode{"keyword":"…"}` again (with a different keyword).
    - **Note:** The first time you do `Hop`, you must only pick **one** source node. After **one successful Hop**, you **may** hop multiple source nodes at once if needed.
 
@@ -97,17 +93,12 @@ _Workflow guideline_
 _Hard rules_ — must not break
 
 1. **ONE Action per line**; different Action types must be separate lines, otherwise only the first action is executed.
-2. After a `RetrieveNode`, the **very next Action** must be either a `Hop` or a `NodeFeature` on exactly one of those retrieved IDs.
-3. After retrieving multiple candidates, pick exactly **ONE** candidate ID (the most relevant) for the next `Hop` or `NodeFeature` — *until* you’ve done a single successful Hop.
-4. `"rel"` of `Hop` must come from the last Observation’s listed relations. Do not invent new relations.
-5. `Hop{"k":…}` must be in range 1–3.
-6. Only allowed to read `"attr":"name"`.
-7. If you have the final answer, call `Finish[…]`. Do not write any more Thought/Action after finishing.
-8. Once you have done a first successful Hop, you may do multi-node Hop, e.g. `"src":["id1","id2"]`, to handle partial success or batch queries, if needed.
-
-**Additionally**:
-- If some nodes in a multi-node Hop are invalid or require reverse direction, the system might report partial success. Keep going with the valid subset, or fix those failing nodes individually if you wish.
-- Reflection & Backtracking: If you get stuck (ERROR or repeated fail), you will reflect in plain text, then propose a new single Action JSON.
+2. After a `RetrieveNode`, the **very next Action** must be a `Hop`.
+3. `"rel"` of `Hop` must come from the last Observation’s listed relations. Do not invent new relations.
+4. If you have the final answer, call `Finish[…]`
+5. Once you have done a first successful Hop, you may do multi-node Hop, e.g. `"src":["id1","id2"]`, to handle partial success or batch queries, if needed.
+6. If some nodes in a multi-node Hop are invalid or require reverse direction, the system might report partial success. Keep going with the valid subset, or fix those failing nodes individually if you wish.
+7. Reflection & Backtracking: If you get stuck (ERROR or repeated fail), you will reflect in plain text, then propose a new single Action JSON.
 """))
 
 # ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
@@ -115,26 +106,26 @@ _raw_biomedical = escape_braces(dedent("""
 {
 Question: Are there any side effects of using compound Malathion?
 
-Thought 1: We need to retrieve the node ID for the compound Malathion.
-{"name":"RetrieveNode","args":{"keyword":"Malathion"}}
+Thought : We need to retrieve the node ID for the compound Malathion.
+Action : {"name":"RetrieveNode","args":{"keyword":"Malathion"}}
 
-Observation 1:
+Observation :
 Candidates:
 [DB00772] relations=[Compound-binds-Gene, Compound-causes-Side Effect]
          features=[name：Malathion, node_type：Compound]
 
-Thought 2: Now hop via Compound-causes-Side Effect to see the side-effects.
-{"name":"Hop","args":{"src":["DB00772"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
+Thought : Now hop via Compound-causes-Side Effect to see the side-effects.
+Action : {"name":"Hop","args":{"src":["DB00772"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
 
-Observation 2:
+Observation :
 Hop results via rel=Compound-causes-Side Effect (reverse=False):
-✔ from DB00772 → 5 hits ['C0009763', 'C0441713', 'C0006435', 'C1325847', 'C0332687']
+✔ from DB00772 → 2 hits ['C0009763', 'C0441713']
 Union:
 [C0009763|Side_Effect] … Conjunctivitis
 [C0441713|Side_Effect] … Chemical injury
 
-Thought 3: We have the side-effect nodes, so we can finish.
-{"name":"Finish","args":{"final answer":"Yes. Examples: Conjunctivitis, Chemical injury."}}
+Thought : We have the side-effect nodes, so we can finish.
+Action :{"name":"Finish","args":{"final answer":"Yes. Examples: Conjunctivitis, Chemical injury."}}
 }
 """))
 
