@@ -484,6 +484,8 @@ class GraphAgent:
 
     def _parse_action(self, line:str)->dict:
         try:
+            # --- 兼容旧 prompt：把 {{  }} 压成合法 JSON ---
+            line = line.replace("{{", "{").replace("}}", "}")
             act = json.loads(line)
             if not isinstance(act, dict):
                 raise ValueError("json parse error")
