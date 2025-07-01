@@ -105,7 +105,9 @@ Currently you can use **Three** graph functions
 
 * Always give real IDs, not placeholders like `"id of X"`.  
 * If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type, otherwise the engine may return a partial-success error.  
-* Keep Thoughts concise; reserve JSON only for Action lines.  
+* Keep Thoughts concise; reserve JSON only for Action lines.
+
+"""))
 
 # ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
 _raw_biomedical = escape_braces(dedent("""
