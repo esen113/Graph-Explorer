@@ -23,8 +23,11 @@ dependencies = [
     "sentence-transformers>=2.5",    # 与 torch2.x 兼容
     # 轻量 Faiss：Linux & x86 Mac ok，M1 可选跳过
     "faiss-cpu; platform_machine!='arm64'",
-    "transformers>=4.41",
+    "transformers>=4.36",       # >=4.36 才有 chat_template 支持
     "accelerate>=0.29",
+    "huggingface-hub>=0.23",
+    "sentencepiece",
+    "safetensors",
 ]
 
 # ——★ 可选 GPU 额外依赖 ★——
@@ -36,7 +39,16 @@ gpu = [
     "torchaudio>=2.2",
     # 纯 CUDA 插件（可按需）
     "bitsandbytes>=0.43.1",
-    "xformers>=0.0.25"
+    "xformers>=0.0.25",
+    "flash-attn>=2.4.0"
+]
+
+hf = [
+    "transformers>=4.36",
+    "accelerate>=0.29",
+    "huggingface-hub>=0.23",
+    "sentencepiece",
+    "safetensors",
 ]
 
 [project.scripts]

@@ -18,6 +18,12 @@ Install the library itself with:
 pip install -e .
 ```
 
+To include extras for the HuggingFace backend and GPU acceleration:
+
+```bash
+pip install "tot-agent[hf,gpu]"  # or hf only
+```
+
 The command above uses the dependencies defined in `pyproject.toml`.
 
 ## Usage
