@@ -71,35 +71,41 @@ Currently you can use **Three** graph functions
 3. Finish{{"final answer":"..."}}
    ↔ output the answer and stop.
 
-_Workflow guideline_
+### Workflow guideline
 
-1. **Start** with `RetrieveNode{"keyword":"..."}` to get the target’s ID(s).
-2. Read the returned node(s)’ **Relations** / **Features** shown in the Observation.
+1. **Start** with `RetrieveNode` to obtain the target ID(s).  
+2. Inspect the Observation (relations & features) that came back.  
+3. **Decide** your next step:  
 
-3. **Decide** your next step based on that Observation:
-   - If you want more neighbors, use `Hop{"src":[…], "rel":"REL", "k":1, "reverse":false}`
-   - If you need to traverse the relation in reverse, set `"reverse":true`
-   - **If the Observation starts with
-      `ERROR: maybe_you_need_reverse`,
-      you must immediately retry the SAME Hop
-      but with `"reverse": true` (or `false` if you had `true`).**
-   - If you need to retrieve another keyword, do `RetrieveNode{"keyword":"…"}` again (with a different keyword).
-   - **Note:** The first time you do `Hop`, you must only pick **one** source node. After **one successful Hop**, you **may** hop multiple source nodes at once if needed.
+   • Explore neighbours with `Hop{…}`.  
+   • If the Observation begins with  
+   `ERROR: maybe_you_need_reverse`  
+   → immediately retry the *same* Hop, toggling `"reverse"`.  
+   • After the **first successful Hop** you may do *one* extra `RetrieveNode` (e.g. to switch keywords) **before** hopping again.  
 
-4. Once you know the final answer, call `Finish{"final answer":"…"}`.
+   **Important:** The very first Hop must use **one** `src` ID. After that succeeds you may hop multiple sources at once.
+
+4. When you are sure of the answer, call `Finish{…}`.
 
 ---
 
-_Hard rules_ — must not break
+### Hard rules — do **NOT** break these
 
-1. **ONE Action per line**; different Action types must be separate lines, otherwise only the first action is executed.
-2. After a `RetrieveNode`, the **very next Action** must be a `Hop`.
-3. `"rel"` of `Hop` must come from the last Observation’s listed relations. Do not invent new relations.
-4. If you have the final answer, call `Finish[…]`
-5. Once you have done a first successful Hop, you may do multi-node Hop, e.g. `"src":["id1","id2"]`, to handle partial success or batch queries, if needed.
-6. If some nodes in a multi-node Hop are invalid or require reverse direction, the system might report partial success. Keep going with the valid subset, or fix those failing nodes individually if you wish.
-7. Reflection & Backtracking: If you get stuck (ERROR or repeated fail), you will reflect in plain text, then propose a new single Action JSON.
-"""))
+1. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).  
+2. After a `RetrieveNode`, the **very next Action** must be a `Hop`. Two consecutive retrieves are forbidden.  
+3. During the first Hop you must supply exactly **one** `src` ID.  
+4. The `"rel"` you hop must appear in the last Observation; do not invent relations.  
+5. `Hop{"k":…}` must be 1 – 3.  
+6. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
+7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** line explaining why (≤ 2 sentences) and propose one new Action JSON to fix it.
+
+---
+
+#### Extra tips
+
+* Always give real IDs, not placeholders like `"id of X"`.  
+* If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type, otherwise the engine may return a partial-success error.  
+* Keep Thoughts concise; reserve JSON only for Action lines.  
 
 # ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
 _raw_biomedical = escape_braces(dedent("""
