@@ -470,7 +470,27 @@ class GraphAgent:
 
         return text + sys_hint
 
+    def _max_ctx_len(self) -> int:
+        """Return max token length for current LLM."""
+        if hasattr(self.llm, "model"):
+            return getattr(getattr(self.llm, "model", None), "config", {}).get(
+                "max_position_embeddings", 4096
+            )
+        else:
+            tbl = {
+                "gpt-3.5-turbo": 16384,
+                "gpt-4o": 128000,
+                "gpt-4-turbo": 128000,
+            }
+            return tbl.get(getattr(self.llm, "model", None), 16384)
+
     def _call_llm(self, prompt: str, phase: str) -> str:
+        max_len = self._max_ctx_len()
+        if len(self.llm.enc.encode(prompt)) > max_len - 256:
+            raise RuntimeError(
+                f"prompt too long: {len(self.llm.enc.encode(prompt))} > {max_len}"
+            )
+
         resp = self.llm.invoke(
             prompt,
             temperature=self.temperature,

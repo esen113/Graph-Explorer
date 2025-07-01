@@ -13,6 +13,8 @@ class ChatHFWrapper:
                  max_new_tokens: int = 256):
         self.tok = AutoTokenizer.from_pretrained(model_path,
                                                  trust_remote_code=True)
+        # attach tokenizer as encoder for token counting
+        self.enc = self.tok
         self.model = AutoModelForCausalLM.from_pretrained(
             model_path,
             torch_dtype=dtype,

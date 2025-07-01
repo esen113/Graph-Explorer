@@ -212,6 +212,25 @@ def main():
             else:
                 planner_logger.removeHandler(list_handler)
                 raise
+        except RuntimeError as e:
+            if "prompt too long" in str(e):
+                logger.warning("Skip qid=%s : prompt too long (%s)", qid, e)
+                stats["halted"] += 1
+                outputs.append({
+                    "qid": qid,
+                    "question": question,
+                    "model_answer": None,
+                    "gt_answer": gt_answer,
+                    "finished": False,
+                    "error": "context_length_exceeded",
+                    "gpt4_score": 0.0,
+                })
+                stats["score_sum"] += 0.0
+                planner_logger.removeHandler(list_handler)
+                continue
+            else:
+                planner_logger.removeHandler(list_handler)
+                raise
         # -------- 解除挂钩 ----------
         planner_logger.removeHandler(list_handler)
 
