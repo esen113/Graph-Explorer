@@ -112,24 +112,30 @@ _Hard rules_ — must not break
 
 # ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
 _raw_biomedical = escape_braces(dedent("""
-{{
-Question: Example question?
+{
+Question: Are there any side effects of using compound Malathion?
 
-Thought 1: Figure out the node to retrieve.
-{{"name":"RetrieveNode","args":{{"keyword":"Something"}}}}
+Thought 1: We need to retrieve the node ID for the compound Malathion.
+{"name":"RetrieveNode","args":{"keyword":"Malathion"}}
 
-Observation 1: Node X retrieved.
-Relations: [...]
-Features: [...]
+Observation 1:
+Candidates:
+[DB00772] relations=[Compound-binds-Gene, Compound-causes-Side Effect]
+         features=[name：Malathion, node_type：Compound]
 
-Thought 2: Explore something else
-{{"name":"Hop","args":{{"src":["X"],"rel":"REL","k":1},"reverse":false}}}
+Thought 2: Now hop via Compound-causes-Side Effect to see the side-effects.
+{"name":"Hop","args":{"src":["DB00772"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
 
-Observation 2: [...some ids...]
+Observation 2:
+Hop results via rel=Compound-causes-Side Effect (reverse=False):
+✔ from DB00772 → 5 hits ['C0009763', 'C0441713', 'C0006435', 'C1325847', 'C0332687']
+Union:
+[C0009763|Side_Effect] … Conjunctivitis
+[C0441713|Side_Effect] … Chemical injury
 
-Thought 3: ...
-{{"name":"Finish","args":{{"final answer":"some answer"}}}}
-}}
+Thought 3: We have the side-effect nodes, so we can finish.
+{"name":"Finish","args":{"final answer":"Yes. Examples: Conjunctivitis, Chemical injury."}}
+}
 """))
 
 
