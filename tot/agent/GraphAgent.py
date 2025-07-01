@@ -68,6 +68,18 @@ _ERROR_MESSAGES = {
     "nodetype_keyword": "you can only retrieve entity not nodetype"
 }
 
+# ---- Validation helper copy (English) ----
+_TIPS_EN = {
+    "need_hop_after_retrieve":
+        "Next step must be Hop: pick one ID from last Observation.",
+    "need_hop_chain":
+        "After Hop you may only Hop again or Finish. One extra Retrieve is allowed right after the first successful Hop.",
+    "repeated_retrieve":
+        "Consecutive Retrieve calls are forbidden.",
+    "retr_budget_exhausted":
+        "Extra Retrieve already used for this Hop-chain."
+}
+
 def _norm(s: Any) -> str:
     """
     把输入统一成『小写、单空格分隔』的纯字符串。
@@ -405,22 +417,43 @@ class GraphAgent:
         text = self._render_prompt(scratch)
         if phase == "thought" and st:
             err = st.get("last_err_code")
-            _tips = {
-                "need_hop_after_retrieve":
-                    "System-Tip: You just retrieved; now Hop with ONE candidate.",
-                "need_hop_chain": (
-                    "System-Tip: After a Hop, either Hop again or Finish. "
-                    "You may insert ONE Retrieve right after the first Hop if needed."
-                ),
-                "repeated_retrieve":
-                    "System-Tip: Don\u2019t call Retrieve twice in a row.",
-                "retr_budget_exhausted":
-                    "System-Tip: You already retrieved after this Hop; keep hopping or finish."
-            }
-            if err in _tips:
+            if err in _TIPS_EN:
+                hop_hint = "Hop"
+                last = st.get("last_action", {})
+                if last.get("name") == "Hop":
+                    aid = last.get("args", {}).get("src", [])
+                    rel = last.get("args", {}).get("rel", "")
+                    if aid:
+                        hop_hint += f" from {aid[0]}"
+                    if rel:
+                        hop_hint += f" via {rel}"
                 text += (
-                    "\n\n" + _tips[err]
-                    + "\nStart your next Thought like: 'Thought: I should Hop \u2026'"
+                    "\n\n" + _TIPS_EN[err]
+                    + f"\nStart next Thought like: Thought: I should {hop_hint} \u2026"
+                )
+
+            sd = st.get("stuck_detector", {})
+            if sd.get("stuck"):
+                reason_map = {
+                    "union_repeat"       : "Union hasn’t changed; try a different `rel` or toggle `reverse`.",
+                    "error_streak≥3"     : "Multiple consecutive errors — consider a Reflection.",
+                    "retr_not_increasing": "Hop brought no new nodes; adjust `k` or relation.",
+                    "deep_neg≥3"         : "Deep tree with little progress; step back and reflect."
+                }
+                reasons = sd.get("reasons", [])
+                hint = " · ".join(reason_map[r] for r in reasons if r in reason_map)
+                hop_hint = "Hop"
+                last = st.get("last_action", {})
+                if last.get("name") == "Hop":
+                    aid = last.get("args", {}).get("src", [])
+                    rel = last.get("args", {}).get("rel", "")
+                    if aid:
+                        hop_hint += f" from {aid[0]}"
+                    if rel:
+                        hop_hint += f" via {rel}"
+                text += (
+                    "\n\nStuck-Hint: " + hint
+                    + f"\nStart next Thought like: Thought: I should {hop_hint} \u2026"
                 )
         self.debug_log.append(f"[PROMPT-{phase.upper()}] len={len(text.split())}tok")
 
@@ -964,23 +997,22 @@ class GraphAgent:
         sd["retr_cnt_hist"]= old_ret[-6:]
 
     def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int) -> str:
-        reasons = node.state.get("stuck_detector", {}).get("reasons", [])
-        reason_txt = (
-            "Stuck-reasons: " + ", ".join(reasons) + "\n" if reasons else ""
-        )
+        last_valid = json.dumps(node.state.get('last_action', {}), ensure_ascii=False)
+        prompt = f"""
+You seem stuck.
 
-        prompt = (
-            "You are stuck in the search task.\n"
-            f"{reason_txt}"
-            f"Depth = {node.depth}, Reflection attempt #{attempt}\n"
-            f"Failed raw Action \u2192 {fail_action.get('_raw_aline', '<none>')}\n"
-            f"Returned Observation \u2192 {obs}\n\n"
-            "Analyse **briefly** why it failed **AND** output ONE new Action JSON that fixes it.\n"
-            "\u683c\u5f0f\u8981\u6c42\uff1a\u5148\u5199\u4e00\u884c 'Reason: ...'\uff08\u2264 2 \u53e5\uff09\uff0c\u4e0b\u4e00\u884c\u76f4\u63a5\u7ed9 Action JSON.\n"
-            "\u793a\u4f8b\uff1a\n"
-            "Reason: rel_invalid, need to try reverse hop.\n"
-            '{"name": "Hop", "args": {"src": ["123"], "rel": "Disease-localizes-Anatomy", "k": 1, "reverse": true}}\n'
-        )
+Depth = {node.depth} Reflection attempt #{attempt}
+Last valid Action → {last_valid}
+Error message     → {obs}
+
+Write **two lines only**:
+1. `Reason: <≤ 15 words why it failed>`
+2. ONE corrected Action JSON (change only what is necessary).
+
+Example
+Reason: wrong direction, need reverse Hop.
+{{"name":"Hop","args":{{"src":["123"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":true}}}}
+"""
 
 
         big_scratch = node.scratchpad + "\n[Reflection]\n" + prompt
