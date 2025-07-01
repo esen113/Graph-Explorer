@@ -78,6 +78,8 @@ class HFWrapper:
         self.tok = AutoTokenizer.from_pretrained(
             model_path, trust_remote_code=True
         )
+        # attach tokenizer as encoder for token counting
+        self.enc = self.tok
 
         with init_empty_weights():
             _tmp = AutoModelForCausalLM.from_pretrained(
