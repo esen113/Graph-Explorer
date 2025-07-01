@@ -57,6 +57,16 @@ python -m tot.run --path tot/data \
        --save_file result.json
 ```
 
+If your model provides a chat template, use the new `hf_chat` backend to
+automatically apply it:
+
+```bash
+python -m tot.run --path tot/data \
+       --llm_backend hf_chat \
+       --model_path meta-llama/Llama-3.1-8B-Instruct \
+       --save_file result.json
+```
+
 When the program requires JSON responses (the same places where the OpenAI
 backend sets `expect_json=True`), the local model backend automatically adds
 the line `(Respond in pure JSON only.)` to the prompt so that HuggingFace models
