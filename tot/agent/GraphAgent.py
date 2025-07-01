@@ -569,7 +569,8 @@ class GraphAgent:
         # -----------------------------------------
 
         if fn=="RetrieveNode":
-            if st.get("last_action", {}).get("name") == "RetrieveNode":
+            prev = st.get("last_action", {})
+            if prev.get("name") == "RetrieveNode" and "last_err_code" not in st:
                 return (False, "repeated_retrieve", val_extra)
 
             phase = st.get("retr_phase", "INIT")
@@ -643,13 +644,11 @@ class GraphAgent:
             if kw.lower() in self._nodetype_keywords:
                 obs_text = self._error("nodetype_keyword")
                 st["last_err_code"] = "nodetype_keyword"
-                st["last_action"]   = action
                 return (obs_text, False, None, 0, False)
             # ----------------------------------------------------------------------
             if kw in self.used_keywords_global:
                 obs_text = "ERROR: repeated keyword"
                 st["last_err_code"] = "repeated_keyword"
-                st["last_action"] = action
                 return (obs_text, False, None, 0, False)
             self.used_keywords_global.add(kw)
 
@@ -661,7 +660,6 @@ class GraphAgent:
             if not pairs:
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
-                st["last_action"] = action
                 return (obs_text, False, None, 0, False)
 
             nodes=[]
@@ -698,9 +696,10 @@ class GraphAgent:
                 st["retr_after_hop"] = True
                 st["retr_phase"] = "DONE"
             st.pop("last_err_code", None)
-            st["last_action"] = action
             new_total = len(st.get("retrieved", {}))
             progress = new_total > old_total
+            if progress:
+                st["last_action"] = action
             return (obs_text, False, None, len(pairs), progress)
 
         if fn=="Hop":
@@ -815,7 +814,6 @@ class GraphAgent:
                     st["last_err_code"] = reason
                 else:
                     st["last_err_code"] = "all_src_failed"
-                st["last_action"] = action
                 return (obs_text, False, None, 0, False)
             # ---------- NEW END ----------
 
@@ -862,9 +860,10 @@ class GraphAgent:
             )
             # ---------- NEW END ----------
             st.pop("last_err_code", None)
-            st["last_action"] = action
             new_total = len(st.get("retrieved", {}))
             progress = new_total > old_total
+            if progress:
+                st["last_action"] = action
             return (obs_text, False, None, len(union_results), progress)
 
         if fn=="NodeFeature":
@@ -874,11 +873,9 @@ class GraphAgent:
             if val is None:
                 obs_text = "value_missing: The requested feature is missing."
                 st["last_err_code"] = "value_missing"
-                st["last_action"] = action
                 return (obs_text, False, None, 0, False)
             obs_text = f"{attr}: {val}"
             st.pop("last_err_code", None)
-            st["last_action"] = action
             return (obs_text, False, None, 0, False)
 
         if fn=="Finish":
@@ -889,7 +886,6 @@ class GraphAgent:
 
         obs_text = "ERROR: unknown_fn"
         st["last_err_code"] = "unknown_fn"
-        st["last_action"] = action
         return (obs_text, False, None, 0, False)
 
     # ---------------- stuck + reflection ----------------
