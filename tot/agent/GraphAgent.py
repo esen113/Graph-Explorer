@@ -473,9 +473,11 @@ class GraphAgent:
     def _max_ctx_len(self) -> int:
         """Return max token length for current LLM."""
         if hasattr(self.llm, "model"):
-            return getattr(getattr(self.llm, "model", None), "config", {}).get(
-                "max_position_embeddings", 4096
-            )
+            cfg = getattr(self.llm.model, "config", None)
+            if cfg is not None:
+                if isinstance(cfg, dict):
+                    return cfg.get("max_position_embeddings", 4096)
+                return getattr(cfg, "max_position_embeddings", 4096)
         else:
             tbl = {
                 "gpt-3.5-turbo": 16384,
