@@ -135,6 +135,42 @@ Union:
 Thought : We have the side-effect nodes, so we can finish.
 Action :{"name":"Finish","args":{"final answer":"Yes. Examples: Conjunctivitis, Chemical injury."}}
 }
+
+
+### Example: find a compound that treats BOTH Disease-A and Disease-B ###
+
+Question: Which compound can treat both Rheumatoid Arthritis and Asthma?
+
+Thought: I should retrieve Rheumatoid Arthritis first.
+Action: {"name":"RetrieveNode","args":{"keyword":"Rheumatoid Arthritis"}}
+
+Observation: Candidates:
+[DOID:7148] …
+
+Thought: Now hop via "Compound-treats-Disease" to get all compounds for RA.
+Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":3,"reverse":false}}
+
+Observation: Hop results …  
+Union:  
+[C001] …  
+[C002] …
+
+Thought: Next, retrieve Asthma.
+Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
+
+Observation: Candidates:
+[DOID:2841] …
+
+Thought: Hop from Asthma through the same relation.
+Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":3,"reverse":false}}
+
+Observation: Hop results …  
+Union:  
+[C002] …  
+[C003] …
+
+Thought: Intersect the two compound sets → C002 is common.
+Action: {"name":"Finish","args":{"final answer":"C002"}}
 """))
 
 
