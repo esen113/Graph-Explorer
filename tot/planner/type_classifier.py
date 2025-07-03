@@ -7,7 +7,10 @@ from typing import Dict, List, Tuple
 import logging
 from functools import lru_cache
 import numpy as np
-import sentence_transformers
+try:
+    import sentence_transformers  # heavy dependency; may be missing in tests
+except ModuleNotFoundError:  # pragma: no cover - allow import without package
+    sentence_transformers = None
 
 logger = logging.getLogger("tot.planner")
 
@@ -29,7 +32,16 @@ _SIM_LOWCONF = 0.40    # 低于此直接当 entity
 
 @lru_cache(maxsize=1)
 def _load_sim_model():
-    """Load ST model once and encode the 11 node types."""
+    """Load ST model once and encode the 11 node types.
+
+    If ``sentence_transformers`` is unavailable (e.g. during lightweight test
+    runs), a RuntimeError is raised when the model is actually required.
+    """
+    if sentence_transformers is None:
+        raise RuntimeError(
+            "sentence_transformers is required for type classification"
+        )
+
     model = sentence_transformers.SentenceTransformer(_SIM_MODEL_NAME)
     vecs = model.encode(NODE_TYPES, normalize_embeddings=True)
     return model, np.asarray(vecs, dtype="float32")
@@ -175,31 +187,77 @@ def _classify_lowconf_with_llm(low_kw: List[str], llm, *, temperature: float, ma
     return {"types": [], "entities": low_kw}
 
 
-def classify_keywords(keywords: List[str],
-                      llm,
-                      *,
-                      temperature: float = 0.0,
-                      max_retry: int = 5) -> Dict[str, List[str]]:
-    """Classify keywords with similarity first then LLM fallback."""
+def classify_keywords(
+    keywords: List[str],
+    llm,
+    *,
+    temperature: float = 0.0,
+    max_retry: int = 5,
+) -> Dict[str, List[str]]:
+    """One-pass classification with similarity first and LLM fallback.
 
-    prelim, low_conf = _classify_by_similarity(keywords)
+    Each keyword is put into exactly one bucket (types or entities) while
+    preserving the order in ``keywords``. ``types`` remains a simple list of the
+    11 canonical node types for compatibility with ``entity_resolver``.
+    """
 
-    if not low_conf:
-        prelim["types"] = sorted(set(prelim["types"]))
-        prelim["entities"] = sorted(set(prelim["entities"]))
-        return prelim
+    model, type_vecs = _load_sim_model()
 
-    llm_result = _classify_lowconf_with_llm(
-        low_conf,
-        llm,
-        temperature=temperature,
-        max_retry=max_retry,
+    # ``types_map`` records the canonical node-type for each keyword.  Using a
+    # dict avoids duplications when different keywords map to the same type.
+    types_map: Dict[str, str] = {}
+    entities: List[str] = []
+    low_conf: List[str] = []
+
+    # ---- step 1: process keywords sequentially --------------------------------
+    for kw in keywords:
+        kw_norm = _normalize(kw)
+
+        # (a) direct literal match against the 11 node types
+        can_t = CANONICAL_NORM.get(kw_norm)
+        if can_t:
+            types_map[kw] = can_t
+            continue
+
+        # (b) similarity-based guess
+        v = model.encode(kw, normalize_embeddings=True)
+        sims = type_vecs @ v
+        best_idx = int(np.argmax(sims))
+        best_sim = float(sims[best_idx])
+        best_type = NODE_TYPES[best_idx]
+
+        if best_sim >= _SIM_THRESHOLD:
+            # confirm literal closeness; otherwise treat as low confidence
+            if kw_norm in best_type.lower():
+                types_map[kw] = best_type
+            else:
+                low_conf.append(kw)
+        elif best_sim < _SIM_LOWCONF:
+            entities.append(kw)
+        else:
+            low_conf.append(kw)
+
+    # ---- step 2: send the uncertain ones to the LLM ---------------------------
+    if low_conf:
+        llm_res = _classify_lowconf_with_llm(
+            low_conf,
+            llm,
+            temperature=temperature,
+            max_retry=max_retry,
+        )
+
+        # LLM returns ``{"types": [...], "entities": [...]}``
+        for t in llm_res.get("types", []):
+            kw = low_conf.pop(0)
+            types_map[kw] = t
+        entities.extend(llm_res.get("entities", low_conf))
+
+    # ---- step 3: collate results and remove duplicates -----------------------
+    out_types = sorted(set(types_map.values()))
+    out_entities = sorted(
+        {e for e in entities if _normalize(e) not in CANONICAL_NORM}
     )
 
-    final_types = sorted(set(prelim["types"] + llm_result["types"]))
-    final_entities = prelim["entities"] + llm_result["entities"]
-    norm_types = {_normalize(t) for t in final_types}
-    final_entities = [e for e in final_entities if _normalize(e) not in norm_types]
-    return {"types": final_types, "entities": final_entities}
+    return {"types": out_types, "entities": out_entities}
 
 
