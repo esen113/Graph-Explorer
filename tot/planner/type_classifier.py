@@ -5,6 +5,9 @@ import json
 import re
 from typing import Dict, List, Tuple
 import logging
+from functools import lru_cache
+import numpy as np
+import sentence_transformers
 
 logger = logging.getLogger("tot.planner")
 
@@ -17,6 +20,19 @@ NODE_TYPES = [
     "Disease", "Gene", "Molecular Function", "Pathway",
     "Pharmacologic Class", "Side Effect", "Symptom",
 ]
+
+# ---- similarity-based type classifier (global model) ---------------------
+_SIM_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
+_SIM_THRESHOLD = 0.55  # >= 判为 type
+_SIM_LOWCONF = 0.40    # 低于此直接当 entity
+
+
+@lru_cache(maxsize=1)
+def _load_sim_model():
+    """Load ST model once and encode the 11 node types."""
+    model = sentence_transformers.SentenceTransformer(_SIM_MODEL_NAME)
+    vecs = model.encode(NODE_TYPES, normalize_embeddings=True)
+    return model, np.asarray(vecs, dtype="float32")
 
 
 def _normalize(token: str) -> str:
@@ -37,6 +53,26 @@ def as_canonical(word: str) -> str | None:
     """大小写、复数统一后，若是合法 node-type 则返回其规范写法，否则 None"""
     n = _normalize(word)
     return CANONICAL_NORM.get(n)
+
+
+def _classify_by_similarity(keywords: List[str]) -> Tuple[dict, List[str]]:
+    """Return ({{'types': [...], 'entities': [...]}}, low_conf_kw)."""
+    model, type_vecs = _load_sim_model()
+
+    types, entities, low_conf = [], [], []
+    for kw in keywords:
+        v = model.encode(kw, normalize_embeddings=True)
+        sims = type_vecs @ v
+        best_idx = int(np.argmax(sims))
+        best_sim = float(sims[best_idx])
+
+        if best_sim >= _SIM_THRESHOLD:
+            types.append(NODE_TYPES[best_idx])
+        elif best_sim < _SIM_LOWCONF:
+            entities.append(kw)
+        else:
+            low_conf.append(kw)
+    return {"types": types, "entities": entities}, low_conf
 
 
 def _build_prompt(keywords: List[str], N: int) -> str:
@@ -68,55 +104,38 @@ Output JSON **only**, no extra commentary.
     return "You are a biomedical KG assistant.\n" + user_prompt
 
 
-def classify_keywords(keywords: List[str],
-                      llm,
-                      *,
-                      temperature: float = 0.0,
-                      max_retry: int = 5) -> Dict[str, List[str]]:
-    """调 LLM 把关键词分成 {"types": [...], "entities": [...]}。
+def _classify_lowconf_with_llm(low_kw: List[str], llm, *, temperature: float, max_retry: int) -> Dict[str, List[str]]:
+    """Fallback to LLM for low-confidence keywords."""
 
-    若 len(types)+len(entities) != len(keywords)（或有重叠），会自动反馈错误
-    信息给 LLM，最多重试 ``max_retry`` 次（默认 5）。
-    """
+    norm_set = {_normalize(k) for k in low_kw}
 
-    norm_set = {_normalize(k) for k in keywords}
-
-    # ---------- New validator: one-shot covers 3 error types ----------
     def _validate_v2(raw: dict, kw_orig: set[str]) -> Tuple[dict | None, str]:
-        """
-        返回 (result|None, feedback_msg)
-        feedback_msg 同时包含 Missing / Extra / Wrong-bucket 三类信息，
-        若 result 不为 None 则说明校验通过。
-        """
-        types   = [t.strip() for t in raw.get("types", [])]
-        entities= [e.strip() for e in raw.get("entities", [])]
+        types = [t.strip() for t in raw.get("types", [])]
+        entities = [e.strip() for e in raw.get("entities", [])]
         types_l = {_normalize(t) for t in types}
-        ents_l  = {_normalize(e) for e in entities}
+        ents_l = {_normalize(e) for e in entities}
 
         missing = kw_orig - types_l - ents_l
-        extra   = (types_l | ents_l) - kw_orig
-        # wrong-bucket 判定：
-        # • entity 列里出现了「其实是 node-type」的词
-        # • types 列里放了非 node-type（例如 illness 之类的近义词）
-        wrong   = [e for e in entities if as_canonical(e)] + \
-                  [t for t in types    if not as_canonical(t)]
-        # 重复同时出现在两桶 → dup
-        dup     = types_l & ents_l
+        extra = (types_l | ents_l) - kw_orig
+        wrong = [e for e in entities if as_canonical(e)] + [t for t in types if not as_canonical(t)]
+        dup = types_l & ents_l
 
         if not (missing or extra or wrong or dup):
-            # 通过；types 统一 canonical、去重并排序，避免 diff 抖动
             types_can = sorted({as_canonical(t) or t for t in types})
             return {"types": types_can, "entities": entities}, ""
 
         fb = []
-        if missing: fb.append(f"Missing: {sorted(missing)}")
-        if extra:   fb.append(f"Extra: {sorted(extra)}")
-        if wrong:   fb.append(f"Wrong-bucket: {sorted(wrong)}")
-        if dup:     fb.append(f"Duplicated: {sorted(dup)}")
+        if missing:
+            fb.append(f"Missing: {sorted(missing)}")
+        if extra:
+            fb.append(f"Extra: {sorted(extra)}")
+        if wrong:
+            fb.append(f"Wrong-bucket: {sorted(wrong)}")
+        if dup:
+            fb.append(f"Duplicated: {sorted(dup)}")
         return None, " | ".join(fb)
 
-    # ----------- 主循环尝试 -----------
-    base_prompt = _build_prompt(keywords, len(keywords))
+    base_prompt = _build_prompt(low_kw, len(low_kw))
     feedback_tail = ""
     last_raw = None
 
@@ -129,24 +148,19 @@ def classify_keywords(keywords: List[str],
         result, fb_msg = _validate_v2(raw, norm_set)
         if result:
             if attempt > 1:
-                logger.debug(
-                    "[classify_keywords] fixed in retry #%d, fb=%s",
-                    attempt, fb_msg
-                )
+                logger.debug("[classify_keywords] fixed in retry #%d, fb=%s", attempt, fb_msg)
             return result
 
         feedback_tail = (
             "\n\nYour last JSON is invalid.\n"
-            f"Keywords: {keywords}\n"
+            f"Keywords: {low_kw}\n"
             f"{fb_msg}\n"
             "Please output a *corrected* JSON object only. "
             "Do not add or remove keys other than 'types' / 'entities'."
         )
 
-    # 如果多次仍失败，返回最后一次去重版本，避免流程中断
     logger.warning("[classify_keywords] fallback after max retries")
     if last_raw:
-        # canonicalize + 去重 + 排序
         types_f = sorted({as_canonical(t) or t for t in last_raw.get("types", [])})
         norm_types = {_normalize(t) for t in types_f}
         seen = set()
@@ -158,6 +172,34 @@ def classify_keywords(keywords: List[str],
             seen.add(n)
             entities_f.append(e)
         return {"types": types_f, "entities": entities_f}
-    return {"types": [], "entities": keywords}
+    return {"types": [], "entities": low_kw}
+
+
+def classify_keywords(keywords: List[str],
+                      llm,
+                      *,
+                      temperature: float = 0.0,
+                      max_retry: int = 5) -> Dict[str, List[str]]:
+    """Classify keywords with similarity first then LLM fallback."""
+
+    prelim, low_conf = _classify_by_similarity(keywords)
+
+    if not low_conf:
+        prelim["types"] = sorted(set(prelim["types"]))
+        prelim["entities"] = sorted(set(prelim["entities"]))
+        return prelim
+
+    llm_result = _classify_lowconf_with_llm(
+        low_conf,
+        llm,
+        temperature=temperature,
+        max_retry=max_retry,
+    )
+
+    final_types = sorted(set(prelim["types"] + llm_result["types"]))
+    final_entities = prelim["entities"] + llm_result["entities"]
+    norm_types = {_normalize(t) for t in final_types}
+    final_entities = [e for e in final_entities if _normalize(e) not in norm_types]
+    return {"types": final_types, "entities": final_entities}
 
 
