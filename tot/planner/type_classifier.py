@@ -253,9 +253,22 @@ def classify_keywords(
         entities.extend(llm_res.get("entities", low_conf))
 
     # ---- step 3: collate results and remove duplicates -----------------------
+    # ``types_map`` may map multiple keywords to the same canonical node type.
+    # ``canon_type_set`` holds the normalized form of all mapped types so we can
+    # drop exact node-type names from the entity list, preserving old behaviour.
+    canon_type_set = {_normalize(t) for t in types_map.values()}
+    # keep track of keywords that have been classified as a type so they do not
+    # appear in the entity output
+    typed_kw_set = {k for k in types_map}
+
     out_types = sorted(set(types_map.values()))
     out_entities = sorted(
-        {e for e in entities if _normalize(e) not in CANONICAL_NORM}
+        {
+            e
+            for e in entities
+            if _normalize(e) not in canon_type_set  # not one of the 11 types
+            and e not in typed_kw_set               # not a keyword mapped to type
+        }
     )
 
     return {"types": out_types, "entities": out_entities}
