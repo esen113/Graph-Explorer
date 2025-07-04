@@ -18,6 +18,7 @@ from .type_classifier import NODE_TYPES, classify_keywords
 class PlannerResult:
     triples: List[Tuple[str, str, str]]
     entity_bind: dict[str, List[str]] = field(default_factory=dict)
+    kw_types: List[str] = field(default_factory=list)
 
 
 def plan(
@@ -111,7 +112,13 @@ def plan(
     # ② 把 triples 和 entity_bind 一起写入结果
     results: List[PlannerResult] = []
     for p in paths_all:
-        results.append(PlannerResult(triples=p["triples"], entity_bind=bind))
+        results.append(
+            PlannerResult(
+                triples=p["triples"],
+                entity_bind=bind,
+                kw_types=kw_types,
+            )
+        )
     return (results, ents) if return_entities else results
 
 
