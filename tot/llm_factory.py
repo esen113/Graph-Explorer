@@ -20,6 +20,13 @@ class OpenAIWrapper:
         os.environ["OPENAI_API_KEY"] = api_key
         self.client = openai.OpenAI()
         self.model = model
+        # ⭐ new: supply context length for GraphAgent
+        if "gpt-4o" in model or "gpt-4o-mini" in model:
+            self.max_len = 128_000      # 128k ctx
+        elif "gpt-4" in model:
+            self.max_len = 32_000       # 32k ctx
+        else:                           # gpt-3.5-turbo series
+            self.max_len = 16_000       # 16k ctx
         # 用 tiktoken 预先拿到对应 encoder；如果模型没专用编码器就退到 cl100k
         try:
             self.enc = tiktoken.encoding_for_model(model)
