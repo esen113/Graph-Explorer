@@ -1097,7 +1097,13 @@ Reason: wrong direction, need reverse Hop.
 """
 
 
-        big_scratch = node.scratchpad + "\n[Reflection]\n" + prompt
+        # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d
+        big_scratch = (
+            node.scratchpad                    # \u4e4b\u524d\u7684\u5168\u90e8\u8ecc\u8de1
+            + f"\nLatest-Observation:\n{obs}"  # \u5931\u6557\u7684 O
+            + "\n[Reflection]\n"
+            + prompt                           # \u5169\u884c\u6307\u5c0e\u6a21\u677f
+        )
         # 关闭系统 JSON 指令，避免和我们自订格式冲突
         return self._prompt(big_scratch, "thought", append_sys_hint=False)
 
