@@ -3,6 +3,7 @@
 # ------------------------------------------------
 from dataclasses import dataclass, field
 from typing import Any, List, Tuple
+from collections import Counter
 import logging
 
 logger = logging.getLogger("tot.planner")
@@ -17,17 +18,6 @@ from .type_classifier import NODE_TYPES, classify_keywords
 class PlannerResult:
     triples: List[Tuple[str, str, str]]
     entity_bind: dict[str, List[str]] = field(default_factory=dict)
-
-
-def _only_types(values: List[Any]) -> List[str]:
-    return [v[0] if isinstance(v, tuple) else v for v in values]
-
-
-def _extend_unique(seq: List[str], items: List[str]) -> None:
-    """Append items to ``seq`` in order if not already present."""
-    for t in items:
-        if t not in seq:
-            seq.append(t)
 
 
 def plan(
@@ -55,58 +45,72 @@ def plan(
         top_k=3,
     )
 
-    entity_types  = _only_types(ents.values())
+    fixed_types: List[str] = []
+    ambiguous: List[List[str]] = []
+    for tlist in ents.values():
+        (fixed_types if len(tlist) == 1 else ambiguous).append(tlist)
+
     concept_types = [t.title() for t in label.get("types", [])]
-    kw_types = concept_types + entity_types
-    distinct_types = list(dict.fromkeys(kw_types))
+    import itertools
+    paths_all: List[dict] = []
 
-    # 判断“同型双关键词”是否放行同型 hop
-    duplicate_types = {t for t in kw_types if kw_types.count(t) >= 2}
-    self_edge_types = {
-        src for edge, (src, dst) in reverse_map.items() if src == dst
-    }
-    allow_same_type_hop = bool(duplicate_types & self_edge_types)
+    for combo in itertools.product(*ambiguous or [[]]):
+        kw_types = concept_types + fixed_types + list(combo)
 
-    # —— 2. 决定 start_types & 匹配模式 —— #
-    if len(entity_types) == 1:
-        start_types = entity_types
-        match_policy = "ordered_subseq"
-    else:
-        start_types = []
-        match_policy = "cover_all_unordered"
+        distinct_types = list(dict.fromkeys(kw_types))
 
-    # —— 3. 路径列举 —— #
-    distinct_cnt = len(distinct_types)
-    dup_cnt      = len(kw_types) - distinct_cnt
-    EXTRA_CAP    = 1
-    hop_cap      = distinct_cnt + min(dup_cnt, EXTRA_CAP)
-    logger.debug(
-        "[planner] kw_types=%s  start_types=%s  hop_cap=%d",
-        kw_types,
-        start_types,
-        hop_cap,
-    )
-    paths = enumerate_type_paths(
-        start_types=start_types,
-        kw_types=kw_types,
-        max_hops=hop_cap,
-        allow_same_type_hop=allow_same_type_hop,
-        match_policy=match_policy,
-        keyword_types=set(kw_types),
-        entity_anchor=set(entity_types),
-    )
-    if not paths:
+        # 判断“同型双关键词”是否放行同型 hop
+        duplicate_types = {t for t, c in Counter(kw_types).items() if c >= 2}
+        self_edge_types = {
+            src for edge, (src, dst) in reverse_map.items() if src == dst
+        }
+        allow_same_type_hop = bool(duplicate_types & self_edge_types)
+
+        # —— 2. 决定 start_types & 匹配模式 —— #
+        entity_types_combo = fixed_types + list(combo)
+        if len(entity_types_combo) == 1:
+            start_types = entity_types_combo
+            match_policy = "ordered_subseq"
+        else:
+            start_types = []
+            match_policy = "cover_all_unordered"
+
+        # —— 3. 路径列举 —— #
+        distinct_cnt = len(distinct_types)
+        dup_cnt      = len(kw_types) - distinct_cnt
+        EXTRA_CAP    = 1
+        hop_cap      = distinct_cnt + min(dup_cnt, EXTRA_CAP)
+        logger.debug(
+            "[planner] kw_types=%s  start_types=%s  hop_cap=%d",
+            kw_types,
+            start_types,
+            hop_cap,
+        )
+        paths = enumerate_type_paths(
+            start_types=start_types,
+            kw_types=kw_types,
+            max_hops=hop_cap,
+            allow_same_type_hop=allow_same_type_hop,
+            match_policy=match_policy,
+            keyword_types=set(kw_types),
+            entity_anchor=set(entity_types_combo),
+        )
+        paths_all.extend(paths)
+    if not paths_all:
         raise RuntimeError("No valid type-path found")
 
     # —— 4. 打包全部结果 —— #
     # ① 生成 type → 多个实体名 的映射
     bind: dict[str, List[str]] = {}
-    for name, typ in ents.items():  # ents 如 {'cranial nerve II':'Anatomy', ...}
-        bind.setdefault(typ, []).append(name)
+    for name, tlist in ents.items():
+        for t in tlist:
+            lst = bind.setdefault(t, [])
+            if name not in lst:
+                lst.append(name)
 
     # ② 把 triples 和 entity_bind 一起写入结果
     results: List[PlannerResult] = []
-    for p in paths:
+    for p in paths_all:
         results.append(PlannerResult(triples=p["triples"], entity_bind=bind))
     return (results, ents) if return_entities else results
 

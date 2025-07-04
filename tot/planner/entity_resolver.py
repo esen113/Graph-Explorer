@@ -49,6 +49,7 @@ def _gather(retriever: Any, token: str, k: int = 3) -> List[tuple[float, Any]]:
     优先使用新接口 ``search_many_score``/``search_single_score``，
     向后兼容旧接口 ``search_many``/``search_single``。
     """
+    TIE_TOL = 0.03       # ≤3 % 分差算并列
     pairs = []
     if hasattr(retriever, "search_many_score"):
         pairs = retriever.search_many_score(token, k=k)
@@ -70,11 +71,16 @@ def _gather(retriever: Any, token: str, k: int = 3) -> List[tuple[float, Any]]:
         except Exception:
             pairs = []
 
+    cand = [(s, n) for s, n in pairs if s and s >= MIN_SCORE and n]
+    # 按节点名称分组，保留分差≤TIE_TOL
+    by_name = {}
+    for s, n in cand:
+        by_name.setdefault(n["name"].lower(), []).append((s, n))
+
     filtered = []
-    for score, node in pairs:
-        if score is None or score < MIN_SCORE or not node:
-            continue
-        filtered.append((score, node))
+    for lst in by_name.values():
+        top = max(lst, key=lambda x: x[0])[0]
+        filtered.extend([(s, n) for s, n in lst if top - s <= TIE_TOL])
     return filtered
 
 
@@ -87,7 +93,7 @@ def _ask_single(token: str,
                 *,
                 temperature: float = 0.0,
                 model: str = "gpt-3.5-turbo",
-                max_retry: int = 3) -> str:
+                max_retry: int = 3) -> List[str]:
     """
     先用检索的高置信度结果做快速裁决；否则让 LLM 判定，
     且 LLM 返回的 node-type **必须** 来自检索到的候选集合。
@@ -97,9 +103,10 @@ def _ask_single(token: str,
     # 高置信度早裁决
     hi_pairs = [(s, n) for s, n in pairs if s and s >= HI_SIM_THRESH]
     if hi_pairs:
-        # 取得分最高的节点类型直接返回
-        top_type = max(hi_pairs, key=lambda x: x[0])[1].get("type")
-        return top_type
+        hi_types = [n["type"] for _, n in hi_pairs]
+        # 去重保持原顺序
+        uniq = list(dict.fromkeys(hi_types))
+        return uniq
 
     # ---------- 2) 准备 LLM 输入 ----------
     cand_lines = [
@@ -107,7 +114,7 @@ def _ask_single(token: str,
         for s, n in pairs if n and s and s >= MIN_SCORE
     ]
     if not cand_lines:                        # 没有像样候选
-        return "UNKNOWN"
+        return []
 
     cand_types = {
         re.search(r"type=([^|]+)", l).group(1).strip() for l in cand_lines
@@ -139,7 +146,7 @@ def _ask_single(token: str,
                 logger.debug(f"[entity_resolver] {token} fixed on retry #{attempt}")
             for c in cand_types:
                 if c.casefold() == typ.casefold():
-                    return c
+                    return [c]
 
         prompt = _make_prompt(
             f'\nYour answer "{typ}" is INVALID. '
@@ -149,7 +156,7 @@ def _ask_single(token: str,
     logger.warning(
         f"[entity_resolver] {token}: no valid type after {max_retry} retries"
     )
-    return "UNKNOWN"
+    return []
 
 
 # ---------- public API ---------------------------------------------
@@ -160,7 +167,7 @@ def resolve_entities(entity_tokens: List[str],
                          *,
                          temperature: float = 0.0,
                          top_k: int = 3,
-                         model: str = "gpt-3.5-turbo") -> Dict[str, str]:
+                         model: str = "gpt-3.5-turbo") -> Dict[str, List[str]]:
     """根据问题上下文判定每个实体 token 的节点类型。
 
     Parameters
@@ -184,7 +191,7 @@ def resolve_entities(entity_tokens: List[str],
 
     result = {}
     for tok in entity_tokens:
-        typ = _ask_single(
+        typs = _ask_single(
             tok,
             question,
             retriever,
@@ -193,6 +200,6 @@ def resolve_entities(entity_tokens: List[str],
             temperature=temperature,
             model=model,
         )
-        if typ != "UNKNOWN":
-            result[tok] = typ
+        if typs:
+            result[tok] = typs
     return result
