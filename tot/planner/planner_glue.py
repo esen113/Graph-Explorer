@@ -48,7 +48,10 @@ def plan(
     fixed_types: List[str] = []
     ambiguous: List[List[str]] = []
     for tlist in ents.values():
-        (fixed_types if len(tlist) == 1 else ambiguous).append(tlist)
+        if len(tlist) == 1:          # 唯一类型 ⇒ 取下标 0
+            fixed_types.append(tlist[0])
+        else:                        # 多类型保持原 list
+            ambiguous.append(tlist)
 
     concept_types = [t.title() for t in label.get("types", [])]
     import itertools

@@ -76,8 +76,14 @@ def ask_llm(prompt: str, llm, *, temperature: float = LLM_TEMPERATURE) -> int:
     try:
         best_id = json.loads(resp)["best_id"]
         return int(best_id)
-    except Exception as exc:
-        raise ValueError(f"Failed to parse LLM output: {resp}") from exc
+    except Exception:
+        # ↙ 新增 fallback：尝试提取数字，否则默认 1
+        import re
+        m = re.search(r"\d+", str(resp))
+        if m:
+            return int(m.group())
+        logger.warning("LLM 返回无法解析，默认选 1，原文：%s", resp)
+        return 1
 
 
 # ============ 3. Main Process ============ #
