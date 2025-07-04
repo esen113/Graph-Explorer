@@ -470,21 +470,39 @@ class GraphAgent:
 
         return text + sys_hint
 
+    # ---------------- 统一获取上下文上限 ----------------
     def _max_ctx_len(self) -> int:
         """Return max token length for current LLM."""
+
+        # ① HuggingFace 本地模型 ── 有 .model.config
         if hasattr(self.llm, "model"):
             cfg = getattr(self.llm.model, "config", None)
             if cfg is not None:
+                # config 可能是 dataclass 或字典，两种都兼容
                 if isinstance(cfg, dict):
                     return cfg.get("max_position_embeddings", 4096)
                 return getattr(cfg, "max_position_embeddings", 4096)
-        else:
-            tbl = {
-                "gpt-3.5-turbo": 16384,
-                "gpt-4o": 128000,
-                "gpt-4-turbo": 128000,
-            }
-            return tbl.get(getattr(self.llm, "model", None), 16384)
+
+            # ⭐ ② 极端情况：cfg 为 None，但 wrapper 本身定义了 max_len
+            if hasattr(self.llm, "max_len"):
+                return self.llm.max_len
+
+            # ③ 再不行给一个安全默认值
+            return 16_384
+
+        # ④ OpenAIWrapper 走这里：优先使用 wrapper 设置的 self.max_len
+        if hasattr(self.llm, "max_len"):
+            return self.llm.max_len
+
+        # ⑤ 兜底查表（极小概率走到这里）
+        tbl = {
+            "gpt-3.5-turbo": 16_384,
+            "gpt-4o":        128_000,
+            "gpt-4o-mini":   128_000,
+            "gpt-4-turbo":   128_000,
+            "gpt-4":         32_000,
+        }
+        return tbl.get(getattr(self.llm, "model", None), 16_384)
 
     def _call_llm(self, prompt: str, phase: str) -> str:
         max_len = self._max_ctx_len()
