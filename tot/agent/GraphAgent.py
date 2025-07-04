@@ -99,6 +99,21 @@ def EM(a: str, b: str) -> bool:
     """Exact Match(忽略大小写和多余空格)"""
     return _norm(a) == _norm(b)
 
+def _extract_json_block(txt: str) -> str | None:
+    """返回 txt 中第一段平衡的大括号 JSON 字符串，找不到则返 None。"""
+    stack, start = [], None
+    for i, ch in enumerate(txt):
+        if ch == '{':
+            if not stack:
+                start = i
+            stack.append('{')
+        elif ch == '}':
+            if stack:
+                stack.pop()
+            if not stack and start is not None:
+                return txt[start:i + 1]
+    return None
+
 class SearchNode:
     __slots__ = (
         "state",
@@ -545,14 +560,14 @@ class GraphAgent:
         try:
             return json.loads(line)
         except json.JSONDecodeError:
-            # ---------- 兜底：正则截取 ----------
-            m = re.search(r'\{.*?\}', line)   # 非贪婪匹配第一对大括号
-            if m:
+            # ---------- 兜底：栈式提取 ----------
+            blk = _extract_json_block(line)
+            if blk is not None:
                 try:
-                    return json.loads(m.group(0))
+                    return json.loads(blk)
                 except json.JSONDecodeError:
                     pass
-            # 仍失败 → 维持原有抛错模式
+            # 最后还是失败就抛给上层
             raise
 
     def _build_observation(self, state):
