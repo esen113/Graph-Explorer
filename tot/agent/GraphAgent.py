@@ -516,27 +516,39 @@ class GraphAgent:
             temperature=self.temperature,
             expect_json=(phase == "action")
         ).strip()
+        # ---------- 前缀清洗：仅在 action 阶段 ----------
+        if phase == "action":
+            # LLM 可能直接返回 dict；统一转成 str
+            if isinstance(resp, dict):
+                resp = json.dumps(resp, ensure_ascii=False)
+
+            # 去掉常见前缀：Action: / 动作：
+            resp = re.sub(r'^\s*(Action|\u52A8\u4F5C)\s*:\s*', '', resp.strip(), flags=re.I)
         self._log(phase, resp)
         self.full_log.append(
             f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}"
         )
         return resp
 
-    def _parse_action(self, line:str)->dict:
+    def _parse_action(self, line: str) -> dict:
+        """
+        先常规 json.loads；若失败，再从 line 中提取第一段 {...} 继续尝试。
+        """
+        # 兼容旧 prompt 的 {{  }} → {}
+        line = line.replace("{{", "{").replace("}}", "}")
+
         try:
-            # --- 兼容旧 prompt：把 {{  }} 压成合法 JSON ---
-            line = line.replace("{{", "{").replace("}}", "}")
-            act = json.loads(line)
-            if not isinstance(act, dict):
-                raise ValueError("json parse error")
-            if act.get("name") == "Hop" and isinstance(act.get("args"), dict):
-                src_ids = act["args"].get("src", [])
-                act["args"]["src"] = [str(s) for s in src_ids]
-            return act
-        except Exception as e:
-            act = {}
-            act["_raw_aline"] = line
-            raise json.JSONDecodeError(str(e), line, 0)
+            return json.loads(line)
+        except json.JSONDecodeError:
+            # ---------- 兜底：正则截取 ----------
+            m = re.search(r'\{.*?\}', line)   # 非贪婪匹配第一对大括号
+            if m:
+                try:
+                    return json.loads(m.group(0))
+                except json.JSONDecodeError:
+                    pass
+            # 仍失败 → 维持原有抛错模式
+            raise
 
     def _build_observation(self, state):
         """Convert current retrieval state into observation text."""
