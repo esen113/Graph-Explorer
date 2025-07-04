@@ -552,22 +552,30 @@ class GraphAgent:
 
     def _parse_action(self, line: str) -> dict:
         """
-        先常规 json.loads；若失败，再从 line 中提取第一段 {...} 继续尝试。
+        先直接 json.loads；
+        失败 → 尝试栈式提取 {...}；
+        再失败 → **最后** 才做 {{ }} → {} 的兼容替换。
         """
-        # 兼容旧 prompt 的 {{  }} → {}
-        line = line.replace("{{", "{").replace("}}", "}")
-
         try:
             return json.loads(line)
         except json.JSONDecodeError:
-            # ---------- 兜底：栈式提取 ----------
+            # ---------- 兜底 1：栈式提取 ----------
             blk = _extract_json_block(line)
             if blk is not None:
                 try:
                     return json.loads(blk)
                 except json.JSONDecodeError:
                     pass
-            # 最后还是失败就抛给上层
+
+            # ---------- 兜底 2：老 prompt {{ }} 兼容 ----------
+            fixed = line.replace("{{", "{").replace("}}", "}")
+            if fixed != line:  # 真的替换过再试
+                try:
+                    return json.loads(fixed)
+                except json.JSONDecodeError:
+                    pass
+
+            # 还是不行就抛给上层，让主循环去做 Reflection
             raise
 
     def _build_observation(self, state):
