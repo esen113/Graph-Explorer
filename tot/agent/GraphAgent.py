@@ -518,11 +518,16 @@ class GraphAgent:
         ).strip()
         # ---------- 前缀清洗：仅在 action 阶段 ----------
         if phase == "action":
-            # LLM 可能直接返回 dict；统一转成 str
+            # 如果 wrapper 已经给到 dict，就直接返回，**完全跳过** 后面的清洗逻辑
             if isinstance(resp, dict):
-                resp = json.dumps(resp, ensure_ascii=False)
+                # 仍保留 debug/完整日志 —— 把 dict 序列化写进 log，而不是改动返回值
+                self._log(phase, json.dumps(resp, ensure_ascii=False))
+                self.full_log.append(
+                    f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{json.dumps(resp, ensure_ascii=False)}"
+                )
+                return resp
 
-            # 去掉常见前缀：Action: / 动作：
+            # ↓ 下面这些只针对字符串做清洗
             resp = re.sub(r'^\s*(Action|\u52A8\u4F5C)\s*:\s*', '', resp.strip(), flags=re.I)
         self._log(phase, resp)
         self.full_log.append(
@@ -1214,7 +1219,13 @@ Reason: wrong direction, need reverse Hop.
                     self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state),
                     "action",
                 )
-                aobj = self._parse_action(aline)
+
+                # ① 如果已经是 dict ⇒ 直接用
+                if isinstance(aline, dict):
+                    aobj = aline
+                else:
+                    # ② 只有字符串才需要兜底解析
+                    aobj = self._parse_action(aline)
             except json.JSONDecodeError:
                 ob= "parse error: Could not parse your JSON."
                 fail_child= SearchNode(
