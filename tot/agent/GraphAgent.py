@@ -1196,27 +1196,13 @@ Reason: wrong direction, need reverse Hop.
                 "thought",
             )
 
-            # (2) Action (may reuse JSON from Thought)
+            # (2) Action —— **永远**重新发 Action prompt，让模型在 JSON 约束下输出
             try:
-                thought_json = None
-                aline = None
-                for ln in (l.strip() for l in t.splitlines() if l.strip()):
-                    if ln.startswith("{"):
-                        try:
-                            thought_json = self._parse_action(ln)
-                            aline = ln
-                            break
-                        except json.JSONDecodeError:
-                            pass
-
-                if thought_json is not None:
-                    aobj = thought_json
-                else:
-                    aline = self._call_llm(
-                        self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state),
-                        "action",
-                    )
-                    aobj = self._parse_action(aline)
+                aline = self._call_llm(
+                    self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state),
+                    "action",
+                )
+                aobj = self._parse_action(aline)
             except json.JSONDecodeError:
                 ob= "parse error: Could not parse your JSON."
                 fail_child= SearchNode(
