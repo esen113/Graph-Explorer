@@ -25,7 +25,8 @@ class StageDetector:
         self._log("stage", f"init milestones={self.milestones}")
 
     def reset_runtime(self):
-        self.cur_idx: int = 0
+        # -1 表示尚未命中任何里程碑
+        self.cur_idx: int = -1
         self.have_type: Deque[str] = deque([], 32)
 
     def feed_types(self, new_types: List[str]) -> None:
@@ -36,7 +37,7 @@ class StageDetector:
         old = self.cur_idx
         while (
             self.enabled
-            and self.cur_idx < len(self.milestones) - 1
+            and self.cur_idx + 1 < len(self.milestones)
             and self.milestones[self.cur_idx + 1] in self.have_type
         ):
             self.cur_idx += 1
@@ -50,6 +51,13 @@ class StageDetector:
         """返回给 prompt 的提示文本；若 disabled 则空串"""
         if not self.enabled:
             return ""
+
+        if self.cur_idx == -1:
+            return (
+                "you are in Stage 0 (entity)\n"
+                f"Next milestone: {self.milestones[0]}\n"
+                f"Suggested: retrieve {self.milestones[0]}\n"
+            )
 
         if len(self.milestones) == 1:  # ② 单跳
             return (
