@@ -749,6 +749,11 @@ class GraphAgent:
         改动2：把全部失败的 Observation 改成第一行就是 "ERROR: all_src_failed\n"。
         """
         fn= action.get("name","")
+        # ------- 执行前，给步号 --------
+        if not hasattr(self, "_step_no"):
+            self._step_no = 0
+        self._step_no += 1
+
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args",{}))
 
@@ -757,6 +762,7 @@ class GraphAgent:
         if not ok:
             obs_text = self._error(err, fn, st)
             st["last_err_code"] = err
+            self._log("action", f"step={self._step_no} {fn} ERROR {err}")
             return (obs_text, False, None, 0, False)
 
         if fn=="RetrieveNode":
@@ -825,6 +831,10 @@ class GraphAgent:
             progress = new_total > old_total
             if progress:
                 st["last_action"] = action
+                self._log(
+                    "action",
+                    f"step={self._step_no} Retrieve \"{kw}\" +{len(newly_added_ids)} nodes",
+                )
             if self.detector and self.detector.enabled and progress:
                 new_types = [
                     self.g_evidence.get(nid, {}).get(
@@ -1001,6 +1011,10 @@ class GraphAgent:
             progress = new_total > old_total
             if progress:
                 st["last_action"] = action
+                self._log(
+                    "action",
+                    f"step={self._step_no} Hop {rel} rev={rev} +{len(union_results)} nodes",
+                )
             if self.detector and self.detector.enabled and progress:
                 new_types = [
                     self.g_evidence.get(nid, {}).get(
@@ -1104,6 +1118,10 @@ class GraphAgent:
             sd["stuck"] = False
             sd["reasons"] = []
 
+        if sd["stuck"] and not sd.get("_reported"):
+            self._log("stuck", "stuck_detected: " + ",".join(sd["reasons"]))
+            sd["_reported"] = True
+
         old_obs.append(obs)
         sd["obs_history"]= old_obs[-6:]
         old_ret.append(c)
@@ -1141,6 +1159,7 @@ Reason: wrong direction, need reverse Hop.
     def _reflection_and_retry(self, node:SearchNode, fail_action:dict, fail_obs:str, max_ref=5) -> "SearchNode":
         for i in range(max_ref):
             rprompt = self._reflection_text_prompt(node, fail_action, fail_obs, i + 1)
+            self._log("reflect", f"attempt#{i+1} prompt→")
             resp = self._call_llm(rprompt, "reflection")
 
             # === 先在所有非空行里找首个以 '{' 开头的行 ===
@@ -1151,6 +1170,10 @@ Reason: wrong direction, need reverse Hop.
                 continue
 
             reason_line = next((l for l in lines if l.lower().startswith("reason")), "")
+            self._log(
+                "reflect",
+                f"attempt#{i+1} {reason_line or (lines[0] if lines else '')[:40]}",
+            )
 
             try:
                 new_a = self._parse_action(json_line)
@@ -1173,6 +1196,7 @@ Reason: wrong direction, need reverse Hop.
             node.children.append(child)
 
             if not ob2.startswith("ERROR") and not child.state["stuck_detector"]["stuck"]:
+                self._log("reflect", f"attempt#{i+1} SUCCESS")
                 return child
             else:
                 child.failed = True
@@ -1201,6 +1225,7 @@ Reason: wrong direction, need reverse Hop.
 
         if self.use_planner_hint:
             try:
+                self._log("planner", "call pick_best_path…")
                 best_pr, ents_map = pick_best_path(
                     question,
                     self.retriever,
@@ -1215,6 +1240,10 @@ Reason: wrong direction, need reverse Hop.
                     and bool(best_pr.triples)
                 ):
                     self.best_path_hint = best_pr.triples
+                if self.best_path_hint:
+                    self._log("planner", f"final triples={self.best_path_hint}")
+                else:
+                    self._log("planner", "planner returned EMPTY path")
             except Exception as e:
                 logger.warning("Planner hint failed: %s", e)
 
@@ -1247,7 +1276,7 @@ Reason: wrong direction, need reverse Hop.
                 logger.debug("Fallback entity resolve failed: %s", e)
                 self.entity_hint = {}
 
-        self.detector = StageDetector(self.best_path_hint)
+        self.detector = StageDetector(self.best_path_hint, log_fn=self._log)
         if self.detector.enabled:
             self.detector.reset_runtime()
 

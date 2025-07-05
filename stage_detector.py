@@ -1,11 +1,12 @@
-from typing import List, Tuple, Deque
+from typing import List, Tuple, Deque, Callable
 from collections import deque
 
 
 class StageDetector:
     """根据 planner 路线实时判断所处阶段，并生成下一步提示"""
 
-    def __init__(self, triples: List[Tuple[str, str, str]]):
+    def __init__(self, triples: List[Tuple[str, str, str]], log_fn: Callable[[str, str], None] | None = None):
+        self._log = log_fn if callable(log_fn) else (lambda phase, msg: None)
         # 若 planner 没返回路线就直接 disable
         if not triples:  # ① 空路径
             self.enabled = False
@@ -21,6 +22,7 @@ class StageDetector:
         self.milestones = mts
         self.edges = edges
         self.enabled = True
+        self._log("stage", f"init milestones={self.milestones}")
 
     def reset_runtime(self):
         self.cur_idx: int = 0
@@ -31,12 +33,18 @@ class StageDetector:
         for tp in new_types:
             if tp and tp not in self.have_type:
                 self.have_type.append(tp)
+        old = self.cur_idx
         while (
             self.enabled
             and self.cur_idx < len(self.milestones) - 1
             and self.milestones[self.cur_idx + 1] in self.have_type
         ):
             self.cur_idx += 1
+        if self.cur_idx != old:
+            self._log(
+                "stage",
+                f"advance {old}→{self.cur_idx}  have={list(self.have_type)}",
+            )
 
     def hint(self) -> str:
         """返回给 prompt 的提示文本；若 disabled 则空串"""
