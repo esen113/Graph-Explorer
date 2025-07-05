@@ -34,6 +34,7 @@ from collections import deque
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass,field
 from tot.planner.select_best_path import pick_best_path
+from stage_detector import StageDetector
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +189,7 @@ class GraphAgent:
 
         # size of the sliding window for union hash history
         self.union_window = getattr(args, "union_window", 3)
+        self.detector = None
 
         # \u3010NEW\u3011keywords representing node types
         self._nodetype_keywords = {
@@ -326,6 +328,7 @@ class GraphAgent:
         self.best_path = ""
         self.best_path_hint = []
         self.entity_hint = {}
+        self.detector = None
         self.stopped = False
         self.root: SearchNode = None
 
@@ -419,7 +422,11 @@ class GraphAgent:
         else:
             ent_block = ""
 
-        return hint_block + ent_block + ev_header + q_line + base_text
+        stage_block = ""
+        if self.detector and self.detector.enabled:
+            stage_block = self.detector.hint()
+
+        return hint_block + ent_block + stage_block + ev_header + q_line + base_text
 
     def _prompt(
         self,
@@ -779,9 +786,12 @@ class GraphAgent:
 
             nodes=[]
             relu, featu= set(), set()
+            newly_added_ids = []
             for score, node in pairs:
                 nid   = node.get("id")
                 ntype = node.get("type")
+                if nid not in st["retrieved"]:
+                    newly_added_ids.append(nid)
                 st["retrieved"][nid] = True
                 ndata    = self.gfunc.graph_index.get(nid, {})
                 feats    = ndata.get("features", {})
@@ -815,6 +825,15 @@ class GraphAgent:
             progress = new_total > old_total
             if progress:
                 st["last_action"] = action
+            if self.detector and self.detector.enabled and progress:
+                new_types = [
+                    self.g_evidence.get(nid, {}).get(
+                        "type",
+                        self.gfunc.graph_index[nid]["features"].get("node_type", ""),
+                    )
+                    for nid in newly_added_ids
+                ]
+                self.detector.feed_types(new_types)
             return (obs_text, False, None, len(pairs), progress)
 
         if fn=="Hop":
@@ -827,6 +846,7 @@ class GraphAgent:
             bad_ids= val_extra.get("bad_ids", [])
 
             union_results= set()
+            newly_added_ids = []
             detail_lines = []
             # 逐个 src 处理
             for nid in ok_ids:
@@ -860,6 +880,8 @@ class GraphAgent:
 
                 union_results.update(results)
                 for d in results:
+                    if d not in st["retrieved"]:
+                        newly_added_ids.append(d)
                     st["retrieved"][d] = True
                     ndata = self.gfunc.graph_index.get(d, {})
                     feats = ndata.get("features", {})
@@ -979,6 +1001,15 @@ class GraphAgent:
             progress = new_total > old_total
             if progress:
                 st["last_action"] = action
+            if self.detector and self.detector.enabled and progress:
+                new_types = [
+                    self.g_evidence.get(nid, {}).get(
+                        "type",
+                        self.gfunc.graph_index[nid]["features"].get("node_type", ""),
+                    )
+                    for nid in newly_added_ids
+                ]
+                self.detector.feed_types(new_types)
             return (obs_text, False, None, len(union_results), progress)
 
         if fn=="NodeFeature":
@@ -1215,6 +1246,10 @@ Reason: wrong direction, need reverse Hop.
             except Exception as e:
                 logger.debug("Fallback entity resolve failed: %s", e)
                 self.entity_hint = {}
+
+        self.detector = StageDetector(self.best_path_hint)
+        if self.detector.enabled:
+            self.detector.reset_runtime()
 
         # root
         root_st = copy.deepcopy(self.root_state_tpl)
