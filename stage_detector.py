@@ -1,0 +1,73 @@
+from typing import List, Tuple, Deque
+from collections import deque
+
+
+class StageDetector:
+    """根据 planner 路线实时判断所处阶段，并生成下一步提示"""
+
+    def __init__(self, triples: List[Tuple[str, str, str]]):
+        # 若 planner 没返回路线就直接 disable
+        if not triples:  # ① 空路径
+            self.enabled = False
+            return
+
+        mts, edges = [], []
+        for s, r, t in triples:
+            if not mts:
+                mts.append(s)
+            if t != mts[-1]:
+                mts.append(t)
+                edges.append((r, False))
+        self.milestones = mts
+        self.edges = edges
+        self.enabled = True
+
+    def reset_runtime(self):
+        self.cur_idx: int = 0
+        self.have_type: Deque[str] = deque([], 32)
+
+    def feed_types(self, new_types: List[str]) -> None:
+        """把 Observation 中出现的 node_type 刷进窗口，并尝试推进阶段"""
+        for tp in new_types:
+            if tp and tp not in self.have_type:
+                self.have_type.append(tp)
+        while (
+            self.enabled
+            and self.cur_idx < len(self.milestones) - 1
+            and self.milestones[self.cur_idx + 1] in self.have_type
+        ):
+            self.cur_idx += 1
+
+    def hint(self) -> str:
+        """返回给 prompt 的提示文本；若 disabled 则空串"""
+        if not self.enabled:
+            return ""
+
+        if len(self.milestones) == 1:  # ② 单跳
+            return (
+                f"you are in Stage 0 ({self.milestones[0]})\n"
+                "[Milestone reached]\n"
+            )
+
+        cur = self.milestones[self.cur_idx]
+        if self.cur_idx == 0:
+            nxt = self.milestones[1]
+            return (
+                f"you are in Stage 0 (entity)\n"
+                f"Next milestone: {nxt}\n"
+                f"Suggested: retrieve {nxt}  (检索与 {nxt} 相关的关键词)\n"
+            )
+
+        cur_prompt = f"you are in Stage {self.cur_idx} ({cur})"
+        if self.cur_idx >= len(self.milestones) - 1:
+            return f"{cur_prompt}\n[Milestone reached]\n"
+
+        nxt = self.milestones[self.cur_idx + 1]
+        rel, rev = self.edges[self.cur_idx]
+        sug = (
+            f"retrieve {nxt}  (检索与 {nxt} 相关的关键词)"
+            if nxt not in self.have_type
+            else f"Hop {cur}→{nxt}  (rel = {rel}, reverse={str(rev).lower()})"
+        )
+        return f"{cur_prompt}\nNext milestone: {nxt}\nSuggested: {sug}\n"
+
