@@ -389,12 +389,9 @@ class GraphAgent:
         if not summary_lines:
             summary_lines= ["(No global evidence yet)"]
 
-        ban_count= len(self.ban_edges)
-        ev_header= (
-            "Global-Evidence:\n" + "\n".join(summary_lines)
-            + f"\nBanned-edges: {ban_count}\n\n"
-        )
-        q_line= f"Question: {self.question}\n\n"
+        ban_count = len(self.ban_edges)
+        # --- \u6539\u52d8 1\uff1a\u4fdd\u7559\u7edf\u8ba1\u4f46\u4e0d\u518d\u7f16\u63a5 ev_header ---
+        q_line = f"Question: {self.question}\n\n"
 
         msgs= self.agent_prompt.format_prompt(
             examples= self.examples,
@@ -426,7 +423,15 @@ class GraphAgent:
         if self.detector and self.detector.enabled:
             stage_block = self.detector.hint()
 
-        return hint_block + ent_block + stage_block + ev_header + q_line + base_text
+        # --- \u6539\u52d8 2\uff1a\u8c03\u6574\u987a\u5e8f\u5e76\u79fb\u9664 ev_header ---
+        # System \u884c\u7531 _prompt() \u8ffd\u52a0\uff1b\u6b64\u5904\u76f4\u63a5\u4ece Question \u5f00\u59cb
+        return (
+            q_line                 # Question
+            + hint_block           # Suggested-Path
+            + ent_block            # Entity-Mapping
+            + stage_block          # Stage detector hint
+            + base_text            # few-shot + graph_def + scratchpad (already included)
+        )
 
     def _prompt(
         self,
