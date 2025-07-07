@@ -44,6 +44,9 @@ def split_batches(paths: List[PlannerResult], max_per_batch: int = MAX_PER_BATCH
 
 def path2text(pr: PlannerResult, idx: int) -> str:
     """Format a single PlannerResult into a human readable string with index."""
+    if pr.pairs:
+        chain = " \u27a4 ".join([s for s, _ in pr.pairs] + [pr.pairs[-1][1]])
+        return f"{idx}. {chain}"
     triples = " | ".join([f"({s},{r},{t})" for s, r, t in pr.triples])
     return f"{idx}. {triples}"
 
@@ -59,6 +62,7 @@ def build_prompt(batch: List[PlannerResult], question: str, entity_summary: str 
         {entity_summary}
 
         Below are {len(batch)} candidate reasoning paths (indexed 1-{len(batch)}).
+        Each path shows only the node-type sequence (relation names are omitted).
         Choose the SINGLE path id that is **most likely** to answer the question.
 
         Answer format **MUST BE** a pure JSON like: {{"best_id": 3}}
