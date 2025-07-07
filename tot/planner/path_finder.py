@@ -100,7 +100,6 @@ def enumerate_type_paths(
         "cover_all_unordered",
         "anchor_first_unordered",
     ] = "ordered_subseq",
-    keyword_types: Set[str] | None = None,
     entity_anchor: Set[str] | None = None,
 ):
     """
@@ -110,9 +109,6 @@ def enumerate_type_paths(
     ``allow_same_type_hop`` is ``True``, consecutive nodes of the same type
     are allowed. The ``match_policy`` controls how keyword types are matched
     along the path.
-    together with the edge predicates. Paths whose first and last types are not
-    from this set are discarded. When ``allow_same_type_hop`` is ``True``,
-    consecutive nodes of the same type are allowed.
 
     输出示例:
     {
@@ -125,10 +121,12 @@ def enumerate_type_paths(
     }
     """
     # 必须覆盖的类型
-    keyword_types = keyword_types or set(kw_types)
+    from collections import Counter
+    kw_need = Counter(kw_types)
+    keyword_types = set(kw_need)
     entity_anchor = entity_anchor or set(start_types)
     required = set(start_types) | keyword_types or set(adj.keys())
-    starts   = start_types or list(adj.keys())
+    starts = start_types or list(adj.keys())
 
     results: List[Dict[str, List]] = []
     seen_paths: Set[Tuple[str, ...]] = set()
@@ -147,63 +145,58 @@ def enumerate_type_paths(
 
     if match_policy == "cover_all_unordered":
         start_candidates = start_types or list(entity_anchor or adj.keys())
-        queue = deque(
-            [([s], {s} if s in keyword_types else set()) for s in start_candidates]
-        )
+        queue = deque([([s], Counter([s]) & kw_need) for s in start_candidates])
         while queue:
-            path, seen = queue.popleft()
+            path, cnt = queue.popleft()
             cur = path[-1]
             if len(path) > max_hops:
                 continue
-            if seen.issuperset(keyword_types) and cur in keyword_types:
+            if all(cnt[t] >= kw_need[t] for t in kw_need) and cur in keyword_types:
                 _record(path)
                 continue
             for nxt in adj.get(cur, []):
-                if nxt not in path or (allow_same_type_hop and nxt == cur):
-                    new_seen = set(seen)
-                    if nxt in keyword_types:
-                        new_seen.add(nxt)
-                    queue.append((path + [nxt], new_seen))
+                if (nxt != cur or allow_same_type_hop) and cnt[nxt] < kw_need[nxt]:
+                    new_cnt = cnt.copy()
+                    new_cnt[nxt] += 1
+                    queue.append((path + [nxt], new_cnt))
     elif match_policy == "anchor_first_unordered":
         start_candidates = start_types or list(entity_anchor or adj.keys())
-        queue = deque(
-            [([s], {s} if s in keyword_types else set()) for s in start_candidates]
-        )
+        queue = deque([([s], Counter([s]) & kw_need) for s in start_candidates])
         while queue:
-            path, seen = queue.popleft()
+            path, cnt = queue.popleft()
             cur = path[-1]
             if len(path) > max_hops:
                 continue
-            if seen.issuperset(keyword_types):
+            if all(cnt[t] >= kw_need[t] for t in kw_need):
                 _record(path)
                 continue
             for nxt in adj.get(cur, []):
-                if nxt not in path or (allow_same_type_hop and nxt == cur):
-                    new_seen = set(seen)
-                    if nxt in keyword_types:
-                        new_seen.add(nxt)
-                    queue.append((path + [nxt], new_seen))
+                if (nxt != cur or allow_same_type_hop) and cnt[nxt] < kw_need[nxt]:
+                    new_cnt = cnt.copy()
+                    new_cnt[nxt] += 1
+                    queue.append((path + [nxt], new_cnt))
     else:  # ordered_subseq ——> 改成“seen-set 无序覆盖”
-        # 初始化：每条候选起点 path 记录一个 seen 集合
-        queue = deque([([s], {s} & keyword_types) for s in starts])
+        # 初始化：每条候选起点 path 记录一个计数器
+        queue = deque([([s], Counter([s]) & kw_need) for s in starts])
         while queue:
-            path, seen = queue.popleft()
+            path, cnt = queue.popleft()
             cur = path[-1]
 
             # hop 限制：跳数不能超过关键词总数
             if len(path) > max_hops:
                 continue
 
-            # 成功条件：seen 已覆盖全部关键词类型
-            if seen.issuperset(keyword_types):
+            # 成功条件：cnt 已覆盖全部关键词类型
+            if all(cnt[t] >= kw_need[t] for t in kw_need):
                 _record(path)
                 continue
 
             # 拓展下一跳
             for nxt in adj.get(cur, []):
-                if nxt not in path or (allow_same_type_hop and nxt == cur):
-                    new_seen = seen | ({nxt} if nxt in keyword_types else set())
-                    queue.append((path + [nxt], new_seen))
+                if (nxt != cur or allow_same_type_hop) and cnt[nxt] < kw_need[nxt]:
+                    new_cnt = cnt.copy()
+                    new_cnt[nxt] += 1
+                    queue.append((path + [nxt], new_cnt))
 
     return results
 
