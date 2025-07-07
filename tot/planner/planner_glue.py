@@ -65,7 +65,7 @@ def plan(
     return_entities: bool = False,
 ) -> List[PlannerResult] | tuple[List[PlannerResult], dict]:
     # —— 1. 预处理 —— #
-    kws   = extract_keywords(question, llm, temperature=temperature)
+    kws   = extract_keywords(question, llm, temperature=temperature, max_retry=3)
     if isinstance(kws, dict):
         kw_tokens = kws.get("biomedical_keywords", [])
     else:

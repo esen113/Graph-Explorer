@@ -7,7 +7,13 @@ import logging
 
 logger = logging.getLogger("tot.planner")
 
-def extract_keywords(question: str, llm, *, temperature: float = 0.0) -> List[str]:
+def extract_keywords(
+    question: str,
+    llm,
+    *,
+    temperature: float = 0.0,
+    max_retry: int = 3,
+) -> List[str]:
     """Return raw keyword list (no type/entity judgment)."""
     sys_prompt = """
 You are a biomedical keyword extractor.
@@ -29,23 +35,39 @@ Q: "What compounds treat fever?"
 A: ["Compound", "fever"]
 """.strip()
 
-    prompt = sys_prompt + "\n\nQuestion: \"" + question + "\""
-    rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
-    result = json.loads(rsp)
+    feedback_tail = ""
+    last_err = ""
 
-    # -- 兼容 "字典包数组" & 直接数组 两种格式 --
-    if isinstance(result, dict):
-        # 遍历字典的所有 value，取第一个 "字符串列表" 的字段
-        for v in result.values():
-            if isinstance(v, list) and all(isinstance(x, str) for x in v):
-                result = v
-                break
+    for attempt in range(1, max_retry + 1):
+        prompt = sys_prompt + feedback_tail + f"\n\nQuestion: \"{question}\""
+        rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
 
-    # 若最终不是 list[str]，说明 LLM 格式不符合约定，抛错方便排查
-    if not (isinstance(result, list) and
-            all(isinstance(x, str) for x in result)):
-        raise ValueError("LLM did not return a valid keyword list")
+        try:
+            result = json.loads(rsp)
+        except Exception as e:
+            last_err = f"JSON parse error: {e}"
+            result = None
 
-    return result
+        if isinstance(result, dict):
+            # 遍历字典的所有 value，取第一个 "字符串列表" 的字段
+            for v in result.values():
+                if isinstance(v, list) and all(isinstance(x, str) for x in v):
+                    result = v
+                    break
+
+        if isinstance(result, list) and all(isinstance(x, str) for x in result):
+            if attempt > 1:
+                logger.debug("[extract_keywords] fixed in retry #%d", attempt)
+            return result
+
+        feedback_tail = (
+            "\nYour last answer was INVALID. "
+            "Please reply with **ONLY** a JSON array of singular biomedical keywords."
+        )
+
+    raise ValueError(
+        f"LLM did not return a valid keyword list after {max_retry} tries. "
+        f"Last error: {last_err}"
+    )
 
 

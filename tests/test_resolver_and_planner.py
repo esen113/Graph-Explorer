@@ -27,7 +27,7 @@ def test_plan_ambiguous(monkeypatch):
     llm = types.SimpleNamespace()
     monkeypatch.setattr(
         "tot.planner.planner_glue.extract_keywords",
-        lambda q, l, temperature=0.0: []
+        lambda q, l, temperature=0.0, max_retry=3: []
     )
     monkeypatch.setattr(
         "tot.planner.planner_glue.classify_keywords",

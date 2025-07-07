@@ -1263,7 +1263,12 @@ Reason: wrong direction, need reverse Hop.
                 from tot.planner.type_classifier import classify_keywords
                 from tot.planner.entity_resolver import resolve_entities
 
-                toks = extract_keywords(question, self.llm, temperature=self.temperature)
+                toks = extract_keywords(
+                    question,
+                    self.llm,
+                    temperature=self.temperature,
+                    max_retry=3,
+                )
                 if isinstance(toks, dict):
                     toks = toks.get("biomedical_keywords", [])
                 toks = sorted(set(toks))
