@@ -21,6 +21,15 @@ def _compress_triples(triples: List[Tuple[str, str, str]]) -> List[Tuple[str, st
 
 
 def build_prompt(info: dict, past_str: str) -> str:
+    """Render the stage hint for the current step."""
+    if info["idx"] == 0:
+        return (
+            f"Completed path: {past_str}\n"
+            f"You are on stage 0: {info['cur']}\n"
+            f"Next stage: {info['nxt']}\n"
+            f"Start by retrieving one '{info['cur']}' node."
+        )
+
     rel_line = ", ".join(info["rels"])
     return (
         f"Completed path: {past_str}\n"

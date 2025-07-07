@@ -34,7 +34,7 @@ from collections import deque
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass,field
 from tot.planner.select_best_path import pick_best_path
-from stage_detector import StageDetector
+from stage_detector import StageDetector, _compress_triples
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +184,7 @@ class GraphAgent:
         # optional planner hint
         self.use_planner_hint = getattr(args, "use_planner_hint", True)
         self.no_fallback_resolve = getattr(args, "no_fallback_resolve", False)
-        self.best_path_hint: List[tuple] = []
+        self.best_path_hint = None  # type: Any
         self.entity_hint: Dict[str, str] = {}
 
         # size of the sliding window for union hash history
@@ -326,7 +326,7 @@ class GraphAgent:
         self.answer = ""
         self.score = 0.0
         self.best_path = ""
-        self.best_path_hint = []
+        self.best_path_hint = None
         self.entity_hint = {}
         self.detector = None
         self.stopped = False
@@ -403,9 +403,14 @@ class GraphAgent:
 
         # ---------- Suggested-Path ----------
         if self.best_path_hint:
-            path_str = " | ".join(
-                f"({s},{r},{t})" for s, r, t in self.best_path_hint
-            )
+            pr = self.best_path_hint
+            if hasattr(pr, "pairs") and getattr(pr, "pairs"):
+                path_str = " ➜ ".join([s for s, _ in pr.pairs] + [pr.pairs[-1][1]])
+            else:
+                triples = getattr(pr, "triples", pr)
+                path_str = " | ".join(
+                    f"({s},{r},{t})" for s, r, t in triples
+                )
             hint_block = f"Suggested-Path (planner vote):\n{path_str}\n\n"
         else:
             hint_block = ""
@@ -1244,9 +1249,9 @@ Reason: wrong direction, need reverse Hop.
                     and getattr(best_pr, "triples", None)
                     and bool(best_pr.triples)
                 ):
-                    self.best_path_hint = best_pr.triples
+                    self.best_path_hint = best_pr
                 if self.best_path_hint:
-                    self._log("planner", f"final triples={self.best_path_hint}")
+                    self._log("planner", f"final triples={self.best_path_hint.triples}")
                 else:
                     self._log("planner", "planner returned EMPTY path")
             except Exception as e:
@@ -1281,7 +1286,15 @@ Reason: wrong direction, need reverse Hop.
                 logger.debug("Fallback entity resolve failed: %s", e)
                 self.entity_hint = {}
 
-        self.detector = StageDetector(self.best_path_hint, log_fn=self._log)
+        hint_segments = None
+        if self.best_path_hint is not None:
+            hint_segments = getattr(self.best_path_hint, "segments", None)
+            if hint_segments is None and getattr(self.best_path_hint, "triples", None):
+                hint_segments = _compress_triples(self.best_path_hint.triples)
+            if hint_segments is None:
+                hint_segments = _compress_triples(self.best_path_hint)
+
+        self.detector = StageDetector(hint_segments or [], log_fn=self._log)
         if self.detector.enabled:
             self.detector.reset_runtime()
 
