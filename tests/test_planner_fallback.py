@@ -16,7 +16,10 @@ def test_entity_hint_preserved(monkeypatch):
         return None, {"foo": "Gene"}
 
     monkeypatch.setattr(GA, "pick_best_path", fake_pick)
-    monkeypatch.setattr("tot.planner.keyword_extractor.extract_keywords", lambda q, l, temperature=0.0: [])
+    monkeypatch.setattr(
+        "tot.planner.keyword_extractor.extract_keywords",
+        lambda q, l, temperature=0.0, max_retry=3: [],
+    )
     monkeypatch.setattr("tot.planner.type_classifier.classify_keywords", lambda t: {"types": [], "entities": []})
     monkeypatch.setattr("tot.planner.entity_resolver.resolve_entities", lambda e, r, q, top_k=3: {})
 
