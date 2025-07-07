@@ -140,7 +140,8 @@ Thought: I should retrieve Rheumatoid Arthritis first.
 Action: {"name":"RetrieveNode","args":{"keyword":"Rheumatoid Arthritis"}}
 
 Observation: Candidates:
-[DOID:7148] …
+[DOID:7148] relations=[Disease-associates-Gene, Compound-treats-Disease]
+            features=[name：Rheumatoid Arthritis, node_type：Disease]
 
 Thought: Now we have node id of Disease Rheumatoid Arthritis DOID:7148, lets hop via "Compound-treats-Disease" to get all compounds for Rheumatoid Arthritis.
 Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
@@ -160,7 +161,8 @@ Thought: now we have Compound that treat Rheumatoid Arthritis. Next, retrieve As
 Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
 
 Observation: Candidates:
-[DOID:2841] …
+[DOID:2841] relations=[Disease-associates-Gene, Compound-treats-Disease]
+            features=[name：Asthma, node_type：Disease]
 
 Thought: now we have node id of Disease Asthma DOID:2841 Hop from Asthma via "Compound-treats-Disease" to get all compounds.
 Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
