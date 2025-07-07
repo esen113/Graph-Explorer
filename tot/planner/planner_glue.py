@@ -94,6 +94,16 @@ def plan(
     for combo in itertools.product(*ambiguous or [[]]):
         kw_types = concept_types + fixed_types + list(combo)
 
+        # —— 2. 决定 start_types & 匹配模式 —— #
+        entity_types_combo = fixed_types + list(combo)
+        if len(entity_types_combo) == 1:
+            start_types = entity_types_combo
+            match_policy = "ordered_subseq"
+            kw_types = [start_types[0]] + concept_types
+        else:
+            start_types = []
+            match_policy = "cover_all_unordered"
+
         distinct_types = list(dict.fromkeys(kw_types))
 
         # 判断“同型双关键词”是否放行同型 hop
@@ -102,15 +112,6 @@ def plan(
             src for edge, (src, dst) in reverse_map.items() if src == dst
         }
         allow_same_type_hop = bool(duplicate_types & self_edge_types)
-
-        # —— 2. 决定 start_types & 匹配模式 —— #
-        entity_types_combo = fixed_types + list(combo)
-        if len(entity_types_combo) == 1:
-            start_types = entity_types_combo
-            match_policy = "ordered_subseq"
-        else:
-            start_types = []
-            match_policy = "cover_all_unordered"
 
         # —— 3. 路径列举 —— #
         distinct_cnt = len(distinct_types)
