@@ -22,9 +22,8 @@ def _compress_triples(triples: List[Tuple[str, str, str]]) -> List[Tuple[str, st
 
 def build_prompt(info: dict, past_str: str) -> str:
     """Render the stage hint for the current step."""
-    if info["idx"] == 0:
-        # Stage 0 is just a virtual entry edge, guide the LLM to fetch the
-        # first real node type right away.
+    if info["idx"] < 0:
+        # \u4ecd\u5904\u5728\u865a\u62df\u5165\u53e3
         return (
             f"Completed path: {past_str}\n"
             f"You are on stage 0 (entry point)\n"
@@ -32,10 +31,11 @@ def build_prompt(info: dict, past_str: str) -> str:
             f"Start by retrieving one '{info['nxt']}' node."
         )
 
-    rel_line = ", ".join(info["rels"])
+    stage_num = info["idx"] + 1          # \u5bf9\u4eba\u7c7b\u53cb\u597d\uff0c\u4ece 1 \u5f00\u59cb
+    rel_line  = ", ".join(info["rels"])
     return (
         f"Completed path: {past_str}\n"
-        f"You are on stage {info['idx']}: {info['cur']}\n"
+        f"You are on stage {stage_num}: {info['cur']}\n"
         f"Next stage: {info['nxt']}\n"
         f"Try ONE hop using: {rel_line}"
     )
@@ -62,10 +62,8 @@ class StageDetector:
         self._log("stage", f"init milestones={self.milestones}")
 
     def reset_runtime(self):
-        # Stage 0 (ENT) counts as completed from the start so the
-        # detector advances to stage 1 as soon as the first real node
-        # type appears.
-        self.idx = 0
+        # \u5165\u53e3\u89c6\u4e3a "-1"\u3002\u53ea\u6709\u771f\u6b63\u68c0\u6d4b\u5230\u7b2c\u4e00\u4e2a\u8282\u70b9\u7c7b\u578b\u65f6\u624d\u4e58\u5230 0\u3002
+        self.idx = -1
         self.have_type: Deque[str] = deque(["ENT"], 32)
 
     def feed_types(self, new_types: List[str]) -> None:
@@ -85,7 +83,10 @@ class StageDetector:
             self._log("stage", f"advance {old}→{self.idx}  have={list(self.have_type)}")
 
     def current(self) -> dict:
-        idx = max(self.idx, 0)
+        idx = self.idx
+        if idx < 0:
+            s, t, rels = "ENT", self.segments[0][0], self.segments[0][2]
+            return {"cur": s, "nxt": t, "rel": rels[0] if rels else "", "rels": rels, "idx": idx}
         if idx >= len(self.segments):
             idx = len(self.segments) - 1
         s, t, rels = self.segments[idx]
@@ -93,9 +94,9 @@ class StageDetector:
 
     def _past_path(self) -> str:
         if self.idx < 0:
-            return self.segments[0][0]
+            return ""
         nodes = [self.segments[0][0]]
-        for i in range(self.idx + 1):
+        for i in range(self.idx):
             if i < len(self.segments):
                 nodes.append(self.segments[i][1])
         return " ➜ ".join(nodes)
@@ -105,6 +106,6 @@ class StageDetector:
             return ""
         info = self.current()
         past_str = self._past_path()
-        if self.idx >= len(self.segments) - 1:
+        if self.idx >= len(self.segments):
             return f"Completed path: {past_str}\n[Milestone reached]\n"
         return build_prompt(info, past_str) + "\n"
