@@ -142,22 +142,22 @@ Action: {"name":"RetrieveNode","args":{"keyword":"Rheumatoid Arthritis"}}
 Observation: Candidates:
 [DOID:7148] …
 
-Thought: Now hop via "Compound-treats-Disease" to get all compounds for RA.
-Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":3,"reverse":false}}
+Thought: Now we have node id of Disease Rheumatoid Arthritis DOID:7148, lets hop via "Compound-treats-Disease" to get all compounds for Rheumatoid Arthritis.
+Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
 
 Observation: Hop results …  
 Union:  
 [C001] …  
 [C002] …
 
-Thought: Next, retrieve Asthma.
+Thought: now we have Compound that treat Rheumatoid Arthritis. Next, retrieve Asthma.
 Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
 
 Observation: Candidates:
 [DOID:2841] …
 
-Thought: Hop from Asthma through the same relation.
-Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":3,"reverse":false}}
+Thought: now we have node id of Disease Asthma DOID:2841 Hop from Asthma through the same relation.
+Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
 
 Observation: Hop results …  
 Union:  
