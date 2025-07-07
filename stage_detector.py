@@ -62,8 +62,10 @@ class StageDetector:
         self._log("stage", f"init milestones={self.milestones}")
 
     def reset_runtime(self):
-        self.idx = -1
-        # Preload the entry marker so stage 0 is immediately satisfied
+        # Stage 0 (ENT) counts as completed from the start so the
+        # detector advances to stage 1 as soon as the first real node
+        # type appears.
+        self.idx = 0
         self.have_type: Deque[str] = deque(["ENT"], 32)
 
     def feed_types(self, new_types: List[str]) -> None:
