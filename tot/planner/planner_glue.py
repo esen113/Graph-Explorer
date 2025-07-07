@@ -16,9 +16,44 @@ from .type_classifier import NODE_TYPES, classify_keywords
 
 @dataclass
 class PlannerResult:
+    """Container for a single reasoning path."""
+
+    # ``triples`` keeps only the first relation for backward compatibility.
     triples: List[Tuple[str, str, str]]
+    # ``segments`` compresses consecutive hops between the same pair of node
+    # types and keeps all candidate relations for that pair.
+    segments: List[Tuple[str, str, List[str]]] = field(default_factory=list)
+    # ``pairs`` stores only the source/target type pairs for LLM voting.
+    pairs: List[Tuple[str, str]] = field(default_factory=list)
+
     entity_bind: dict[str, List[str]] = field(default_factory=dict)
     kw_types: List[str] = field(default_factory=list)
+
+
+def _compress_backbone(triples: List[Tuple[str, str, str]]):
+    """Group consecutive triples with the same source/target types."""
+
+    if not triples:
+        return [], []
+
+    segments: List[Tuple[str, str, List[str]]] = []
+    pairs: List[Tuple[str, str]] = []
+
+    cur = (triples[0][0], triples[0][2])
+    bucket = [triples[0][1]]
+    for s, r, t in triples[1:]:
+        if (s, t) == cur:
+            bucket.append(r)
+        else:
+            segments.append((*cur, bucket[:5]))
+            pairs.append(cur)
+            cur = (s, t)
+            bucket = [r]
+
+    segments.append((*cur, bucket[:5]))
+    pairs.append(cur)
+
+    return segments, pairs
 
 
 def plan(
@@ -112,12 +147,18 @@ def plan(
             if name not in lst:
                 lst.append(name)
 
-    # ② 把 triples 和 entity_bind 一起写入结果
+    # ② 把 triples 压缩成 segments & pairs，同时保留首选关系以向后兼容
     results: List[PlannerResult] = []
     for p in paths_all:
+        segments, pairs = _compress_backbone(p["triples"])
+        triples_show = [
+            (s, seg_rels[0], t) for s, t, seg_rels in segments
+        ]
         results.append(
             PlannerResult(
-                triples=p["triples"],
+                triples=triples_show,
+                segments=segments,
+                pairs=pairs,
                 entity_bind=bind,
                 kw_types=kw_types,
             )
