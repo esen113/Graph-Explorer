@@ -145,10 +145,16 @@ Observation: Candidates:
 Thought: Now we have node id of Disease Rheumatoid Arthritis DOID:7148, lets hop via "Compound-treats-Disease" to get all compounds for Rheumatoid Arthritis.
 Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
 
-Observation: Hop results …  
-Union:  
-[C001] …  
-[C002] …
+Observation:
+Hop results via rel=Compound-treats-Disease (reverse=True):
+✔ to DOID:7148 ← 3 hits ['DB00009', 'DB00734', 'DB00356']
+Union:
+[DB00009] relations=[Compound-treats-Disease]
+         features=[name：Etanercept, node_type：Compound]
+[DB00734] relations=[Compound-treats-Disease]
+         features=[name：Methotrexate, node_type：Compound]
+[DB00356] relations=[Compound-treats-Disease]
+         features=[name：Prednisone, node_type：Compound]
 
 Thought: now we have Compound that treat Rheumatoid Arthritis. Next, retrieve Asthma.
 Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
@@ -156,14 +162,19 @@ Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
 Observation: Candidates:
 [DOID:2841] …
 
-Thought: now we have node id of Disease Asthma DOID:2841 Hop from Asthma through the same relation.
+Thought: now we have node id of Disease Asthma DOID:2841 Hop from Asthma via "Compound-treats-Disease" to get all compounds.
 Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
 
-Observation: Hop results …  
-Union:  
-[C002] …  
-[C003] …
-
+Observation:
+Hop results via rel=Compound-treats-Disease (reverse=True):
+✔ to DOID:2841 ← 3 hits ['DB01013', 'DB00356', 'DB00973']
+Union:
+[DB01013] relations=[Compound-treats-Disease]
+         features=[name：Salbutamol, node_type：Compound]
+[DB00356] relations=[Compound-treats-Disease]
+         features=[name：Prednisone, node_type：Compound]
+[DB00973] relations=[Compound-treats-Disease]
+         features=[name：Montelukast, node_type：Compound]
 Thought: Intersect the two compound sets → C002 is common.
 Action: {"name":"Finish","args":{"final answer":"C002"}}
 """))
