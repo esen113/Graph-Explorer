@@ -92,17 +92,21 @@ def plan(
     paths_all: List[dict] = []
 
     for combo in itertools.product(*ambiguous or [[]]):
-        kw_types = concept_types + fixed_types + list(combo)
-
         # —— 2. 决定 start_types & 匹配模式 —— #
         entity_types_combo = fixed_types + list(combo)
-        if len(entity_types_combo) == 1:
-            start_types = entity_types_combo
-            match_policy = "ordered_subseq"
-            kw_types = [start_types[0]] + concept_types
-        else:
-            start_types = []
+        if len(entity_types_combo) == 1:                    # 单锚点
+            anchor       = entity_types_combo[0]
+            start_types  = [anchor]                          # 起点 = 锚点
+            match_policy = "anchor_first_unordered"          # 新策略
+            kw_types     = (
+                concept_types + [anchor]
+                if anchor not in concept_types
+                else concept_types
+            )
+        else:                                               # 多锚点
+            start_types  = []
             match_policy = "cover_all_unordered"
+            kw_types     = concept_types + entity_types_combo
 
         distinct_types = list(dict.fromkeys(kw_types))
 
