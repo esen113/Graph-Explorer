@@ -1270,15 +1270,14 @@ Reason: wrong direction, need reverse Hop.
                 if not toks:
                     self.entity_hint = {}
                 else:
-                    label = classify_keywords(toks, self.llm, temperature=self.temperature)
+                    label = classify_keywords(toks)
                     ents = label.get("entities", [])
                     if ents:
                         self.entity_hint = resolve_entities(
                             ents,
                             self.retriever,
                             question,
-                            self.llm,
-                            temperature=self.temperature,
+                            top_k=3,
                         )
                     else:
                         self.entity_hint = {}

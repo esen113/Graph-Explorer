@@ -71,13 +71,11 @@ def plan(
     else:
         kw_tokens = kws
         kws = {"biomedical_keywords": kw_tokens}
-    label = classify_keywords(kw_tokens, llm, temperature=temperature)
+    label = classify_keywords(kw_tokens)
     ents  = resolve_entities(
         entity_tokens=label.get("entities", []),
         retriever=retriever,
         question=question,
-        llm=llm,
-        temperature=temperature,
         top_k=3,
     )
 

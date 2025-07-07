@@ -18,8 +18,7 @@ class DummyLLM:
 
 def test_resolve_entities_tie():
     retr = DummyRetriever()
-    llm = DummyLLM()
-    res = resolve_entities(["Nicotine"], retr, "q", llm)
+    res = resolve_entities(["Nicotine"], retr, "q")
     assert res["Nicotine"] == ["Pharmacologic Class", "Compound"]
 
 
@@ -32,7 +31,7 @@ def test_plan_ambiguous(monkeypatch):
     )
     monkeypatch.setattr(
         "tot.planner.planner_glue.classify_keywords",
-        lambda t, l, temperature=0.0: {"types": [], "entities": ["Nicotine"]}
+        lambda t: {"types": [], "entities": ["Nicotine"]}
     )
     results = plan("q", retr, llm)
     assert len(results) > 1
