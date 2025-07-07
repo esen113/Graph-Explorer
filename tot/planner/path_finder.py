@@ -95,7 +95,11 @@ def enumerate_type_paths(
     max_hops: int = 10,
     allow_same_type_hop: bool = False,
     *,
-    match_policy: Literal["ordered_subseq", "cover_all_unordered"] = "ordered_subseq",
+    match_policy: Literal[
+        "ordered_subseq",
+        "cover_all_unordered",
+        "anchor_first_unordered",
+    ] = "ordered_subseq",
     keyword_types: Set[str] | None = None,
     entity_anchor: Set[str] | None = None,
 ):
@@ -160,7 +164,26 @@ def enumerate_type_paths(
                     if nxt in keyword_types:
                         new_seen.add(nxt)
                     queue.append((path + [nxt], new_seen))
-    else:  # ordered_subseq  ——> 改成“seen-set 无序覆盖”
+    elif match_policy == "anchor_first_unordered":
+        start_candidates = start_types or list(entity_anchor or adj.keys())
+        queue = deque(
+            [([s], {s} if s in keyword_types else set()) for s in start_candidates]
+        )
+        while queue:
+            path, seen = queue.popleft()
+            cur = path[-1]
+            if len(path) > max_hops:
+                continue
+            if seen.issuperset(keyword_types):
+                _record(path)
+                continue
+            for nxt in adj.get(cur, []):
+                if nxt not in path or (allow_same_type_hop and nxt == cur):
+                    new_seen = set(seen)
+                    if nxt in keyword_types:
+                        new_seen.add(nxt)
+                    queue.append((path + [nxt], new_seen))
+    else:  # ordered_subseq ——> 改成“seen-set 无序覆盖”
         # 初始化：每条候选起点 path 记录一个 seen 集合
         queue = deque([([s], {s} & keyword_types) for s in starts])
         while queue:
