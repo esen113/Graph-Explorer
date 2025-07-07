@@ -91,7 +91,12 @@ def plan(
     import itertools
     paths_all: List[dict] = []
 
-    for combo in itertools.product(*ambiguous or [[]]):
+    if ambiguous:
+        combo_iter = itertools.product(*ambiguous)
+    else:
+        combo_iter = [()]
+
+    for combo in combo_iter:
         # —— 2. 决定 start_types & 匹配模式 —— #
         entity_types_combo = fixed_types + list(combo)
         if len(entity_types_combo) == 1:                    # 单锚点
