@@ -23,11 +23,13 @@ def _compress_triples(triples: List[Tuple[str, str, str]]) -> List[Tuple[str, st
 def build_prompt(info: dict, past_str: str) -> str:
     """Render the stage hint for the current step."""
     if info["idx"] == 0:
+        # Stage 0 is just a virtual entry edge, guide the LLM to fetch the
+        # first real node type right away.
         return (
             f"Completed path: {past_str}\n"
-            f"You are on stage 0: {info['cur']}\n"
+            f"You are on stage 0 (entry point)\n"
             f"Next stage: {info['nxt']}\n"
-            f"Start by retrieving one '{info['cur']}' node."
+            f"Start by retrieving one '{info['nxt']}' node."
         )
 
     rel_line = ", ".join(info["rels"])
@@ -61,7 +63,8 @@ class StageDetector:
 
     def reset_runtime(self):
         self.idx = -1
-        self.have_type: Deque[str] = deque([], 32)
+        # Preload the entry marker so stage 0 is immediately satisfied
+        self.have_type: Deque[str] = deque(["ENT"], 32)
 
     def feed_types(self, new_types: List[str]) -> None:
         for tp in new_types:
