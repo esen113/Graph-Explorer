@@ -107,28 +107,43 @@ Currently you can use **Three** graph functions
 # ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
 _raw_biomedical = escape_braces(dedent("""
 {
-Question: Are there any side effects of using compound Malathion?
+Question: What disease located in cranial nerve II can Methimazole treat?
 
-Thought : We need to retrieve the node ID for the compound Malathion.
-Action : {"name":"RetrieveNode","args":{"keyword":"Malathion"}}
+Thought: First retrieve the compound “Methimazole”.
+Action: {"name":"RetrieveNode","args":{"keyword":"Methimazole"}}
 
-Observation :
+Observation:
 Candidates:
-[DB00772] relations=[Compound-binds-Gene, Compound-causes-Side Effect]
-         features=[name：Malathion, node_type：Compound]
+[DB00763] relations=[Compound-treats-Disease, Compound-binds-Gene]
+         features=[name：Methimazole, node_type：Compound]
 
-Thought : Now we have Compound Malathion's node id DB00772 lets hop via Compound-causes-Side Effect to see the side-effects.
-Action : {"name":"Hop","args":{"src":["DB00772"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
+Thought: now we hava Compound Methimazole node id Hop via “Compound-treats-Disease” to list diseases treated by Methimazole.
+Action: {"name":"Hop","args":{"src":["DB00763"],"rel":"Compound-treats-Disease","k":1,"reverse":false}}
 
-Observation :
-Hop results via rel=Compound-causes-Side Effect (reverse=False):
-✔ from DB00772 → 2 hits ['C0009763', 'C0441713']
+Observation:
+Hop results via rel=Compound-treats-Disease (reverse=False):
+✔ from DB00763 → 2 hits ['D001249', 'D009899']
 Union:
-[C0009763|Side_Effect] … Conjunctivitis
-[C0441713|Side_Effect] … Chemical injury
+[D001249] relations=[Disease-localizes-Anatomy]
+         features=[name：Graves' disease, node_type：Disease]
+[D009899] relations=[Disease-localizes-Anatomy]
+         features=[name：Optic neuritis, node_type：Disease]
 
-Thought : We have the side-effect nodes, so we can finish.
-Action :{"name":"Finish","args":{"final answer":"Yes. Examples: Conjunctivitis, Chemical injury."}}
+Thought: Continue hopping from these disease nodes via “Disease-localizes-Anatomy” to see their affected anatomy.
+Action: {"name":"Hop","args":{"src":["D001249","D009899"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Disease-localizes-Anatomy (reverse=False):
+✔ from D001249 → 1 hit ['A0002369']
+✔ from D009899 → 1 hit ['UBERON:0001780']
+Union:
+[A0002369] relations=[Anatomy-part_of-Anatomy]
+         features=[name：Thyroid gland, node_type：Anatomy]
+[UBERON:0001780] relations=[Anatomy-part_of-Anatomy]
+         features=[name：Cranial nerve II (optic nerve), node_type：Anatomy]
+
+Thought: Only D009899 (Optic neuritis) localizes to cranial nerve II. We can finish.
+Action: {"name":"Finish","args":{"final answer":"Optic neuritis"}}
 }
 
 
