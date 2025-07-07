@@ -123,10 +123,7 @@ def plan(
         allow_same_type_hop = bool(duplicate_types & self_edge_types)
 
         # —— 3. 路径列举 —— #
-        distinct_cnt = len(distinct_types)
-        dup_cnt      = len(kw_types) - distinct_cnt
-        EXTRA_CAP    = 1
-        hop_cap      = distinct_cnt + min(dup_cnt, EXTRA_CAP)
+        hop_cap = sum(Counter(kw_types).values()) + 2  # buffer for loops
         logger.debug(
             "[planner] kw_types=%s  start_types=%s  hop_cap=%d",
             kw_types,
@@ -139,7 +136,6 @@ def plan(
             max_hops=hop_cap,
             allow_same_type_hop=allow_same_type_hop,
             match_policy=match_policy,
-            keyword_types=set(kw_types),
             entity_anchor=set(entity_types_combo),
         )
         paths_all.extend(paths)
