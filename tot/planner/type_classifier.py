@@ -27,7 +27,6 @@ NODE_TYPES = [
 # ---- similarity-based type classifier (global model) ---------------------
 _SIM_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
 _SIM_THRESHOLD = 0.55  # >= 判为 type
-_SIM_LOWCONF = 0.40    # 低于此直接当 entity
 
 
 @lru_cache(maxsize=1)
@@ -67,24 +66,6 @@ def as_canonical(word: str) -> str | None:
     return CANONICAL_NORM.get(n)
 
 
-def _classify_by_similarity(keywords: List[str]) -> Tuple[dict, List[str]]:
-    """Return ({{'types': [...], 'entities': [...]}}, low_conf_kw)."""
-    model, type_vecs = _load_sim_model()
-
-    types, entities, low_conf = [], [], []
-    for kw in keywords:
-        v = model.encode(kw, normalize_embeddings=True)
-        sims = type_vecs @ v
-        best_idx = int(np.argmax(sims))
-        best_sim = float(sims[best_idx])
-
-        if best_sim >= _SIM_THRESHOLD:
-            types.append(NODE_TYPES[best_idx])
-        elif best_sim < _SIM_LOWCONF:
-            entities.append(kw)
-        else:
-            low_conf.append(kw)
-    return {"types": types, "entities": entities}, low_conf
 
 
 def _build_prompt(keywords: List[str], N: int) -> str:
@@ -189,10 +170,6 @@ def _classify_lowconf_with_llm(low_kw: List[str], llm, *, temperature: float, ma
 
 def classify_keywords(
     keywords: List[str],
-    llm,
-    *,
-    temperature: float = 0.0,
-    max_retry: int = 5,
 ) -> Dict[str, List[str]]:
     """One-pass classification with similarity first and LLM fallback.
 
@@ -207,7 +184,6 @@ def classify_keywords(
     # dict avoids duplications when different keywords map to the same type.
     types_map: Dict[str, str] = {}
     entities: List[str] = []
-    low_conf: List[str] = []
 
     # ---- step 1: process keywords sequentially --------------------------------
     for kw in keywords:
@@ -225,32 +201,15 @@ def classify_keywords(
         best_idx = int(np.argmax(sims))
         best_sim = float(sims[best_idx])
         best_type = NODE_TYPES[best_idx]
-
         if best_sim >= _SIM_THRESHOLD:
-            # confirm literal closeness; otherwise treat as low confidence
             if kw_norm in best_type.lower():
                 types_map[kw] = best_type
             else:
-                low_conf.append(kw)
-        elif best_sim < _SIM_LOWCONF:
-            entities.append(kw)
+                entities.append(kw)
         else:
-            low_conf.append(kw)
+            entities.append(kw)
 
-    # ---- step 2: send the uncertain ones to the LLM ---------------------------
-    if low_conf:
-        llm_res = _classify_lowconf_with_llm(
-            low_conf,
-            llm,
-            temperature=temperature,
-            max_retry=max_retry,
-        )
 
-        # LLM returns ``{"types": [...], "entities": [...]}``
-        for t in llm_res.get("types", []):
-            kw = low_conf.pop(0)
-            types_map[kw] = t
-        entities.extend(llm_res.get("entities", low_conf))
 
     # ---- step 3: collate results and remove duplicates -----------------------
     # ``types_map`` may map multiple keywords to the same canonical node type.

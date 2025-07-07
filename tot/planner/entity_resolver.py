@@ -2,18 +2,17 @@
 """
 entity_resolver.py
 ------------------
-调用 retriever 获取候选节点摘要，再交给 GPT-3.5-turbo 判定 11 类 node-type。
+调用 retriever 获取候选节点摘要，判定 11 类 node-type。
 
 公开函数
 --------
 resolve_entities(entity_tokens: List[str],
                  retriever,
                  question: str,
-                 top_k: int = 3,
-                 model: str = "gpt-3.5-turbo") -> Dict[str, str]
+                 top_k: int = 3) -> Dict[str, List[str]]
 """
-from typing import Dict, List, Any
 import json, re, ast
+from typing import Dict, List, Any
 import logging
 
 logger = logging.getLogger("tot.planner")
@@ -84,20 +83,12 @@ def _gather(retriever: Any, token: str, k: int = 3) -> List[tuple[float, Any]]:
     return filtered
 
 
-# ---------- LLM helper ----------------------------------------------
+# ---------- helper ----------------------------------------------
 def _ask_single(token: str,
                 question: str,
                 retriever,
-                top_k: int,
-                llm,
-                *,
-                temperature: float = 0.0,
-                model: str = "gpt-3.5-turbo",
-                max_retry: int = 3) -> List[str]:
-    """
-    先用检索的高置信度结果做快速裁决；否则让 LLM 判定，
-    且 LLM 返回的 node-type **必须** 来自检索到的候选集合。
-    """
+                top_k: int) -> List[str]:
+    """Return candidate node types based solely on retrieval results."""
     # ---------- 1) 检索候选 ----------
     pairs = _gather(retriever, token, k=top_k)
     # 高置信度早裁决
@@ -108,66 +99,16 @@ def _ask_single(token: str,
         uniq = list(dict.fromkeys(hi_types))
         return uniq
 
-    # ---------- 2) 准备 LLM 输入 ----------
-    cand_lines = [
-        f"name={n.get('name','')} | type={n.get('type','')} | score={s:.2f}"
-        for s, n in pairs if n and s and s >= MIN_SCORE
-    ]
-    if not cand_lines:                        # 没有像样候选
-        return []
-
-    cand_types = {
-        re.search(r"type=([^|]+)", l).group(1).strip() for l in cand_lines
-    }
-
-    base_block = "\n".join(cand_lines)
-    choose_hint = "Allowed node-types: " + ", ".join(sorted(cand_types))
-
-    def _make_prompt(extra_msg: str = "") -> str:
-        return (
-            "You are a biomedical KG assistant.\n\n"
-            f'Question: "{question}"\n'
-            f'Token: "{token}"\n'
-            + base_block + "\n\n"
-            + choose_hint + ".\n"
-            "Return JSON ONLY: {\"<token>\": \"<one_type>\"}\n"
-            + extra_msg
-        )
-
-    # ---------- 3) 循环校验 + 反馈 ----------
-    prompt = _make_prompt()
-    cand_types_lower = {c.casefold() for c in cand_types}
-    for attempt in range(1, max_retry + 1):
-        rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
-        typ_raw = _safe_json(rsp).get(token, "")
-        typ = typ_raw.strip()
-        if typ.casefold() in cand_types_lower:
-            if attempt > 1:
-                logger.debug(f"[entity_resolver] {token} fixed on retry #{attempt}")
-            for c in cand_types:
-                if c.casefold() == typ.casefold():
-                    return [c]
-
-        prompt = _make_prompt(
-            f'\nYour answer "{typ}" is INVALID. '
-            "Choose EXACTLY ONE from the allowed list above. Try again."
-        )
-
-    logger.warning(
-        f"[entity_resolver] {token}: no valid type after {max_retry} retries"
-    )
-    return []
+    # 若没有高置信度候选，直接返回所有候选类型（去重保持顺序）
+    return list(dict.fromkeys(n["type"] for _, n in pairs))
 
 
 # ---------- public API ---------------------------------------------
 def resolve_entities(entity_tokens: List[str],
                          retriever,
                          question: str,
-                         llm,
                          *,
-                         temperature: float = 0.0,
-                         top_k: int = 3,
-                         model: str = "gpt-3.5-turbo") -> Dict[str, List[str]]:
+                         top_k: int = 3) -> Dict[str, List[str]]:
     """根据问题上下文判定每个实体 token 的节点类型。
 
     Parameters
@@ -180,8 +121,6 @@ def resolve_entities(entity_tokens: List[str],
         原始问题文本。
     top_k : int, default ``3``
         为每个实体检索的候选节点数。
-    model : str, default ``"gpt-3.5-turbo"``
-        调用的 OpenAI 模型名称。
     """
     if not hasattr(retriever, "search_many_score") and hasattr(question, "search_many_score"):
         raise TypeError(
@@ -196,9 +135,6 @@ def resolve_entities(entity_tokens: List[str],
             question,
             retriever,
             top_k,
-            llm,
-            temperature=temperature,
-            model=model,
         )
         if typs:
             result[tok] = typs
