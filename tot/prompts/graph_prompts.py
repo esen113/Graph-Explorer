@@ -117,7 +117,7 @@ Candidates:
 [DB00772] relations=[Compound-binds-Gene, Compound-causes-Side Effect]
          features=[name：Malathion, node_type：Compound]
 
-Thought : Now hop via Compound-causes-Side Effect to see the side-effects.
+Thought : Now we have Compound Malathion's node id DB00772 lets hop via Compound-causes-Side Effect to see the side-effects.
 Action : {"name":"Hop","args":{"src":["DB00772"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
 
 Observation :
