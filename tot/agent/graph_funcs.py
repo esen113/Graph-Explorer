@@ -26,11 +26,13 @@ class graph_funcs:
         for k, v in graph.items():
             # 若顶层key就有"neighbors"，说明是 {nid: {...}}
             if isinstance(v, dict) and "neighbors" in v:
-                self.graph_index[k] = v
+                # 顶层就是 nid ⇒ 强制转成 str
+                self.graph_index[str(k)] = v
             else:
                 # 否则视为 {type: {nid: {...}}}
                 for nid, info in v.items():
-                    self.graph_index[nid] = info
+                    # 同样强制字符串化
+                    self.graph_index[str(nid)] = info
 
         # ✨ 计算全局关系枚举，供 Validator 使用
         rel_set = set()
@@ -42,6 +44,9 @@ class graph_funcs:
     def hop_once(self, ids, rel):
         out = set()
         for nid in ids:
+            nid = str(nid)                     # 保证是 str
+            if nid not in self.graph_index:    # 额外兜底，防止报错
+                continue
             # 找这个nid的 neighbors[rel]
             nbrs = self.graph_index[nid]["neighbors"].get(rel, [])
             out.update(nbrs)
@@ -59,7 +64,7 @@ class graph_funcs:
             nbrs = info.get("neighbors", {})
             if rel in nbrs:
                 # 如果 nbrs[rel] 与 ids 有交集 => node_id是反向邻居
-                if set(nbrs[rel]) & set(ids):
+                if set(map(str, nbrs[rel])) & set(map(str, ids)):
                     out.add(node_id)
         return out
 

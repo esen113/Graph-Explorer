@@ -152,7 +152,8 @@ class Retriever:
         if idx >= len(self.doc_lookup):
             return None
 
-        nid = self.doc_lookup[idx]         # document ID
+        raw_id = self.doc_lookup[idx]      # document ID (may be int)
+        nid = str(raw_id)                  # 统一字符串
         ntype = self.doc_type[idx]         # node type, e.g. "Gene"
         key = f"{ntype}_nodes"
 
