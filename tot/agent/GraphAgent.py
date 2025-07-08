@@ -574,7 +574,16 @@ class GraphAgent:
         再失败 → **最后** 才做 {{ }} → {} 的兼容替换。
         """
         try:
-            return json.loads(line)
+            obj = json.loads(line)
+            # ==== NEW ==== 兼容包壳 {"Action":{…}}
+            if (
+                isinstance(obj, dict) and
+                len(obj) == 1 and
+                next(iter(obj)).lower() == "action"
+            ):
+                self._log("parse", "unwrapped outer Action wrapper")
+                obj = next(iter(obj.values()))
+            return obj
         except json.JSONDecodeError:
             # ---------- 兜底 1：栈式提取 ----------
             blk = _extract_json_block(line)
@@ -652,6 +661,7 @@ class GraphAgent:
 
     def _validate_one_src(self, node_id:str, rel:str, kval:int, rev:bool, st:dict):
         """Validate a single node in Hop, return (ok, reason)."""
+        node_id = str(node_id)        # ==== NEW ====
         if node_id not in st["retrieved"]:
             return (False,"id_not_retrieved")
 
@@ -716,7 +726,8 @@ class GraphAgent:
             return (True, "", val_extra)
 
         if fn=="NodeFeature":
-            if args.get("id") not in st["retrieved"]:
+            args["id"] = str(args.get("id", ""))  # ==== NEW ====
+            if args["id"] not in st["retrieved"]:
                 return (False,"id_not_retrieved", val_extra)
             if args.get("attr") not in st["last_features"]:
                 return (False,"attr_invalid", val_extra)
