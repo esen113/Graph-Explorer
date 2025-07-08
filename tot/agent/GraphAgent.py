@@ -35,6 +35,9 @@ from gpt4_eval import gpt4_score
 from dataclasses import dataclass,field
 from tot.planner.select_best_path import pick_best_path
 from stage_detector import StageDetector, _compress_triples
+# ------------- Stage-mode -------------
+from tot.agent.stage_manager import StageManager
+from tot.agent.search_node import SearchNode
 
 logger = logging.getLogger(__name__)
 
@@ -118,32 +121,6 @@ def _extract_json_block(txt: str) -> str | None:
                 return txt[start:i + 1]
     return None
 
-class SearchNode:
-    __slots__ = (
-        "state",
-        "delta",
-        "scratchpad",
-        "finished",
-        "answer",
-        "depth",
-        "parent",
-        "children",
-        "last_action",
-        "failed"
-    )
-    def __init__(self, state: Dict[str,Any], delta: str, depth: int, parent: "SearchNode"=None):
-        self.state = state
-        self.delta = delta
-        self.scratchpad = (delta if not parent else parent.scratchpad + "\n" + delta)
-        self.finished = False
-        self.answer   = None
-        self.depth    = depth
-        self.parent   = parent
-        self.children: List["SearchNode"] = []
-        self.last_action= None
-        self.failed= False
-
-
 @dataclass
 class Node:
     id: str
@@ -164,6 +141,10 @@ class GraphAgent:
         self.llm = llm
         self.temperature = getattr(args, "temperature", 0.0)
         self.eval_mode = getattr(args, "eval_mode", "exact")
+
+        # ---------- Stage ----------
+        self.stage_budget = getattr(args, "stage_budget", 30)
+        self.stage_mgr: StageManager | None = None
 
         # 加载图
         with open(os.path.join(args.path,"graph.json"), encoding="utf-8") as f:
@@ -224,6 +205,9 @@ class GraphAgent:
 
         # ------- mutable runtime state -------
         self._init_state()
+
+        # 实例化阶段管理器（传入 self 便于内部访问 LLM 等）
+        self.stage_mgr = StageManager(self)
 
         # type constraints(正向)
         self.type_constraints: Dict[str, Set[str]] = {
@@ -318,6 +302,8 @@ class GraphAgent:
     # ======★ 状态初始化与重置 ★======
     def _init_state(self):
         """Initialize all mutable runtime fields."""
+        if not hasattr(self, "stage_budget"):
+            self.stage_budget = 30
         self.question = ""
         self.key = ""
         self.debug_log: List[str] = []
@@ -335,6 +321,11 @@ class GraphAgent:
         self.detector = None
         self.stopped = False
         self.root: SearchNode = None
+
+        if getattr(self, "stage_mgr", None):
+            self.stage_mgr.stack.clear()
+        else:
+            self.stage_mgr = StageManager(self)
 
 
 
@@ -380,8 +371,9 @@ class GraphAgent:
         self.debug_log.append(f"{phase.capitalize()}: {content}")
 
     # ---------------- Prompt构造 ----------------
-    def _render_prompt(self, scratch: str)->str:
+    def _render_prompt(self, backbone_log: str, delta_chain: str, phase: str = "", st: dict | None = None) -> str:
         """组装: Global-Evidence + Q + (few-shot+graph定义+scratch)"""
+        scratch = backbone_log + delta_chain
         summary_lines=[]
         items= list(self.g_evidence.items())
         random.shuffle(items)
@@ -432,6 +424,14 @@ class GraphAgent:
         if self.detector and self.detector.enabled:
             stage_block = self.detector.hint()
 
+        # --- 在 stage_block 之后插入可选分支 Hint ---
+        hop_hint_block = ""
+        if st and st.get("next_hop_hint") and phase == "thought":
+            h = st["next_hop_hint"]
+            hop_hint_block = (
+                f"NextHop-Hint: rel={h['rel']}, reverse={h['reverse']}, k={h['k']}\n\n"
+            )
+
         # --- \u6539\u52d8 2\uff1a\u8c03\u6574\u987a\u5e8f\u5e76\u79fb\u9664 ev_header ---
         # System \u884c\u7531 _prompt() \u8ffd\u52a0\uff1b\u6b64\u5904\u76f4\u63a5\u4ece Question \u5f00\u59cb
         return (
@@ -439,6 +439,7 @@ class GraphAgent:
             + hint_block           # Suggested-Path
             + ent_block            # Entity-Mapping
             + stage_block          # Stage detector hint
+            + hop_hint_block       # 分支提示
             + base_text            # few-shot + graph_def + scratchpad (already included)
         )
 
@@ -450,7 +451,12 @@ class GraphAgent:
         *,
         append_sys_hint: bool = True
     ) -> str:
-        text = self._render_prompt(scratch)
+        bk = self.stage_mgr.stack[-1].backbone_log
+        if scratch.startswith(bk):
+            delta = scratch[len(bk):]
+        else:  # 回退：不切片，保证 prompt 完整
+            delta = scratch
+        text = self._render_prompt(bk, delta, phase, st)
         if phase == "thought" and st:
             err = st.get("last_err_code")
             if err in _TIPS_EN:
@@ -1226,7 +1232,13 @@ Reason: wrong direction, need reverse Hop.
                 + f"\n[Reflection] {reason_line}"
                 + f"\nAction: {json_line}\nObservation: {ob2}"
             )
-            child = SearchNode(new_st, child_delta, node.depth + 1, node)
+            child = SearchNode(
+                new_st,
+                child_delta,
+                node.depth + 1,
+                node,
+                backbone_log=self.stage_mgr.stack[-1].backbone_log,
+            )
             child.last_action = new_a
             child.finished = dn2
             child.answer = an2
@@ -1243,17 +1255,6 @@ Reason: wrong direction, need reverse Hop.
 
 
 
-    def _backtrack(self, node:SearchNode)->"SearchNode":
-        node.failed= True
-        p= node.parent
-        if not p:
-            return None
-        fail_action= p.last_action or {}
-        fail_obs= "[Backtrack] No child success"
-
-        p.state["latest_ids"] = set()
-
-        return self._reflection_and_retry(p, fail_action, fail_obs, max_ref=2)
 
     # ---------------- TOT 主循环 ----------------
     def run(self, question: str, answer: str):
@@ -1330,6 +1331,7 @@ Reason: wrong direction, need reverse Hop.
                 hint_segments = _compress_triples(self.best_path_hint)
 
         self.detector = StageDetector(hint_segments or [], log_fn=self._log)
+        self.detector.agent = self
         if self.detector.enabled:
             self.detector.reset_runtime()
 
@@ -1344,10 +1346,14 @@ Reason: wrong direction, need reverse Hop.
             "neg_streak": 0,
             "stuck": False,
         }
-        root= SearchNode(root_st,"",0,None)
-        self.root= root
+        root = SearchNode(root_st, "", 0, None, backbone_log="")
+        self.root = root
 
-        current= root
+        # ---------- Stage-0 ----------
+        first_milestone = self.detector.next_milestone() if self.detector and self.detector.enabled else None
+        self.stage_mgr.start_stage(root, milestone=first_milestone)
+
+        current = root
         step=0
 
         while step< self.max_steps and not self.finished and not self.stopped:
@@ -1360,6 +1366,7 @@ Reason: wrong direction, need reverse Hop.
             )
 
             # (2) Action —— **永远**重新发 Action prompt，让模型在 JSON 约束下输出
+            parsing_failed = False
             try:
                 aline = self._call_llm(
                     self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state),
@@ -1373,42 +1380,60 @@ Reason: wrong direction, need reverse Hop.
                     # ② 只有字符串才需要兜底解析
                     aobj = self._parse_action(aline)
             except json.JSONDecodeError:
-                ob= "parse error: Could not parse your JSON."
-                fail_child= SearchNode(
+                parsing_failed = True
+                ob = "parse error: Could not parse your JSON."
+                child = SearchNode(
                     copy.deepcopy(current.state),
-                    current.delta+f"\nThought: {t}\nAction: {aline}\nObservation: {ob}",
-                    current.depth+1, current
+                    current.delta + f"\nThought: {t}\nAction: {aline}\nObservation: {ob}",
+                    current.depth + 1,
+                    current,
+                    backbone_log=self.stage_mgr.stack[-1].backbone_log,
                 )
-                self._stuck_detector(fail_child, ob, progress=False)
-                fail_child.failed= True
-                current.children.append(fail_child)
+                self._stuck_detector(child, ob, progress=False)
+                child.failed = True
+                current.children.append(child)
                 fail_action = {"_raw_aline": aline}
-                refc= self._reflection_and_retry(current, fail_action, ob, max_ref=2)
+                refc = self._reflection_and_retry(current, fail_action, ob, max_ref=2)
                 if refc:
-                    current= refc
-                else:
-                    bk= self._backtrack(current)
-                    if not bk:
-                        self.stopped= True
-                        break
-                    current= bk
-                continue
+                    current = refc
+                    continue
 
-            new_st= copy.deepcopy(current.state)
-            ob, done, an, newc, progress = self._exec_single(aobj, new_st)
-            self._log("observation", ob)
-            c_delta=(
-                current.delta
-                + f"\nThought: {t}"
-                + f"\nAction: {json.dumps(aobj, ensure_ascii=False)}"
-                + f"\nObservation: {ob}"
-            )
-            child= SearchNode(new_st, c_delta, current.depth+1, current)
-            child.last_action= aobj
-            child.finished= done
-            child.answer= an
+            if not parsing_failed:
+                new_st = copy.deepcopy(current.state)
+                ob, done, an, newc, progress = self._exec_single(aobj, new_st)
+                self._log("observation", ob)
+                c_delta = (
+                    current.delta
+                    + f"\nThought: {t}"
+                    + f"\nAction: {json.dumps(aobj, ensure_ascii=False)}"
+                    + f"\nObservation: {ob}"
+                )
+                child = SearchNode(
+                    new_st,
+                    c_delta,
+                    current.depth + 1,
+                    current,
+                    backbone_log=self.stage_mgr.stack[-1].backbone_log,
+                )
+                child.last_action = aobj
+                child.finished = done
+                child.answer = an
+                progress_val = progress
+                # ----- active_branches 维护 -----
+                stage = self.stage_mgr.stack[-1]
+                if not child.failed:
+                    # 用 child 替换当前活动分支的首元素
+                    if stage.active_branches:
+                        stage.active_branches[0] = child
+                    else:  # 理论上不会空，但稳妥起见
+                        stage.active_branches.append(child)
+                # create child
+            else:
+                done = False
+                an = ""
+                progress_val = False
 
-            self._stuck_detector(child, ob, progress=progress)
+            self._stuck_detector(child, ob, progress=progress_val)
             current.children.append(child)
 
             if done:
@@ -1418,17 +1443,37 @@ Reason: wrong direction, need reverse Hop.
                 break
 
             if ob.startswith("ERROR") or child.state["stuck_detector"]["stuck"]:
-                refc= self._reflection_and_retry(current, aobj, ob, max_ref=2)
+                refc = self._reflection_and_retry(current, aobj, ob, max_ref=2)
                 if refc:
-                    current= refc
+                    current = refc
+                    continue
+                child.failed = True
+
+            # ---- ① 预算计数 ----
+            if self.stage_mgr.tick() <= 0:
+                self.stage_mgr.recover()
+                current = self.stage_mgr.stack[-1].active_branches[0]
+                continue
+
+            # ---- ② 里程碑检测 ----
+            if self.detector and self.detector.reached_milestone(child.state):
+                self.stage_mgr.start_stage(child, milestone=self.detector.next_milestone())
+                current = child
+                continue
+
+            # ---- ③ 分支死亡处理 ----
+            if child.failed:
+                stage = self.stage_mgr.stack[-1]
+                if child in stage.active_branches:
+                    stage.active_branches.remove(child)
+                if not stage.active_branches:
+                    back_node = self.stage_mgr.rollback_prev_stage()
+                    current = back_node or self.root
                 else:
-                    bk= self._backtrack(current)
-                    if not bk:
-                        self.stopped= True
-                        break
-                    current= bk
-            else:
-                current= child
+                    current = stage.active_branches[0]
+                continue
+
+            current = child
 
         if not self.finished:
             self.best_path= current.scratchpad
