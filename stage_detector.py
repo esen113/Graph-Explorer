@@ -60,6 +60,7 @@ class StageDetector:
         self.rel = self.rel_list[0] if self.rel_list else ""
         self.enabled = True
         self._log("stage", f"init milestones={self.milestones}")
+        self.agent = None   # 由 GraphAgent 构造后手动注入
 
     def reset_runtime(self):
         # \u5165\u53e3\u89c6\u4e3a "-1"\u3002\u53ea\u6709\u771f\u6b63\u68c0\u6d4b\u5230\u7b2c\u4e00\u4e2a\u8282\u70b9\u7c7b\u578b\u65f6\u624d\u4e58\u5230 0\u3002
@@ -109,3 +110,17 @@ class StageDetector:
         if self.idx >= len(self.segments):
             return f"Completed path: {past_str}\n[Milestone reached]\n"
         return build_prompt(info, past_str) + "\n"
+
+    # ---------- 对接 StageManager ----------
+    def next_milestone(self):
+        if self.idx + 1 < len(self.milestones):
+            return self.milestones[self.idx + 1]
+        return None
+
+    def reached_milestone(self, state: dict) -> bool:
+        tp_set = {
+            self.agent.g_evidence.get(n, {}).get('type')
+            or self.agent.gfunc.graph_index.get(n, {}).get('features', {}).get('node_type')
+            for n in state.get('retrieved', {})
+        }
+        return self.next_milestone() in tp_set
