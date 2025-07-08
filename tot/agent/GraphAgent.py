@@ -66,7 +66,8 @@ _ERROR_MESSAGES = {
     "need_hop_after_retrieve": "You must Hop right after a RetrieveNode.",
     "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
-    "nodetype_keyword": "you can only retrieve entity not nodetype"
+    "nodetype_keyword": "you can only retrieve entity not nodetype",
+    "id_not_latest": "id_not_latest: src must come from the latest Observation."
 }
 
 # ---- Validation helper copy (English) ----
@@ -78,7 +79,9 @@ _TIPS_EN = {
     "repeated_retrieve":
         "Consecutive Retrieve calls are forbidden.",
     "retr_budget_exhausted":
-        "Extra Retrieve already used for this Hop-chain."
+        "Extra Retrieve already used for this Hop-chain.",
+    "id_not_latest":
+        "Pick an ID that appears in the latest Observation (Candidates/Union). Try Hop with an ID from the last Candidates/Union."
 }
 
 def _norm(s: Any) -> str:
@@ -216,6 +219,7 @@ class GraphAgent:
             "union_hist": [],
             "retr_phase": "INIT",      # INIT | POSTHOP | DONE
             "retr_after_hop": False,
+            "latest_ids": set(),
         }
 
         # ------- mutable runtime state -------
@@ -662,6 +666,9 @@ class GraphAgent:
     def _validate_one_src(self, node_id:str, rel:str, kval:int, rev:bool, st:dict):
         """Validate a single node in Hop, return (ok, reason)."""
         node_id = str(node_id)        # ==== NEW ====
+        latest = st.get("latest_ids", set())
+        if node_id not in latest:
+            return (False, "id_not_latest")
         if node_id not in st["retrieved"]:
             return (False,"id_not_retrieved")
 
@@ -807,6 +814,7 @@ class GraphAgent:
                 min_score=0.50
             )[:4]
             if not pairs:
+                st["latest_ids"] = set()
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
                 return (obs_text, False, None, 0, False)
@@ -843,6 +851,9 @@ class GraphAgent:
                 nodes.append(node_obj)
             st["last_relations"]= list(relu)
             st["last_features"]= list(featu)
+            # --- 保存本轮可选 ID ---------------------------
+            st["latest_ids"] = set(node.get("id") for _, node in pairs)
+            # ---------------------------------------------
             obs_text = self._format_candidates(nodes)
             if st.get("retr_phase") == "POSTHOP":
                 st["retr_after_hop"] = True
@@ -982,6 +993,7 @@ class GraphAgent:
                     st["last_err_code"] = reason
                 else:
                     st["last_err_code"] = "all_src_failed"
+                st["latest_ids"] = set()
                 return (obs_text, False, None, 0, False)
             # ---------- NEW END ----------
 
@@ -992,6 +1004,9 @@ class GraphAgent:
                 uh.append(h)
 
             if union_results:
+                # --- 保存本轮可选 ID -----------------------
+                st["latest_ids"] = set(union_results)
+                # ------------------------------------------
                 st["retr_phase"] = "POSTHOP"
                 st["retr_after_hop"] = False
 
@@ -1232,6 +1247,8 @@ Reason: wrong direction, need reverse Hop.
             return None
         fail_action= p.last_action or {}
         fail_obs= "[Backtrack] No child success"
+
+        p.state["latest_ids"] = set()
 
         return self._reflection_and_retry(p, fail_action, fail_obs, max_ref=2)
 
