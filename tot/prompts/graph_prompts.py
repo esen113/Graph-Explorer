@@ -99,8 +99,9 @@ Currently you can use **Three** graph functions
  6. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
  7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** line explaining why (≤ 2 sentences) and propose one new Action JSON to fix it.  
  * Always give real IDs, not placeholders like `"id of X"`.  
- * If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.  
+ * If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.
  * Keep Thoughts concise; reserve JSON only for Action lines.
+ * Every Hop’s src **must** be an ID that appeared in the *latest* Observation (Candidates or Union).
 
 """))
 
