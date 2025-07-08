@@ -741,7 +741,10 @@ class GraphAgent:
             return (True,"", val_extra)
 
         if fn=="Hop":
-            src_list= args.get("src",[])
+            # ⚠ LLM 可能输出 int，需要统一转成 str
+            src_list_raw = args.get("src", [])
+            src_list = [str(x) for x in src_list_raw]
+            args["src"] = src_list
             rel= args.get("rel","")
             kval= int(args.get("k",1))
             rev= bool(args.get("reverse",False))
@@ -760,9 +763,9 @@ class GraphAgent:
             for nid in src_list:
                 ok_, reason= self._validate_one_src(nid, rel, kval, rev, st)
                 if ok_:
-                    ok_ids.append(nid)
+                    ok_ids.append(str(nid))
                 else:
-                    bad_ids.append((nid, reason))
+                    bad_ids.append((str(nid), reason))
 
             # 把校验结果放入 val_extra，而不是写回原 args
             val_extra["ok_ids"] = ok_ids
