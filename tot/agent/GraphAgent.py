@@ -1087,9 +1087,11 @@ Reason: wrong direction, need reverse Hop.
     ) -> "SearchNode":
         for i in range(max_ref):
             # ---------- 先扣一次阶段预算 ----------
-            if self.stage_mgr.tick() <= 0:
-                self._log("reflect", "budget exhausted *before* attempt")
-                return None
+            ret = self.stage_mgr.tick()
+            if ret <= 0:
+                # 预算耗尽（==0）或已超支（<0）：立即交给 StageManager 处理
+                self._log("reflect", "budget exhausted, invoke recover()")
+                return self.stage_mgr.recover()  # 可能返回 None 或一个新的 SearchNode
             # ---------------------------------------
 
             rprompt = self._reflection_text_prompt(node, fail_action, fail_obs, i + 1)
