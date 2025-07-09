@@ -1291,6 +1291,7 @@ Reason: wrong direction, need reverse Hop.
                     if stage.active_branches:
                         old_node = stage.active_branches[0]
                         stage.active_branches[0] = refc
+                        # 同步旧分支剩余预算
                         stage.branch_budget[refc] = stage.branch_budget.pop(
                             old_node, self.stage_budget
                         )
@@ -1357,6 +1358,7 @@ Reason: wrong direction, need reverse Hop.
                     if stage.active_branches:
                         old_node = stage.active_branches[0]
                         stage.active_branches[0] = refc
+                        # 同步旧分支剩余预算
                         stage.branch_budget[refc] = stage.branch_budget.pop(
                             old_node, self.stage_budget
                         )
@@ -1391,7 +1393,10 @@ Reason: wrong direction, need reverse Hop.
             if child.failed:
                 stage = self.stage_mgr.stack[-1]
                 if child in stage.active_branches:
+                    idx = stage.active_branches.index(child)
                     stage.active_branches.remove(child)
+                    if stage.branch_idx >= idx:
+                        stage.branch_idx = max(0, stage.branch_idx - 1)
                 if not stage.active_branches:
                     next_node = self.stage_mgr.recover()
                     if not next_node:

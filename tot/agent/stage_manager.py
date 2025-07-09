@@ -51,6 +51,8 @@ class StageManager:
         Return the next available SearchNode or None if all stages end."""
 
         cur = self.stack[-1]
+        # 防止外部传入的 branch_idx 越界
+        cur.branch_idx %= max(1, len(cur.active_branches))
         node = cur.active_branches[cur.branch_idx]
 
         # -------- A. ventry first exhausted -> spawn a round --------
