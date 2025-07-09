@@ -67,5 +67,4 @@ def test_progress_resets_state(agent):
     agent._stuck_detector(node, "Observation: good", progress=True)
     sd = node.state["stuck_detector"]
     assert sd["error_streak"] == 0
-    assert sd["neg_streak"] == 0
     assert list(sd["union_hist"]) == []

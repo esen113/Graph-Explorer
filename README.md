@@ -87,3 +87,16 @@ bash scripts/run.sh
 
 Pass `--test` to the script (or underlying Python program) to run in a
 quick test mode on a single example.
+
+## Stuck Detection
+
+The agent uses a lightweight heuristic to detect when the search is stuck and
+should trigger a reflection step:
+
+* **union_repeat** – the union of retrieved nodes remains the same for several
+  consecutive Hops while repeating the same action.
+* **error_streak≥3** – ten or more error observations in a row.
+* **repeat_obs** – the current observation already appeared recently.
+
+When any of the above conditions occurs, the agent marks the node as stuck and
+may attempt a self-reflection to get back on track.
