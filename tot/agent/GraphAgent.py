@@ -1287,6 +1287,16 @@ Reason: wrong direction, need reverse Hop.
                     current, fail_action, ob, max_ref=self.max_steps
                 )
                 if refc:
+                    stage = self.stage_mgr.stack[-1]
+                    if stage.active_branches:
+                        old_node = stage.active_branches[0]
+                        stage.active_branches[0] = refc
+                        stage.branch_budget[refc] = stage.branch_budget.pop(
+                            old_node, self.stage_budget
+                        )
+                    else:
+                        stage.active_branches.append(refc)
+                        stage.branch_budget[refc] = self.stage_budget
                     current = refc
                     continue
 
@@ -1314,11 +1324,16 @@ Reason: wrong direction, need reverse Hop.
                 # ----- active_branches 维护 -----
                 stage = self.stage_mgr.stack[-1]
                 if not child.failed:
-                    # 用 child 替换当前活动分支的首元素
+                    # 用 child 替换当前活动分支的首元素，并同步预算
                     if stage.active_branches:
+                        old_node = stage.active_branches[0]
                         stage.active_branches[0] = child
+                        stage.branch_budget[child] = stage.branch_budget.pop(
+                            old_node, self.stage_budget
+                        )
                     else:  # 理论上不会空，但稳妥起见
                         stage.active_branches.append(child)
+                        stage.branch_budget[child] = self.stage_budget
                 # create child
             else:
                 done = False
@@ -1338,6 +1353,16 @@ Reason: wrong direction, need reverse Hop.
                     current, aobj, ob, max_ref=self.max_steps
                 )
                 if refc:
+                    stage = self.stage_mgr.stack[-1]
+                    if stage.active_branches:
+                        old_node = stage.active_branches[0]
+                        stage.active_branches[0] = refc
+                        stage.branch_budget[refc] = stage.branch_budget.pop(
+                            old_node, self.stage_budget
+                        )
+                    else:
+                        stage.active_branches.append(refc)
+                        stage.branch_budget[refc] = self.stage_budget
                     current = refc
                     continue
                 child.failed = True
