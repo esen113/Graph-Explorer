@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from copy import deepcopy
 import json, random
+from tot.utils.json_fallback import safe_json_loads
 
 from tot.agent.search_node import SearchNode
 from tot.utils.utils_branch import build_branch_gen_prompt, apply_spec
@@ -56,9 +57,16 @@ class StageManager:
     def _spawn_branches(self, stage: StageInfo, n=4) -> List[SearchNode]:
         prompt = build_branch_gen_prompt(stage)
         try:
-            specs = self.agent.llm.invoke(prompt, expect_json=True)
+            raw = self.agent.llm.invoke(prompt, expect_json=True)
+            specs = safe_json_loads(raw)
         except Exception as e:
             self.agent._log("stage", f"branch_gen_fail: {e}")
+            return [stage.ventry_node]
+
+        if isinstance(specs, dict):
+            specs = [specs]
+        if not isinstance(specs, list):
+            self.agent._log("stage", f"branch_gen_bad_type: {type(specs)}")
             return [stage.ventry_node]
 
         branches = []
