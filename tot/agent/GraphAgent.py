@@ -1074,6 +1074,12 @@ Reason: wrong direction, need reverse Hop.
 
     def _reflection_and_retry(self, node:SearchNode, fail_action:dict, fail_obs:str, max_ref=5) -> "SearchNode":
         for i in range(max_ref):
+            # ---------- 先扣一次阶段预算 ----------
+            if self.stage_mgr.tick() <= 0:
+                self._log("reflect", "budget exhausted **before** attempt")
+                return None
+            # ---------------------------------------
+
             rprompt = self._reflection_text_prompt(node, fail_action, fail_obs, i + 1)
             self._log("reflect", f"attempt#{i+1} prompt→")
             resp = self._call_llm(rprompt, "reflection")
@@ -1115,10 +1121,6 @@ Reason: wrong direction, need reverse Hop.
             child.answer = an2
 
             node.children.append(child)
-            # --- 计入阶段预算 ---
-            if self.stage_mgr.tick() <= 0:
-                self._log("reflect", "budget exhausted during reflection")
-                return None
 
             if not ob2.startswith("ERROR"):
                 self._log("reflect", f"attempt#{i+1} SUCCESS")

@@ -21,6 +21,7 @@ def dummy_agent():
     ag.stage_budget = 2
     ag.llm = DummyLLM()
     ag._log = lambda *a, **k: None
+    ag.stopped = False
     return ag
 
 
@@ -29,9 +30,29 @@ def test_budget_recover(dummy_agent):
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
     assert sm.tick() == 1
-    assert sm.tick() == 0
     sm.recover()
     assert len(sm.stack[-1].active_branches) == 4
+
+
+def test_recover_budget_exhausted(dummy_agent):
+    sm = StageManager(dummy_agent)
+    root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    sm.stack[-1].budget_left = 0
+    sm.recover()
+    assert dummy_agent.stopped
+    assert len(sm.stack) == 0
+
+
+def test_recover_no_viable_branch(dummy_agent, monkeypatch):
+    sm = StageManager(dummy_agent)
+    root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    sm.stack[-1].budget_left = 1
+    monkeypatch.setattr(sm, "_spawn_branches", lambda stage: [stage.ventry_node])
+    sm.recover()
+    assert dummy_agent.stopped
+    assert len(sm.stack) == 0
 
 
 def test_backbone_dedup():
