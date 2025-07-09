@@ -36,6 +36,7 @@ from tot.planner.select_best_path import pick_best_path
 from stage_detector import StageDetector, _compress_triples
 # ------------- Stage-mode -------------
 from tot.agent.stage_manager import StageManager
+from tot.utils.json_fallback import safe_json_loads
 from tot.agent.search_node import SearchNode
 
 logger = logging.getLogger(__name__)
@@ -553,41 +554,17 @@ class GraphAgent:
         return resp
 
     def _parse_action(self, line: str) -> dict:
-        """
-        先直接 json.loads；
-        失败 → 尝试栈式提取 {...}；
-        再失败 → **最后** 才做 {{ }} → {} 的兼容替换。
-        """
-        try:
-            obj = json.loads(line)
-            # ==== NEW ==== 兼容包壳 {"Action":{…}}
-            if (
-                isinstance(obj, dict) and
-                len(obj) == 1 and
-                next(iter(obj)).lower() == "action"
-            ):
-                self._log("parse", "unwrapped outer Action wrapper")
-                obj = next(iter(obj.values()))
-            return obj
-        except json.JSONDecodeError:
-            # ---------- 兜底 1：栈式提取 ----------
-            blk = _extract_json_block(line)
-            if blk is not None:
-                try:
-                    return json.loads(blk)
-                except json.JSONDecodeError:
-                    pass
-
-            # ---------- 兜底 2：老 prompt {{ }} 兼容 ----------
-            fixed = line.replace("{{", "{").replace("}}", "}")
-            if fixed != line:  # 真的替换过再试
-                try:
-                    return json.loads(fixed)
-                except json.JSONDecodeError:
-                    pass
-
-            # 还是不行就抛给上层，让主循环去做 Reflection
-            raise
+        obj = safe_json_loads(line)
+        if (
+            isinstance(obj, dict)
+            and len(obj) == 1
+            and next(iter(obj)).lower() == "action"
+        ):
+            self._log("parse", "unwrapped outer Action wrapper")
+            obj = next(iter(obj.values()))
+        if not isinstance(obj, dict):
+            raise ValueError("Action must be a dict")
+        return obj
 
     def _build_observation(self, state):
         """Convert current retrieval state into observation text."""
