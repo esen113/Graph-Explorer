@@ -1087,7 +1087,7 @@ Reason: wrong direction, need reverse Hop.
     ) -> "SearchNode":
         for i in range(max_ref):
             # ---------- 先扣一次阶段预算 ----------
-            if self.stage_mgr.tick() < 0:
+            if self.stage_mgr.tick() <= 0:
                 self._log("reflect", "budget exhausted *before* attempt")
                 return None
             # ---------------------------------------
@@ -1341,7 +1341,7 @@ Reason: wrong direction, need reverse Hop.
                 child.failed = True
 
             # ---- ① 预算计数 ----
-            if self.stage_mgr.tick() < 0:
+            if self.stage_mgr.tick() <= 0:
                 next_node = self.stage_mgr.recover()
                 if not next_node:  # 已经回滚到底
                     break  # 终止 TOT

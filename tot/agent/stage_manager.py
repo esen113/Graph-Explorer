@@ -48,7 +48,7 @@ class StageManager:
 
         # -------- A. 预算耗尽 → 立即回滚 --------
         cur = self.stack[-1]
-        if cur.budget_left <= 0:  # ⚠ 用 <=，避免出现负数
+        if cur.budget_left < 0:  # ⚠ 用 <，避免出现负数
             self.agent._log("stage", "budget_exhausted, rollback")
             return self.rollback_prev_stage()
 

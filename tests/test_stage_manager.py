@@ -38,7 +38,7 @@ def test_recover_budget_exhausted(dummy_agent):
     sm = StageManager(dummy_agent)
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
-    sm.stack[-1].budget_left = 0
+    sm.stack[-1].budget_left = -1
     sm.recover()
     assert dummy_agent.stopped
     assert len(sm.stack) == 0
