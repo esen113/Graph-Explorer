@@ -42,6 +42,7 @@ class StageManager:
 
     def tick(self) -> int:
         cur = self.stack[-1]
+        cur.branch_idx %= max(1, len(cur.active_branches))
         node = cur.active_branches[cur.branch_idx]
         cur.branch_budget[node] -= 1
         return cur.branch_budget[node]
