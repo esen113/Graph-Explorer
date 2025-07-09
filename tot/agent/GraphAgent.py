@@ -30,7 +30,6 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
-from collections import deque
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass,field
 from tot.planner.select_best_path import pick_best_path
@@ -197,7 +196,6 @@ class GraphAgent:
             "last_features": [],
             "allow_multi_src": False,
             "retrieved_nodes": [],
-            "union_hist": [],
             "retr_phase": "INIT",      # INIT | POSTHOP | DONE
             "retr_after_hop": False,
             "latest_ids": set(),
@@ -474,27 +472,6 @@ class GraphAgent:
                     + f"\nStart next Thought like: Thought: I should {hop_hint} \u2026"
                 )
 
-            sd = st.get("stuck_detector", {})
-            if sd.get("stuck"):
-                reason_map = {
-                    "union_repeat"   : "Union hasn’t changed; try a different `rel` or toggle `reverse`.",
-                    "error_streak≥3" : "Multiple consecutive errors — consider a Reflection."
-                }
-                reasons = sd.get("reasons", [])
-                hint = " · ".join(reason_map[r] for r in reasons if r in reason_map)
-                hop_hint = "Hop"
-                last = st.get("last_action", {})
-                if last.get("name") == "Hop":
-                    aid = last.get("args", {}).get("src", [])
-                    rel = last.get("args", {}).get("rel", "")
-                    if aid:
-                        hop_hint += f" from {aid[0]}"
-                    if rel:
-                        hop_hint += f" via {rel}"
-                text += (
-                    "\n\nStuck-Hint: " + hint
-                    + f"\nStart next Thought like: Thought: I should {hop_hint} \u2026"
-                )
         self.debug_log.append(f"[PROMPT-{phase.upper()}] len={len(text.split())}tok")
 
         sys_hint = ""
@@ -1004,12 +981,6 @@ class GraphAgent:
                 return (obs_text, False, None, 0, False)
             # ---------- NEW END ----------
 
-            # ---- record union hash for stuck detection ----
-            if union_results:
-                h = hash(frozenset(union_results))
-                uh = st.setdefault("union_hist", deque(maxlen=self.union_window))
-                uh.append(h)
-
             if union_results:
                 # --- 保存本轮可选 ID -----------------------
                 st["latest_ids"] = set(union_results)
@@ -1092,68 +1063,8 @@ class GraphAgent:
         return (obs_text, False, None, 0, False)
 
     # ---------------- stuck + reflection ----------------
-    def _reset_stuck_state(self, sd: dict):
-        """Forcefully clear the stuck_detector sliding window and counters."""
-        sd["obs_history"].clear()
-        if "union_hist" in sd:
-            sd["union_hist"].clear()
-        sd["error_streak"] = 0
-        sd["stuck"] = False
-
-    # ---------------- stuck + reflection ----------------
-    def _stuck_detector(self, node:SearchNode, obs:str, *, progress: bool = False):
-        sd = node.state.setdefault(
-            "stuck_detector",
-            {
-                "obs_history": [],
-                "union_hist": node.state.setdefault(
-                    "union_hist", deque(maxlen=self.union_window)
-                ),
-                "error_streak": 0,
-                "stuck": False,
-            },
-        )
-        if progress:
-            self._reset_stuck_state(sd)
-
-        # ---- new union repeat detection ----
-        union_hist = sd.get("union_hist", [])
-        too_repetitive = False
-        if node.parent and len(union_hist) == self.union_window:
-            same_union = len(set(union_hist)) == 1
-            same_action = node.last_action == getattr(node.parent, "last_action", None)
-            too_repetitive = same_union and same_action
-
-        is_err = obs.startswith("ERROR") or ("Mixed action types detected" in obs)
-        if is_err:
-            sd["error_streak"] += 1
-        else:
-            sd["error_streak"] = 0
-
-        old_obs = sd["obs_history"]
-
-        reasons=[]
-        if too_repetitive:
-            reasons.append("union_repeat")
-        if sd["error_streak"]>=10:
-            reasons.append("error_streak≥3")
-        if obs in old_obs:
-            reasons.append("repeat_obs")
-
-        if reasons:
-            sd["stuck"] = True
-            sd["reasons"] = reasons
-            node.delta += f"\n[STUCK: {','.join(reasons)}]"
-        else:
-            sd["stuck"] = False
-            sd["reasons"] = []
-
-        if sd["stuck"] and not sd.get("_reported"):
-            self._log("stuck", "stuck_detected: " + ",".join(sd["reasons"]))
-            sd["_reported"] = True
-
-        old_obs.append(obs)
-        sd["obs_history"] = old_obs[-6:]
+    def _stuck_detector(self, *_, **__):
+        pass
 
     def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int) -> str:
         last_valid = json.dumps(node.state.get('last_action', {}), ensure_ascii=False)
@@ -1226,10 +1137,9 @@ Reason: wrong direction, need reverse Hop.
             child.finished = dn2
             child.answer = an2
 
-            self._stuck_detector(child, ob2, progress=progress)
             node.children.append(child)
 
-            if not ob2.startswith("ERROR") and not child.state["stuck_detector"]["stuck"]:
+            if not ob2.startswith("ERROR"):
                 self._log("reflect", f"attempt#{i+1} SUCCESS")
                 return child
             else:
@@ -1320,13 +1230,6 @@ Reason: wrong direction, need reverse Hop.
 
         # root
         root_st = copy.deepcopy(self.root_state_tpl)
-        root_st["union_hist"] = deque(maxlen=self.union_window)
-        root_st["stuck_detector"] = {
-            "obs_history": [],
-            "union_hist": root_st["union_hist"],
-            "error_streak": 0,
-            "stuck": False,
-        }
         root = SearchNode(root_st, "", 0, None, backbone_log="")
         self.root = root
 
@@ -1370,11 +1273,10 @@ Reason: wrong direction, need reverse Hop.
                     current,
                     backbone_log=self.stage_mgr.stack[-1].backbone_log,
                 )
-                self._stuck_detector(child, ob, progress=False)
                 child.failed = True
                 current.children.append(child)
                 fail_action = {"_raw_aline": aline}
-                refc = self._reflection_and_retry(current, fail_action, ob, max_ref=2)
+                refc = self._reflection_and_retry(current, fail_action, ob, max_ref=self.max_steps)
                 if refc:
                     current = refc
                     continue
@@ -1414,7 +1316,6 @@ Reason: wrong direction, need reverse Hop.
                 an = ""
                 progress_val = False
 
-            self._stuck_detector(child, ob, progress=progress_val)
             current.children.append(child)
 
             if done:
@@ -1423,8 +1324,8 @@ Reason: wrong direction, need reverse Hop.
                 self.best_path= child.scratchpad
                 break
 
-            if ob.startswith("ERROR") or child.state["stuck_detector"]["stuck"]:
-                refc = self._reflection_and_retry(current, aobj, ob, max_ref=2)
+            if ob.startswith("ERROR"):
+                refc = self._reflection_and_retry(current, aobj, ob, max_ref=self.max_steps)
                 if refc:
                     current = refc
                     continue
