@@ -42,23 +42,26 @@ class StageManager:
         self.stack[-1].budget_left -= 1
         return self.stack[-1].budget_left
 
-    def recover(self):
-        # ---------- A. 预算耗尽？直接回滚上一 stage ----------
-        cur = self.stack[-1]
-        if cur.budget_left <= 0:  # ⚠️ 用 <=，避免出现负数
-            self.agent._log("stage", "budget_exhausted, rollback")
-            self.rollback_prev_stage()
-            return
+    def recover(self) -> Optional[SearchNode]:
+        """尝试在当前阶段生成新分支；必要时回滚上一阶段
+        返回下一条可用 SearchNode；若已无可退则返回 None"""
 
-        # ---------- B. 正常尝试生成分支 ----------
+        # -------- A. 预算耗尽 → 立即回滚 --------
+        cur = self.stack[-1]
+        if cur.budget_left <= 0:  # ⚠ 用 <=，避免出现负数
+            self.agent._log("stage", "budget_exhausted, rollback")
+            return self.rollback_prev_stage()
+
+        # -------- B. 正常生成分支 --------
         cur.active_branches = self._spawn_branches(cur)
 
-        # ---------- C. 若依旧只有入口节点 → 说明没有可行分支 ----------
+        # -------- C. 无可行分支 → 再次回滚 --------
         if all(n is cur.ventry_node for n in cur.active_branches):
             self.agent._log("stage", "no viable branch, rollback")
-            self.rollback_prev_stage()
-        # C 分支也要立刻 return，防止后面再访问 self.stack[-1]
-        return
+            return self.rollback_prev_stage()
+
+        # 至少有 1 条可用分支
+        return cur.active_branches[0]
 
     def rollback_prev_stage(self) -> Optional[SearchNode]:
         self.stack.pop()

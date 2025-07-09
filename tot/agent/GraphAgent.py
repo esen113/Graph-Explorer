@@ -1076,7 +1076,7 @@ Reason: wrong direction, need reverse Hop.
         for i in range(max_ref):
             # ---------- 先扣一次阶段预算 ----------
             if self.stage_mgr.tick() <= 0:
-                self._log("reflect", "budget exhausted **before** attempt")
+                self._log("reflect", "budget exhausted *before* attempt")
                 return None
             # ---------------------------------------
 
@@ -1316,13 +1316,19 @@ Reason: wrong direction, need reverse Hop.
 
             # ---- ① 预算计数 ----
             if self.stage_mgr.tick() <= 0:
-                self.stage_mgr.recover()
-                current = self.stage_mgr.stack[-1].active_branches[0]
+                next_node = self.stage_mgr.recover()
+                if not next_node:        # 已经回滚到底
+                    break                # 终止 TOT
+                current = next_node
                 continue
 
             # ---- ② 里程碑检测 ----
-            if self.detector and self.detector.reached_milestone(child.state):
-                self.stage_mgr.start_stage(child, milestone=self.detector.next_milestone())
+            if (self.detector and self.detector.enabled
+                    and self.detector.reached_milestone(child.state)):
+                self.stage_mgr.start_stage(
+                    child,
+                    milestone=self.detector.next_milestone()
+                )
                 current = child
                 continue
 
@@ -1332,8 +1338,10 @@ Reason: wrong direction, need reverse Hop.
                 if child in stage.active_branches:
                     stage.active_branches.remove(child)
                 if not stage.active_branches:
-                    back_node = self.stage_mgr.rollback_prev_stage()
-                    current = back_node or self.root
+                    next_node = self.stage_mgr.recover()
+                    if not next_node:
+                        break
+                    current = next_node
                 else:
                     current = stage.active_branches[0]
                 continue
