@@ -142,7 +142,7 @@ class GraphAgent:
         self.eval_mode = getattr(args, "eval_mode", "exact")
 
         # ---------- Stage ----------
-        self.stage_budget = getattr(args, "stage_budget", 30)
+        self.stage_budget = getattr(args, "stage_budget", 10)
         self.stage_mgr: StageManager | None = None
 
         # 加载图
