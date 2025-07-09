@@ -477,10 +477,8 @@ class GraphAgent:
             sd = st.get("stuck_detector", {})
             if sd.get("stuck"):
                 reason_map = {
-                    "union_repeat"       : "Union hasn’t changed; try a different `rel` or toggle `reverse`.",
-                    "error_streak≥3"     : "Multiple consecutive errors — consider a Reflection.",
-                    "retr_not_increasing": "Hop brought no new nodes; adjust `k` or relation.",
-                    "deep_neg≥3"         : "Deep tree with little progress; step back and reflect."
+                    "union_repeat"   : "Union hasn’t changed; try a different `rel` or toggle `reverse`.",
+                    "error_streak≥3" : "Multiple consecutive errors — consider a Reflection."
                 }
                 reasons = sd.get("reasons", [])
                 hint = " · ".join(reason_map[r] for r in reasons if r in reason_map)
@@ -1097,32 +1095,26 @@ class GraphAgent:
     def _reset_stuck_state(self, sd: dict):
         """Forcefully clear the stuck_detector sliding window and counters."""
         sd["obs_history"].clear()
-        sd["retr_cnt_hist"].clear()
         if "union_hist" in sd:
             sd["union_hist"].clear()
         sd["error_streak"] = 0
-        sd["neg_streak"] = 0
         sd["stuck"] = False
 
     # ---------------- stuck + reflection ----------------
     def _stuck_detector(self, node:SearchNode, obs:str, *, progress: bool = False):
-        sd= node.state.setdefault("stuck_detector",{
-            "obs_history":[],
-            "retr_cnt_hist":[],
-            "error_streak":0,
-            "neg_streak":0,
-            "stuck":False
-        })
-        if "union_hist" not in sd:
-            uh = node.state.get("union_hist")
-            if uh is None:
-                uh = deque(maxlen=self.union_window)
-                node.state["union_hist"] = uh
-            sd["union_hist"] = uh
+        sd = node.state.setdefault(
+            "stuck_detector",
+            {
+                "obs_history": [],
+                "union_hist": node.state.setdefault(
+                    "union_hist", deque(maxlen=self.union_window)
+                ),
+                "error_streak": 0,
+                "stuck": False,
+            },
+        )
         if progress:
             self._reset_stuck_state(sd)
-
-        c= len(node.state["retrieved"])
 
         # ---- new union repeat detection ----
         union_hist = sd.get("union_hist", [])
@@ -1132,16 +1124,13 @@ class GraphAgent:
             same_action = node.last_action == getattr(node.parent, "last_action", None)
             too_repetitive = same_union and same_action
 
-        is_err= obs.startswith("ERROR") or ("Mixed action types detected" in obs)
+        is_err = obs.startswith("ERROR") or ("Mixed action types detected" in obs)
         if is_err:
-            sd["error_streak"]+=1
-            sd["neg_streak"]+=1
+            sd["error_streak"] += 1
         else:
-            sd["error_streak"]=0
-            sd["neg_streak"]=0
+            sd["error_streak"] = 0
 
-        old_obs= sd["obs_history"]
-        old_ret= sd["retr_cnt_hist"]
+        old_obs = sd["obs_history"]
 
         reasons=[]
         if too_repetitive:
@@ -1150,10 +1139,6 @@ class GraphAgent:
             reasons.append("error_streak≥3")
         if obs in old_obs:
             reasons.append("repeat_obs")
-        if old_ret and c== old_ret[-1]:
-            reasons.append("retr_not_increasing")
-        if node.depth>10 and sd["neg_streak"]>=3:
-            reasons.append("deep_neg≥3")
 
         if reasons:
             sd["stuck"] = True
@@ -1168,9 +1153,7 @@ class GraphAgent:
             sd["_reported"] = True
 
         old_obs.append(obs)
-        sd["obs_history"]= old_obs[-6:]
-        old_ret.append(c)
-        sd["retr_cnt_hist"]= old_ret[-6:]
+        sd["obs_history"] = old_obs[-6:]
 
     def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int) -> str:
         last_valid = json.dumps(node.state.get('last_action', {}), ensure_ascii=False)
@@ -1340,10 +1323,8 @@ Reason: wrong direction, need reverse Hop.
         root_st["union_hist"] = deque(maxlen=self.union_window)
         root_st["stuck_detector"] = {
             "obs_history": [],
-            "retr_cnt_hist": [],
             "union_hist": root_st["union_hist"],
             "error_streak": 0,
-            "neg_streak": 0,
             "stuck": False,
         }
         root = SearchNode(root_st, "", 0, None, backbone_log="")
