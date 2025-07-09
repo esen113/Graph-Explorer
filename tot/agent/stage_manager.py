@@ -14,8 +14,9 @@ class StageInfo:
     milestone: Optional[str]
     backbone_log: str
     ventry_node: SearchNode
-    budget_left: int
-    active_branches: List[SearchNode] = field(default_factory=list)
+    active_branches: List[SearchNode]
+    branch_budget: dict = field(default_factory=dict)
+    branch_idx: int = 0
     past_fail_specs: set = field(default_factory=set)
 
 class StageManager:
@@ -33,42 +34,52 @@ class StageManager:
             milestone=milestone,
             backbone_log=ventry.scratchpad,
             ventry_node=ventry,
-            budget_left=self.agent.stage_budget,
             active_branches=[ventry],
         )
+        info.branch_budget[ventry] = self.agent.stage_budget
+        info.branch_idx = 0
         self.stack.append(info)
 
     def tick(self) -> int:
-        self.stack[-1].budget_left -= 1
-        return self.stack[-1].budget_left
+        cur = self.stack[-1]
+        node = cur.active_branches[cur.branch_idx]
+        cur.branch_budget[node] -= 1
+        return cur.branch_budget[node]
 
     def recover(self) -> Optional[SearchNode]:
-        """尝试在当前阶段生成新分支；必要时回滚上一阶段
-        返回下一条可用 SearchNode；若已无可退则返回 None"""
+        """Handle branch exhaustion and spawning.
+        Return the next available SearchNode or None if all stages end."""
 
-        # -------- A. 预算耗尽 → 立即回滚 --------
         cur = self.stack[-1]
-        if cur.budget_left < 0:  # ⚠ 用 <，避免出现负数
-            self.agent._log("stage", "budget_exhausted, rollback")
-            return self.rollback_prev_stage()
+        node = cur.active_branches[cur.branch_idx]
 
-        # -------- B. 正常生成分支 --------
-        cur.active_branches = self._spawn_branches(cur)
+        # -------- A. ventry first exhausted -> spawn a round --------
+        if cur.branch_budget[node] == 0 and node is cur.ventry_node:
+            new_br = self._spawn_branches(cur)
+            for b in new_br:
+                if b not in cur.active_branches:
+                    cur.active_branches.append(b)
+                    cur.branch_budget[b] = self.agent.stage_budget
+            cur.branch_budget[node] = -999
+            cur.branch_idx = 1 if len(cur.active_branches) > 1 else 0
+            return cur.active_branches[cur.branch_idx]
 
-        # -------- C. 无可行分支 → 再次回滚 --------
-        if all(n is cur.ventry_node for n in cur.active_branches):
-            self.agent._log("stage", "no viable branch, rollback")
-            return self.rollback_prev_stage()
+        # -------- B. other branch exhausted -> switch to next --------
+        if cur.branch_budget[node] <= 0:
+            cur.branch_budget[node] = -999
+            while True:
+                cur.branch_idx += 1
+                if cur.branch_idx >= len(cur.active_branches):
+                    self.agent._log("stage", "all branches exhausted, stop TOT")
+                    self.agent.stopped = True
+                    return None
+                nxt = cur.active_branches[cur.branch_idx]
+                if cur.branch_budget.get(nxt, 0) > 0:
+                    return nxt
 
-        # 至少有 1 条可用分支
-        return cur.active_branches[0]
+        # -------- C. still have budget -> stay on current --------
+        return node
 
-    def rollback_prev_stage(self) -> Optional[SearchNode]:
-        self.stack.pop()
-        if not self.stack:
-            self.agent.stopped = True
-            return None
-        return self.stack[-1].ventry_node
 
     # ---------- 分支生成 ----------
     def _spawn_branches(self, stage: StageInfo, n=4) -> List[SearchNode]:
