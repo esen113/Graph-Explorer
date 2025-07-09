@@ -1115,7 +1115,7 @@ Reason: wrong direction, need reverse Hop.
 
             try:
                 new_a = self._parse_action(json_line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 continue
 
             new_st = copy.deepcopy(node.state)
@@ -1269,7 +1269,7 @@ Reason: wrong direction, need reverse Hop.
                 else:
                     # ② 只有字符串才需要兜底解析
                     aobj = self._parse_action(aline)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 parsing_failed = True
                 ob = "parse error: Could not parse your JSON."
                 child = SearchNode(
