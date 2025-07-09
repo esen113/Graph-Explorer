@@ -15,14 +15,16 @@ def build_branch_gen_prompt(stage) -> str:
             for (k, r, rv) in list(stage.past_fail_specs)[-10:]]
     rels = stage.milestone.get("rels", []) if isinstance(stage.milestone, dict) else []
     return f"""
-System: 你是 branch 生成器。
+System: You are a *branch generator*.
 Past-failures: {json.dumps(past, ensure_ascii=False)}
 Milestone: {stage.milestone}
 Preferred-relations-this-stage: {rels}
 
-请返回 EXACTLY 4 JSON objects，每个对象至少在 keyword / rel / reverse / k
-这 4 个字段中改动 ≥2 个，不得与 Past-failures 的 (keyword,rel,reverse) 完全一致。
-严格格式：
+Please output **EXACTLY 4 JSON objects**.  
+For each object, modify **at least TWO** of these fields: `keyword`, `rel`, `reverse`, `k`.  
+Do **NOT** repeat any (keyword, rel, reverse) triple that already appears in *Past-failures*.
+
+Strict format:
 [
   {{"keyword":"...","rel":"...","reverse":false,"k":1}},
   ...
