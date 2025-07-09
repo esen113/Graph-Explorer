@@ -45,6 +45,7 @@ class StageDetector:
     """Track progress along a planner path and generate hints."""
 
     def __init__(self, segments: List[Tuple[str, str, Any]], log_fn: Callable[[str, str], None] | None = None):
+        self.idx = -1
         self._log = log_fn if callable(log_fn) else (lambda phase, msg: None)
         if not segments:
             self.enabled = False
