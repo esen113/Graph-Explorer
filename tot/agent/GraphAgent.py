@@ -31,9 +31,10 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 import os, re, json, copy, logging, random
 from typing import List, Dict, Any, Set
 from gpt4_eval import gpt4_score
-from dataclasses import dataclass,field
+from dataclasses import dataclass, field
 from tot.planner.select_best_path import pick_best_path
 from stage_detector import StageDetector, _compress_triples
+
 # ------------- Stage-mode -------------
 from tot.agent.stage_manager import StageManager
 from tot.utils.json_fallback import safe_json_loads
@@ -48,44 +49,37 @@ except ImportError:
     EXAMPLES = {}
 
 _ERROR_MESSAGES = {
-    "rel_banned":  "rel_banned: The relation is banned by ban_edges.",
-    "attr_invalid":"attr_invalid: The attribute is not in last_features.",
+    "rel_banned": "rel_banned: The relation is banned by ban_edges.",
+    "attr_invalid": "attr_invalid: The attribute is not in last_features.",
     "k_too_large": "k_too_large: 'k' must be ≤ 3.",
-    "id_not_retrieved":"id_not_retrieved: You used an ID not yet retrieved.",
-    "not_found":   "not_found: The keyword you used returned no node.",
-    "parse":       "parse error: Could not parse your JSON.",
-    "unknown_fn":  "unknown_fn: The action name is not recognized.",
+    "id_not_retrieved": "id_not_retrieved: You used an ID not yet retrieved.",
+    "not_found": "not_found: The keyword you used returned no node.",
+    "parse": "parse error: Could not parse your JSON.",
+    "unknown_fn": "unknown_fn: The action name is not recognized.",
     "value_missing": "value_missing: The requested feature is missing.",
-    "invalid_node_type":"invalid node type for that relation.",
-    "no_such_neighbor":"no neighbor found for that relation from the node",
+    "invalid_node_type": "invalid node type for that relation.",
+    "no_such_neighbor": "no neighbor found for that relation from the node",
     "rel_unknown": "rel_unknown: The relation is undefined in the whole graph.",
     # 自定义
-    "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed":
-        "You must pick exactly ONE source node (the most relevant) for Hop.",
-    "maybe_you_need_reverse":
-        "Forward direction is invalid, but reverse might work. Try reverse=true.",
-    "MIXED_TYPE_SRC_HOP":
-        "multi-source hop requires all src nodes to share the same node_type",
+    "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed": "You must pick exactly ONE source node (the most relevant) for Hop.",
+    "maybe_you_need_reverse": "Forward direction is invalid, but reverse might work. Try reverse=true.",
+    "MIXED_TYPE_SRC_HOP": "multi-source hop requires all src nodes to share the same node_type",
     "need_hop_after_retrieve": "You must Hop right after a RetrieveNode.",
     "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
-    "id_not_latest": "id_not_latest: src must come from the latest Observation."
+    "id_not_latest": "id_not_latest: src must come from the latest Observation.",
 }
 
 # ---- Validation helper copy (English) ----
 _TIPS_EN = {
-    "need_hop_after_retrieve":
-        "Next step must be Hop: pick one ID from last Observation.",
-    "need_hop_chain":
-        "After Hop you may only Hop again or Finish. One extra Retrieve is allowed right after the first successful Hop.",
-    "repeated_retrieve":
-        "Consecutive Retrieve calls are forbidden.",
-    "retr_budget_exhausted":
-        "Extra Retrieve already used for this Hop-chain.",
-    "id_not_latest":
-        "Pick an ID that appears in the latest Observation (Candidates/Union). Try Hop with an ID from the last Candidates/Union."
+    "need_hop_after_retrieve": "Next step must be Hop: pick one ID from last Observation.",
+    "need_hop_chain": "After Hop you may only Hop again or Finish. One extra Retrieve is allowed right after the first successful Hop.",
+    "repeated_retrieve": "Consecutive Retrieve calls are forbidden.",
+    "retr_budget_exhausted": "Extra Retrieve already used for this Hop-chain.",
+    "id_not_latest": "Pick an ID that appears in the latest Observation (Candidates/Union). Try Hop with an ID from the last Candidates/Union.",
 }
+
 
 def _norm(s: Any) -> str:
     """
@@ -102,42 +96,45 @@ def _norm(s: Any) -> str:
     # 再做大小写归一 + 去多余空格
     return re.sub(r"\s+", " ", str(s).lower().strip())
 
+
 def EM(a: str, b: str) -> bool:
     """Exact Match(忽略大小写和多余空格)"""
     return _norm(a) == _norm(b)
+
 
 def _extract_json_block(txt: str) -> str | None:
     """返回 txt 中第一段平衡的大括号 JSON 字符串，找不到则返 None。"""
     stack, start = [], None
     for i, ch in enumerate(txt):
-        if ch == '{':
+        if ch == "{":
             if not stack:
                 start = i
-            stack.append('{')
-        elif ch == '}':
+            stack.append("{")
+        elif ch == "}":
             if stack:
                 stack.pop()
             if not stack and start is not None:
-                return txt[start:i + 1]
+                return txt[start : i + 1]
     return None
+
 
 @dataclass
 class Node:
     id: str
-    node_type: str = ""               # ← 新增默认值
-    name: str = ""                    # ← 已有默认值
+    node_type: str = ""  # ← 新增默认值
+    name: str = ""  # ← 已有默认值
     relations: List[str] = field(default_factory=list)
-    features:  List[str] = field(default_factory=list)
+    features: List[str] = field(default_factory=list)
 
 
 class GraphAgent:
     def __init__(self, llm, args, prompt_tmpl):
-        self.max_steps   = getattr(args, "max_steps", 200)
+        self.max_steps = getattr(args, "max_steps", 200)
         # few-shot & definition
-        self.examples  = EXAMPLES.get(args.dataset,"")
-        self.graph_def = GRAPH_DEFINITION.get(args.dataset,"")
+        self.examples = EXAMPLES.get(args.dataset, "")
+        self.graph_def = GRAPH_DEFINITION.get(args.dataset, "")
 
-        self.agent_prompt= prompt_tmpl
+        self.agent_prompt = prompt_tmpl
         self.llm = llm
         self.temperature = getattr(args, "temperature", 0.0)
         self.eval_mode = getattr(args, "eval_mode", "exact")
@@ -147,22 +144,25 @@ class GraphAgent:
         self.stage_mgr: StageManager | None = None
 
         # 加载图
-        with open(os.path.join(args.path,"graph.json"), encoding="utf-8") as f:
+        with open(os.path.join(args.path, "graph.json"), encoding="utf-8") as f:
             self.graph = json.load(f)
         from .graph_funcs import graph_funcs
+
         self.gfunc = graph_funcs(self.graph)
 
         # 加载检索
         embed_path = (
-            args.embedding_pkl if os.path.isabs(args.embedding_pkl)
+            args.embedding_pkl
+            if os.path.isabs(args.embedding_pkl)
             else os.path.join(args.path, args.embedding_pkl)
         )
         from .retriever import Retriever, MIN_SIM, MAX_K
+
         self.retriever = Retriever(
-            embedding_pkl   = embed_path,
-            graph           = self.graph,
-            embed_model_name= args.embed_model_name,
-            use_gpu         = args.faiss_gpu
+            embedding_pkl=embed_path,
+            graph=self.graph,
+            embed_model_name=args.embed_model_name,
+            use_gpu=args.faiss_gpu,
         )
 
         # optional planner hint
@@ -197,9 +197,10 @@ class GraphAgent:
             "last_features": [],
             "allow_multi_src": False,
             "retrieved_nodes": [],
-            "retr_phase": "INIT",      # INIT | POSTHOP | DONE
+            "retr_phase": "INIT",  # INIT | POSTHOP | DONE
             "retr_after_hop": False,
             "latest_ids": set(),
+            "last_valid_obs": "",
         }
 
         # ------- mutable runtime state -------
@@ -250,37 +251,36 @@ class GraphAgent:
         self.reverse_map: Dict[str, Tuple[str, str]] = {
             # Anatomy →
             "Anatomy-downregulates-Gene": ("Anatomy", "Gene"),
-            "Anatomy-expresses-Gene":     ("Anatomy", "Gene"),
-            "Anatomy-upregulates-Gene":   ("Anatomy", "Gene"),
-
+            "Anatomy-expresses-Gene": ("Anatomy", "Gene"),
+            "Anatomy-upregulates-Gene": ("Anatomy", "Gene"),
             # Compound →
-            "Compound-binds-Gene":        ("Compound", "Gene"),
-            "Compound-causes-Side Effect":("Compound", "Side Effect"),
-            "Compound-downregulates-Gene":("Compound", "Gene"),
+            "Compound-binds-Gene": ("Compound", "Gene"),
+            "Compound-causes-Side Effect": ("Compound", "Side Effect"),
+            "Compound-downregulates-Gene": ("Compound", "Gene"),
             "Compound-palliates-Disease": ("Compound", "Disease"),
-            "Compound-resembles-Compound":("Compound", "Compound"),
-            "Compound-treats-Disease":    ("Compound", "Disease"),
-            "Compound-upregulates-Gene":  ("Compound", "Gene"),
-
+            "Compound-resembles-Compound": ("Compound", "Compound"),
+            "Compound-treats-Disease": ("Compound", "Disease"),
+            "Compound-upregulates-Gene": ("Compound", "Gene"),
             # Disease →
-            "Disease-associates-Gene":    ("Disease", "Gene"),
+            "Disease-associates-Gene": ("Disease", "Gene"),
             "Disease-downregulates-Gene": ("Disease", "Gene"),
-            "Disease-localizes-Anatomy":  ("Disease", "Anatomy"),
-            "Disease-presents-Symptom":   ("Disease", "Symptom"),
-            "Disease-resembles-Disease":  ("Disease", "Disease"),
-            "Disease-upregulates-Gene":   ("Disease", "Gene"),
-
+            "Disease-localizes-Anatomy": ("Disease", "Anatomy"),
+            "Disease-presents-Symptom": ("Disease", "Symptom"),
+            "Disease-resembles-Disease": ("Disease", "Disease"),
+            "Disease-upregulates-Gene": ("Disease", "Gene"),
             # Gene →
-            "Gene-covaries-Gene":                 ("Gene", "Gene"),
-            "Gene-interacts-Gene":               ("Gene", "Gene"),
-            "Gene-participates-Biological Process":   ("Gene", "Biological Process"),
-            "Gene-participates-Cellular Component":   ("Gene", "Cellular Component"),
-            "Gene-participates-Molecular Function":   ("Gene", "Molecular Function"),
-            "Gene-participates-Pathway":              ("Gene", "Pathway"),
-            "Gene-regulates-Gene":               ("Gene", "Gene"),
-
+            "Gene-covaries-Gene": ("Gene", "Gene"),
+            "Gene-interacts-Gene": ("Gene", "Gene"),
+            "Gene-participates-Biological Process": ("Gene", "Biological Process"),
+            "Gene-participates-Cellular Component": ("Gene", "Cellular Component"),
+            "Gene-participates-Molecular Function": ("Gene", "Molecular Function"),
+            "Gene-participates-Pathway": ("Gene", "Pathway"),
+            "Gene-regulates-Gene": ("Gene", "Gene"),
             # Pharmacologic Class →
-            "Pharmacologic Class-includes-Compound": ("Pharmacologic Class", "Compound"),
+            "Pharmacologic Class-includes-Compound": (
+                "Pharmacologic Class",
+                "Compound",
+            ),
         }
 
         # -------- NEW ★ build a global whitelist of relations --------
@@ -326,8 +326,6 @@ class GraphAgent:
         else:
             self.stage_mgr = StageManager(self)
 
-
-
     def _hard_reset(self):
         """
         Wipe ALL mutable runtime state created during one QA session.
@@ -356,7 +354,7 @@ class GraphAgent:
             lines.append(f"[{n.id}] relations=[{rel_show}]")
 
             # \u7b2c\u4e8c\u884c\7f29\u8fdb\uff0c\u4e0e \u201c[id] \u201d \u957f\u5ea6\u5bf9\u9f50
-            pad = " " * (len(str(n.id)) + 2)   # 2 = '[' + ']'
+            pad = " " * (len(str(n.id)) + 2)  # 2 = '[' + ']'
 
             # \u7b2c\u4e8c\u884c\uff1afeatures \u53ea\u653e name \u548c node_type
             lines.append(
@@ -370,31 +368,37 @@ class GraphAgent:
         self.debug_log.append(f"{phase.capitalize()}: {content}")
 
     # ---------------- Prompt构造 ----------------
-    def _render_prompt(self, backbone_log: str, delta_chain: str, phase: str = "", st: dict | None = None) -> str:
+    def _render_prompt(
+        self,
+        backbone_log: str,
+        delta_chain: str,
+        phase: str = "",
+        st: dict | None = None,
+    ) -> str:
         """组装: Global-Evidence + Q + (few-shot+graph定义+scratch)"""
         scratch = backbone_log + delta_chain
-        summary_lines=[]
-        items= list(self.g_evidence.items())
+        summary_lines = []
+        items = list(self.g_evidence.items())
         random.shuffle(items)
-        for (nid, meta) in items[:8]:
-            brief= json.dumps(meta, ensure_ascii=False)
-            if len(brief)>60:
-                brief= brief[:60]+"..."
+        for nid, meta in items[:8]:
+            brief = json.dumps(meta, ensure_ascii=False)
+            if len(brief) > 60:
+                brief = brief[:60] + "..."
             summary_lines.append(f"• {nid}: {brief}")
         if not summary_lines:
-            summary_lines= ["(No global evidence yet)"]
+            summary_lines = ["(No global evidence yet)"]
 
         ban_count = len(self.ban_edges)
         # --- \u6539\u52d8 1\uff1a\u4fdd\u7559\u7edf\u8ba1\u4f46\u4e0d\u518d\u7f16\u63a5 ev_header ---
         q_line = f"Question: {self.question}\n\n"
 
-        msgs= self.agent_prompt.format_prompt(
-            examples= self.examples,
-            question= self.question,
-            graph_definition= self.graph_def,
-            scratchpad= scratch
+        msgs = self.agent_prompt.format_prompt(
+            examples=self.examples,
+            question=self.question,
+            graph_definition=self.graph_def,
+            scratchpad=scratch,
         ).to_messages()
-        base_text= msgs[-1].content if msgs else ""
+        base_text = msgs[-1].content if msgs else ""
 
         # ---------- Suggested-Path ----------
         if self.best_path_hint:
@@ -403,9 +407,7 @@ class GraphAgent:
                 path_str = " ➜ ".join([s for s, _ in pr.pairs] + [pr.pairs[-1][1]])
             else:
                 triples = getattr(pr, "triples", pr)
-                path_str = " | ".join(
-                    f"({s},{r},{t})" for s, r, t in triples
-                )
+                path_str = " | ".join(f"({s},{r},{t})" for s, r, t in triples)
             hint_block = f"Suggested-Path (planner vote):\n{path_str}\n\n"
         else:
             hint_block = ""
@@ -413,9 +415,7 @@ class GraphAgent:
         # ---------- Entity-Mapping ----------
         if self.entity_hint:
             ent_lines = [f"{k} → {v}" for k, v in self.entity_hint.items()]
-            ent_block = (
-                "Entity-Mapping (resolver):\n" + ", ".join(ent_lines) + "\n\n"
-            )
+            ent_block = "Entity-Mapping (resolver):\n" + ", ".join(ent_lines) + "\n\n"
         else:
             ent_block = ""
 
@@ -434,25 +434,20 @@ class GraphAgent:
         # --- \u6539\u52d8 2\uff1a\u8c03\u6574\u987a\u5e8f\u5e76\u79fb\u9664 ev_header ---
         # System \u884c\u7531 _prompt() \u8ffd\u52a0\uff1b\u6b64\u5904\u76f4\u63a5\u4ece Question \u5f00\u59cb
         return (
-            q_line                 # Question
-            + hint_block           # Suggested-Path
-            + ent_block            # Entity-Mapping
-            + stage_block          # Stage detector hint
-            + hop_hint_block       # 分支提示
-            + base_text            # few-shot + graph_def + scratchpad (already included)
+            q_line  # Question
+            + hint_block  # Suggested-Path
+            + ent_block  # Entity-Mapping
+            + stage_block  # Stage detector hint
+            + hop_hint_block  # 分支提示
+            + base_text  # few-shot + graph_def + scratchpad (already included)
         )
 
     def _prompt(
-        self,
-        scratch: str,
-        phase: str,
-        st=None,
-        *,
-        append_sys_hint: bool = True
+        self, scratch: str, phase: str, st=None, *, append_sys_hint: bool = True
     ) -> str:
         bk = self.stage_mgr.stack[-1].backbone_log
         if scratch.startswith(bk):
-            delta = scratch[len(bk):]
+            delta = scratch[len(bk) :]
         else:  # 回退：不切片，保证 prompt 完整
             delta = scratch
         text = self._render_prompt(bk, delta, phase, st)
@@ -469,7 +464,8 @@ class GraphAgent:
                     if rel:
                         hop_hint += f" via {rel}"
                 text += (
-                    "\n\n" + _TIPS_EN[err]
+                    "\n\n"
+                    + _TIPS_EN[err]
                     + f"\nStart next Thought like: Thought: I should {hop_hint} \u2026"
                 )
 
@@ -515,10 +511,10 @@ class GraphAgent:
         # ⑤ 兜底查表（极小概率走到这里）
         tbl = {
             "gpt-3.5-turbo": 16_384,
-            "gpt-4o":        128_000,
-            "gpt-4o-mini":   128_000,
-            "gpt-4-turbo":   128_000,
-            "gpt-4":         32_000,
+            "gpt-4o": 128_000,
+            "gpt-4o-mini": 128_000,
+            "gpt-4-turbo": 128_000,
+            "gpt-4": 32_000,
         }
         return tbl.get(getattr(self.llm, "model", None), 16_384)
 
@@ -530,9 +526,7 @@ class GraphAgent:
             )
 
         resp = self.llm.invoke(
-            prompt,
-            temperature=self.temperature,
-            expect_json=(phase == "action")
+            prompt, temperature=self.temperature, expect_json=(phase == "action")
         ).strip()
         # ---------- 前缀清洗：仅在 action 阶段 ----------
         if phase == "action":
@@ -546,7 +540,9 @@ class GraphAgent:
                 return resp
 
             # ↓ 下面这些只针对字符串做清洗
-            resp = re.sub(r'^\s*(Action|\u52A8\u4F5C)\s*:\s*', '', resp.strip(), flags=re.I)
+            resp = re.sub(
+                r"^\s*(Action|\u52A8\u4F5C)\s*:\s*", "", resp.strip(), flags=re.I
+            )
         self._log(phase, resp)
         self.full_log.append(
             f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}"
@@ -571,11 +567,11 @@ class GraphAgent:
         return self._format_candidates(state.get("retrieved_nodes", []))
 
     # ---------------- Validate + Execute ----------------
-    def _error(self, code:str, fn=None, st=None)->str:
-        msg= _ERROR_MESSAGES.get(code, f"ERROR[{code}]")
+    def _error(self, code: str, fn=None, st=None) -> str:
+        msg = _ERROR_MESSAGES.get(code, f"ERROR[{code}]")
         return msg
 
-    def _validate_hop_reverse(self, src_type:str, relation:str)->bool:
+    def _validate_hop_reverse(self, src_type: str, relation: str) -> bool:
         """
         Return True if reverse= True is valid for this src_type & relation
         (i.e. if forward says src_type= X => next= Y,
@@ -584,12 +580,14 @@ class GraphAgent:
         """
         if relation not in self.reverse_map:
             return False
-        forward_src, forward_dst= self.reverse_map[relation]
-        if src_type== forward_src:
+        forward_src, forward_dst = self.reverse_map[relation]
+        if src_type == forward_src:
             return False
         return True
 
-    def _check_hop_direction(self, node_type:str, rel:str, is_reverse:bool, node_id:str, st:dict):
+    def _check_hop_direction(
+        self, node_type: str, rel: str, is_reverse: bool, node_id: str, st: dict
+    ):
         """
         Sub-check: if is_reverse==False => must be in type_constraints
                    if is_reverse==True  => must pass _validate_hop_reverse
@@ -619,18 +617,18 @@ class GraphAgent:
             if rel not in neigh or not neigh[rel]:
                 return (False, "no_such_neighbor")
 
-        return (True,"")
+        return (True, "")
 
-    def _validate_one_src(self, node_id:str, rel:str, kval:int, rev:bool, st:dict):
+    def _validate_one_src(self, node_id: str, rel: str, kval: int, rev: bool, st: dict):
         """Validate a single node in Hop, return (ok, reason)."""
-        node_id = str(node_id)        # ==== NEW ====
+        node_id = str(node_id)  # ==== NEW ====
         latest = st.get("latest_ids", set())
         if node_id not in latest:
             return (False, "id_not_latest")
         if node_id not in st["retrieved"]:
-            return (False,"id_not_retrieved")
+            return (False, "id_not_retrieved")
 
-        node_type= self.g_evidence.get(node_id,{}).get("type","")
+        node_type = self.g_evidence.get(node_id, {}).get("type", "")
         ok, reason = self._check_hop_direction(node_type, rel, rev, node_id, st)
         if ok:
             return (True, "")
@@ -650,7 +648,7 @@ class GraphAgent:
         except KeyError:
             return False
 
-    def _validate(self, fn:str, args:dict, st:dict) -> (bool, str, dict):
+    def _validate(self, fn: str, args: dict, st: dict) -> (bool, str, dict):
         """
         改动1：给 _validate(...) 多返回一个 dict，用于传回 ok_ids/bad_ids 等内部检查结果，
         不直接写到 args 里，避免污染原始 JSON。
@@ -670,12 +668,12 @@ class GraphAgent:
                 and phase == "POSTHOP"
                 and not st.get("retr_after_hop", False)
             ):
-                pass          # ← 放行这一次
+                pass  # ← 放行这一次
             elif fn not in {"Hop", "Finish"}:
                 return (False, "need_hop_chain", val_extra)
         # -----------------------------------------
 
-        if fn=="RetrieveNode":
+        if fn == "RetrieveNode":
             prev = st.get("last_action", {})
             if prev.get("name") == "RetrieveNode" and "last_err_code" not in st:
                 return (False, "repeated_retrieve", val_extra)
@@ -690,36 +688,36 @@ class GraphAgent:
                 return (False, "retr_budget_exhausted", val_extra)
             return (True, "", val_extra)
 
-        if fn=="NodeFeature":
+        if fn == "NodeFeature":
             args["id"] = str(args.get("id", ""))  # ==== NEW ====
             if args["id"] not in st["retrieved"]:
-                return (False,"id_not_retrieved", val_extra)
+                return (False, "id_not_retrieved", val_extra)
             if args.get("attr") not in st["last_features"]:
-                return (False,"attr_invalid", val_extra)
-            return (True,"", val_extra)
+                return (False, "attr_invalid", val_extra)
+            return (True, "", val_extra)
 
-        if fn=="Hop":
+        if fn == "Hop":
             # ⚠ LLM 可能输出 int，需要统一转成 str
             src_list_raw = args.get("src", [])
             src_list = [str(x) for x in src_list_raw]
             args["src"] = src_list
-            rel= args.get("rel","")
-            kval= int(args.get("k",1))
-            rev= bool(args.get("reverse",False))
+            rel = args.get("rel", "")
+            kval = int(args.get("k", 1))
+            rev = bool(args.get("reverse", False))
 
             if len(src_list) > 1 and not self._same_node_type(src_list):
-                return (False,"MIXED_TYPE_SRC_HOP", val_extra)
+                return (False, "MIXED_TYPE_SRC_HOP", val_extra)
 
-            if kval>3:
-                return (False,"k_too_large", val_extra)
+            if kval > 3:
+                return (False, "k_too_large", val_extra)
 
             if not src_list:
-                return (False,"id_not_retrieved", val_extra)
+                return (False, "id_not_retrieved", val_extra)
 
-            ok_ids= []
-            bad_ids= []
+            ok_ids = []
+            bad_ids = []
             for nid in src_list:
-                ok_, reason= self._validate_one_src(nid, rel, kval, rev, st)
+                ok_, reason = self._validate_one_src(nid, rel, kval, rev, st)
                 if ok_:
                     ok_ids.append(str(nid))
                 else:
@@ -728,23 +726,23 @@ class GraphAgent:
             # 把校验结果放入 val_extra，而不是写回原 args
             val_extra["ok_ids"] = ok_ids
             val_extra["bad_ids"] = bad_ids
-            return (True,"", val_extra)
+            return (True, "", val_extra)
 
         # RetrieveNode / Finish => no extra check
-        return (True,"", val_extra)
+        return (True, "", val_extra)
 
-    def _exec_single(self, action:dict, st:dict):
+    def _exec_single(self, action: dict, st: dict):
         """
         改动2：把全部失败的 Observation 改成第一行就是 "ERROR: all_src_failed\n"。
         """
-        fn= action.get("name","")
+        fn = action.get("name", "")
         # ------- 执行前，给步号 --------
         if not hasattr(self, "_step_no"):
             self._step_no = 0
         self._step_no += 1
 
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
-        args_local = copy.deepcopy(action.get("args",{}))
+        args_local = copy.deepcopy(action.get("args", {}))
 
         # 调用 _validate，获取额外信息
         ok, err, val_extra = self._validate(fn, args_local, st)
@@ -754,8 +752,8 @@ class GraphAgent:
             self._log("action", f"step={self._step_no} {fn} ERROR {err}")
             return (obs_text, False, None, 0, False)
 
-        if fn=="RetrieveNode":
-            kw= args_local.get("keyword","").strip()
+        if fn == "RetrieveNode":
+            kw = args_local.get("keyword", "").strip()
             old_total = len(st.get("retrieved", {}))
             # ---- NEW: forbid retrieving pure node-type keyword -------------------
             if kw.lower() in self._nodetype_keywords:
@@ -769,28 +767,24 @@ class GraphAgent:
                 return (obs_text, False, None, 0, False)
             self.used_keywords_global.add(kw)
 
-            pairs = self.retriever.search_and_filter(
-                kw,
-                k=3,
-                min_score=0.50
-            )[:4]
+            pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
             if not pairs:
                 st["latest_ids"] = set()
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
                 return (obs_text, False, None, 0, False)
 
-            nodes=[]
-            relu, featu= set(), set()
+            nodes = []
+            relu, featu = set(), set()
             newly_added_ids = []
             for score, node in pairs:
-                nid   = node.get("id")
+                nid = node.get("id")
                 ntype = node.get("type")
                 if nid not in st["retrieved"]:
                     newly_added_ids.append(nid)
                 st["retrieved"][nid] = True
-                ndata    = self.gfunc.graph_index.get(nid, {})
-                feats    = ndata.get("features", {})
+                ndata = self.gfunc.graph_index.get(nid, {})
+                feats = ndata.get("features", {})
                 if nid not in self.g_evidence:
                     self.g_evidence[nid] = {
                         "keyword": kw,
@@ -810,8 +804,8 @@ class GraphAgent:
                 )
                 st.setdefault("retrieved_nodes", []).append(node_obj)
                 nodes.append(node_obj)
-            st["last_relations"]= list(relu)
-            st["last_features"]= list(featu)
+            st["last_relations"] = list(relu)
+            st["last_features"] = list(featu)
             # --- 保存本轮可选 ID ---------------------------
             st["latest_ids"] = set(node.get("id") for _, node in pairs)
             # ---------------------------------------------
@@ -820,13 +814,16 @@ class GraphAgent:
                 st["retr_after_hop"] = True
                 st["retr_phase"] = "DONE"
             st.pop("last_err_code", None)
+            # ⑴ 只要本轮 Observation 不是错误，就保存为最近一次合法 Observation
+            if not obs_text.startswith("ERROR"):
+                st["last_valid_obs"] = obs_text
             new_total = len(st.get("retrieved", {}))
             progress = new_total > old_total
             if progress:
                 st["last_action"] = action
                 self._log(
                     "action",
-                    f"step={self._step_no} Retrieve \"{kw}\" +{len(newly_added_ids)} nodes",
+                    f'step={self._step_no} Retrieve "{kw}" +{len(newly_added_ids)} nodes',
                 )
             if self.detector and self.detector.enabled and progress:
                 new_types = [
@@ -839,16 +836,16 @@ class GraphAgent:
                 self.detector.feed_types(new_types)
             return (obs_text, False, None, len(pairs), progress)
 
-        if fn=="Hop":
-            rel = args_local.get("rel","")
+        if fn == "Hop":
+            rel = args_local.get("rel", "")
             old_total = len(st.get("retrieved", {}))
-            rev = bool(args_local.get("reverse",False))
-            kval= int(args_local.get("k",1))
+            rev = bool(args_local.get("reverse", False))
+            kval = int(args_local.get("k", 1))
 
             ok_ids = val_extra.get("ok_ids", [])
-            bad_ids= val_extra.get("bad_ids", [])
+            bad_ids = val_extra.get("bad_ids", [])
 
-            union_results= set()
+            union_results = set()
             newly_added_ids = []
             detail_lines = []
             # 逐个 src 处理
@@ -863,10 +860,9 @@ class GraphAgent:
                     and (rel in self.undirected_relations)
                 ):
                     alt_rev = not rev
-                    node_type = (
-                        self.g_evidence.get(nid, {}).get("type")
-                        or self.gfunc.graph_index[nid]["features"].get("node_type", "")
-                    )
+                    node_type = self.g_evidence.get(nid, {}).get(
+                        "type"
+                    ) or self.gfunc.graph_index[nid]["features"].get("node_type", "")
                     ok_dir, _ = self._check_hop_direction(
                         node_type, rel, alt_rev, nid, st
                     )
@@ -899,21 +895,23 @@ class GraphAgent:
                     node = Node(
                         id=d,
                         name=feats.get("name", ""),
-                        node_type=self.g_evidence[d].get("type", feats.get("node_type", "")),
+                        node_type=self.g_evidence[d].get(
+                            "type", feats.get("node_type", "")
+                        ),
                         relations=r_,
                         features=f_,
                     )
                     st.setdefault("retrieved_nodes", []).append(node)
-                relu, featu= set(), set()
+                relu, featu = set(), set()
                 for d in results[:3]:
-                    rr= self.gfunc.list_relations(d)
-                    ff= self.gfunc.list_features(d)
+                    rr = self.gfunc.list_relations(d)
+                    ff = self.gfunc.list_features(d)
                     relu.update(rr)
                     featu.update(ff)
-                old_rel= set(st.get("last_relations",[]))
-                old_fea= set(st.get("last_features",[]))
-                st["last_relations"]= list(old_rel.union(relu))
-                st["last_features"]= list(old_fea.union(featu))
+                old_rel = set(st.get("last_relations", []))
+                old_fea = set(st.get("last_features", []))
+                st["last_relations"] = list(old_rel.union(relu))
+                st["last_features"] = list(old_fea.union(featu))
                 if tried_auto_reverse and auto_reverse_fail:
                     mark = " (auto-reverse-fail)"
                 elif tried_auto_reverse:
@@ -922,9 +920,11 @@ class GraphAgent:
                     mark = ""
                 cnt = len(results)
                 # 如果希望只在有结果时显示数量，可写成  f"✔ from {nid} → ({cnt}) {results or '∅'}"
-                detail_lines.append(f"✔ from {nid} → {cnt} hits {results or '∅'}" + mark)
+                detail_lines.append(
+                    f"✔ from {nid} → {cnt} hits {results or '∅'}" + mark
+                )
 
-            for (nid, reason) in bad_ids:
+            for nid, reason in bad_ids:
                 detail_lines.append(f"✖ from {nid} → {reason}")
 
             # 若全部失败 / union 为空 => 第一行就返回 ERROR
@@ -966,9 +966,9 @@ class GraphAgent:
                 st["retr_after_hop"] = False
 
             # 首次单节点成功 => 解锁 allow_multi_src
-            src_list= args_local.get("src",[])
-            if len(src_list)==1 and len(ok_ids)==1:
-                if len(union_results)>0:
+            src_list = args_local.get("src", [])
+            if len(src_list) == 1 and len(ok_ids) == 1:
+                if len(union_results) > 0:
                     st["allow_multi_src"] = True
 
             # ---------- NEW BEGIN ----------
@@ -977,13 +977,11 @@ class GraphAgent:
             for uid in union_results:
                 udata = self.gfunc.graph_index.get(uid, {})
                 feats = udata.get("features", {})
-                utype = (
-                    self.g_evidence.get(uid, {}).get("type", "")
-                    or feats.get("node_type", "")
+                utype = self.g_evidence.get(uid, {}).get("type", "") or feats.get(
+                    "node_type", ""
                 )
-                uname = (
-                    self.g_evidence.get(uid, {}).get("name", "")
-                    or feats.get("name", "")
+                uname = self.g_evidence.get(uid, {}).get("name", "") or feats.get(
+                    "name", ""
                 )
                 urels = ", ".join(self.gfunc.list_relations(uid))
                 union_lines.append(
@@ -998,6 +996,9 @@ class GraphAgent:
             )
             # ---------- NEW END ----------
             st.pop("last_err_code", None)
+            # ⑴ 只要本轮 Observation 不是错误，就保存为最近一次合法 Observation
+            if not obs_text.startswith("ERROR"):
+                st["last_valid_obs"] = obs_text
             new_total = len(st.get("retrieved", {}))
             progress = new_total > old_total
             if progress:
@@ -1017,10 +1018,10 @@ class GraphAgent:
                 self.detector.feed_types(new_types)
             return (obs_text, False, None, len(union_results), progress)
 
-        if fn=="NodeFeature":
-            tid= args_local.get("id","")
-            attr= args_local.get("attr","")
-            val= self.gfunc.get_feature(tid, attr)
+        if fn == "NodeFeature":
+            tid = args_local.get("id", "")
+            attr = args_local.get("attr", "")
+            val = self.gfunc.get_feature(tid, attr)
             if val is None:
                 obs_text = "value_missing: The requested feature is missing."
                 st["last_err_code"] = "value_missing"
@@ -1029,11 +1030,11 @@ class GraphAgent:
             st.pop("last_err_code", None)
             return (obs_text, False, None, 0, False)
 
-        if fn=="Finish":
+        if fn == "Finish":
             obs_text = f"Finish: {args_local.get('final answer','')}"
             st.pop("last_err_code", None)
             st["last_action"] = action
-            return (obs_text, True, args_local.get("final answer",""), 0, False)
+            return (obs_text, True, args_local.get("final answer", ""), 0, False)
 
         obs_text = "ERROR: unknown_fn"
         st["last_err_code"] = "unknown_fn"
@@ -1043,8 +1044,17 @@ class GraphAgent:
     def _stuck_detector(self, *_, **__):
         pass
 
-    def _reflection_text_prompt(self, node:SearchNode, fail_action:dict, obs:str, attempt:int) -> str:
-        last_valid = json.dumps(node.state.get('last_action', {}), ensure_ascii=False)
+    def _reflection_text_prompt(
+        self, node: SearchNode, fail_action: dict, obs: str, attempt: int
+    ) -> str:
+        # ⑵ 取出最近一次合法 Observation（若有）
+        last_choices = node.state.get("last_valid_obs", "")
+        if last_choices:
+            last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}"
+        else:
+            last_choices_block = ""
+
+        last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
         prompt = f"""
 You seem stuck.
 
@@ -1061,18 +1071,20 @@ Reason: wrong direction, need reverse Hop.
 {{"name":"Hop","args":{{"src":["123"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":true}}}}
 """
 
-
         # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d
         big_scratch = (
-            node.scratchpad                    # \u4e4b\u524d\u7684\u5168\u90e8\u8ecc\u8de1
+            node.scratchpad  # \u4e4b\u524d\u7684\u5168\u90e8\u8ecc\u8de1
             + f"\nLatest-Observation:\n{obs}"  # \u5931\u6557\u7684 O
+            + last_choices_block  # ⑶ 追加最近合法 Union/Candidates
             + "\n[Reflection]\n"
-            + prompt                           # \u5169\u884c\u6307\u5c0e\u6a21\u677f
+            + prompt  # \u5169\u884c\u6307\u5c0e\u6a21\u677f
         )
         # 关闭系统 JSON 指令，避免和我们自订格式冲突
         return self._prompt(big_scratch, "thought", append_sys_hint=False)
 
-    def _reflection_and_retry(self, node:SearchNode, fail_action:dict, fail_obs:str, max_ref=5) -> "SearchNode":
+    def _reflection_and_retry(
+        self, node: SearchNode, fail_action: dict, fail_obs: str, max_ref=5
+    ) -> "SearchNode":
         for i in range(max_ref):
             # ---------- 先扣一次阶段预算 ----------
             if self.stage_mgr.tick() < 0:
@@ -1086,7 +1098,9 @@ Reason: wrong direction, need reverse Hop.
 
             # === 先在所有非空行里找首个以 '{' 开头的行 ===
             lines = [l for l in resp.splitlines() if l.strip()]
-            json_line = next((l.strip() for l in lines if l.lstrip().startswith("{")), None)
+            json_line = next(
+                (l.strip() for l in lines if l.lstrip().startswith("{")), None
+            )
             if not json_line:
                 # 找不到合法 JSON，继续下一轮 reflection
                 continue
@@ -1129,17 +1143,16 @@ Reason: wrong direction, need reverse Hop.
                 child.failed = True
         return None
 
-
-
-
     # ---------------- TOT 主循环 ----------------
     def run(self, question: str, answer: str):
         # —— 每次新样本必须把 score 归零，否则异常/跳题会把上一次分值带过来 —— #
         self.score = 0.0
 
-        print(f">>> [GraphAgent.run] start. question={question!r}, gt_answer={answer!r}")
-        self.question= question
-        self.key= answer
+        print(
+            f">>> [GraphAgent.run] start. question={question!r}, gt_answer={answer!r}"
+        )
+        self.question = question
+        self.key = answer
 
         if self.use_planner_hint:
             try:
@@ -1217,15 +1230,21 @@ Reason: wrong direction, need reverse Hop.
         self.root = root
 
         # ---------- Stage-0 ----------
-        first_milestone = self.detector.next_milestone() if self.detector and self.detector.enabled else None
+        first_milestone = (
+            self.detector.next_milestone()
+            if self.detector and self.detector.enabled
+            else None
+        )
         self.stage_mgr.start_stage(root, milestone=first_milestone)
 
         current = root
-        step=0
+        step = 0
 
-        while step< self.max_steps and not self.finished and not self.stopped:
-            print(f">>> [GraphAgent.run] LOOP step={step}, finished={self.finished}, stopped={self.stopped}")
-            step+=1
+        while step < self.max_steps and not self.finished and not self.stopped:
+            print(
+                f">>> [GraphAgent.run] LOOP step={step}, finished={self.finished}, stopped={self.stopped}"
+            )
+            step += 1
             # (1) Thought
             t = self._call_llm(
                 self._prompt(current.scratchpad, "thought", current.state),
@@ -1236,7 +1255,9 @@ Reason: wrong direction, need reverse Hop.
             parsing_failed = False
             try:
                 aline = self._call_llm(
-                    self._prompt(current.scratchpad + "\nThought: " + t, "action", current.state),
+                    self._prompt(
+                        current.scratchpad + "\nThought: " + t, "action", current.state
+                    ),
                     "action",
                 )
 
@@ -1251,7 +1272,8 @@ Reason: wrong direction, need reverse Hop.
                 ob = "parse error: Could not parse your JSON."
                 child = SearchNode(
                     copy.deepcopy(current.state),
-                    current.delta + f"\nThought: {t}\nAction: {aline}\nObservation: {ob}",
+                    current.delta
+                    + f"\nThought: {t}\nAction: {aline}\nObservation: {ob}",
                     current.depth + 1,
                     current,
                     backbone_log=self.stage_mgr.stack[-1].backbone_log,
@@ -1259,7 +1281,9 @@ Reason: wrong direction, need reverse Hop.
                 child.failed = True
                 current.children.append(child)
                 fail_action = {"_raw_aline": aline}
-                refc = self._reflection_and_retry(current, fail_action, ob, max_ref=self.max_steps)
+                refc = self._reflection_and_retry(
+                    current, fail_action, ob, max_ref=self.max_steps
+                )
                 if refc:
                     current = refc
                     continue
@@ -1302,13 +1326,15 @@ Reason: wrong direction, need reverse Hop.
             current.children.append(child)
 
             if done:
-                self.finished= True
-                self.answer= an
-                self.best_path= child.scratchpad
+                self.finished = True
+                self.answer = an
+                self.best_path = child.scratchpad
                 break
 
             if ob.startswith("ERROR"):
-                refc = self._reflection_and_retry(current, aobj, ob, max_ref=self.max_steps)
+                refc = self._reflection_and_retry(
+                    current, aobj, ob, max_ref=self.max_steps
+                )
                 if refc:
                     current = refc
                     continue
@@ -1317,17 +1343,19 @@ Reason: wrong direction, need reverse Hop.
             # ---- ① 预算计数 ----
             if self.stage_mgr.tick() < 0:
                 next_node = self.stage_mgr.recover()
-                if not next_node:        # 已经回滚到底
-                    break                # 终止 TOT
+                if not next_node:  # 已经回滚到底
+                    break  # 终止 TOT
                 current = next_node
                 continue
 
             # ---- ② 里程碑检测 ----
-            if (self.detector and self.detector.enabled
-                    and self.detector.reached_milestone(child.state)):
+            if (
+                self.detector
+                and self.detector.enabled
+                and self.detector.reached_milestone(child.state)
+            ):
                 self.stage_mgr.start_stage(
-                    child,
-                    milestone=self.detector.next_milestone()
+                    child, milestone=self.detector.next_milestone()
                 )
                 current = child
                 continue
@@ -1349,8 +1377,8 @@ Reason: wrong direction, need reverse Hop.
             current = child
 
         if not self.finished:
-            self.best_path= current.scratchpad
-            self.answer= ""
+            self.best_path = current.scratchpad
+            self.answer = ""
 
         self._mark_failures(root)
 
@@ -1360,30 +1388,30 @@ Reason: wrong direction, need reverse Hop.
         else:
             self.score = 1.0 if EM(self.answer, self.key) else 0.0
 
-    def _mark_failures(self, node:SearchNode)->bool:
+    def _mark_failures(self, node: SearchNode) -> bool:
         if node.finished:
             return True
         if not node.children:
-            if node.last_action and node.last_action.get("name")=="Hop":
-                rel= node.last_action["args"].get("rel","")
-                srcs= node.last_action["args"].get("src",[])
+            if node.last_action and node.last_action.get("name") == "Hop":
+                rel = node.last_action["args"].get("rel", "")
+                srcs = node.last_action["args"].get("src", [])
                 if srcs and rel not in self.undirected_relations:
                     self.ban_edges.add((srcs[0], rel))
             return False
-        any_ok= False
+        any_ok = False
         for c in node.children:
             if self._mark_failures(c):
-                any_ok= True
+                any_ok = True
         if not any_ok:
-            if node.last_action and node.last_action.get("name")=="Hop":
-                rel= node.last_action["args"].get("rel","")
-                srcs= node.last_action["args"].get("src",[])
+            if node.last_action and node.last_action.get("name") == "Hop":
+                rel = node.last_action["args"].get("rel", "")
+                srcs = node.last_action["args"].get("src", [])
                 if srcs and rel not in self.undirected_relations:
                     self.ban_edges.add((srcs[0], rel))
             return False
         return True
 
-    def is_finished(self)->bool:
+    def is_finished(self) -> bool:
         return self.finished
 
     def get_score(self) -> float:
