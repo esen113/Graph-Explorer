@@ -18,7 +18,8 @@ for name in ["networkx", "numpy", "pandas"]:
 import tot.agent.GraphAgent as GA
 
 spec = importlib.util.spec_from_file_location(
-    "graph_funcs", Path(__file__).resolve().parent.parent / "tot" / "agent" / "graph_funcs.py"
+    "graph_funcs",
+    Path(__file__).resolve().parent.parent / "tot" / "agent" / "graph_funcs.py",
 )
 graph_funcs_module = importlib.util.module_from_spec(spec)
 for name in ["networkx", "numpy", "pandas"]:
@@ -53,10 +54,12 @@ class DummyRetriever:
 def agent():
     ag = GA.GraphAgent.__new__(GA.GraphAgent)
     ag.gfunc = build_graph()
-    ag.retriever = DummyRetriever({
-        "disease1": [(0.9, {"id": "D1", "type": "Disease"})],
-        "none": [],
-    })
+    ag.retriever = DummyRetriever(
+        {
+            "disease1": [(0.9, {"id": "D1", "type": "Disease"})],
+            "none": [],
+        }
+    )
     ag.union_window = 3
     ag.root_state_tpl = {
         "retrieved": {},
@@ -68,6 +71,7 @@ def agent():
         "retr_phase": "INIT",
         "retr_after_hop": False,
         "latest_ids": set(),
+        "last_valid_obs": "",
     }
     ag.allowed_relations = {"Disease-presents-Symptom"}
     ag.reverse_map = {}
@@ -93,11 +97,17 @@ def agent():
 
 def test_old_id_rejected_after_hop(agent):
     st = copy.deepcopy(agent.root_state_tpl)
-    ob, dn, an, _, _ = agent._exec_single({"name": "RetrieveNode", "args": {"keyword": "disease1"}}, st)
+    ob, dn, an, _, _ = agent._exec_single(
+        {"name": "RetrieveNode", "args": {"keyword": "disease1"}}, st
+    )
     assert st["latest_ids"] == {"D1"}
-    ob, dn, an, _, _ = agent._exec_single({"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st)
+    ob, dn, an, _, _ = agent._exec_single(
+        {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
+    )
     assert st["latest_ids"] == {"S1"}
-    ob, dn, an, _, _ = agent._exec_single({"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st)
+    ob, dn, an, _, _ = agent._exec_single(
+        {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
+    )
     assert st["last_err_code"] == "id_not_latest"
     assert ob.startswith("ERROR: id_not_latest")
 
@@ -106,11 +116,15 @@ def test_retrieve_miss_clears_latest(agent):
     st = copy.deepcopy(agent.root_state_tpl)
     # first successful retrieve and hop
     agent._exec_single({"name": "RetrieveNode", "args": {"keyword": "disease1"}}, st)
-    agent._exec_single({"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st)
+    agent._exec_single(
+        {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
+    )
     assert st["latest_ids"] == {"S1"}
     # failed retrieve should clear latest_ids
     agent._exec_single({"name": "RetrieveNode", "args": {"keyword": "none"}}, st)
     assert st["latest_ids"] == set()
-    ob, dn, an, _, _ = agent._exec_single({"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st)
+    ob, dn, an, _, _ = agent._exec_single(
+        {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
+    )
     assert st["last_err_code"] == "id_not_latest"
     assert ob.startswith("ERROR: id_not_latest")
