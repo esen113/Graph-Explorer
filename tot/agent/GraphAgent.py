@@ -1138,6 +1138,10 @@ Reason: wrong direction, need reverse Hop.
             child.answer = an2
 
             node.children.append(child)
+            # --- 计入阶段预算 ---
+            if self.stage_mgr.tick() <= 0:
+                self._log("reflect", "budget exhausted during reflection")
+                return None
 
             if not ob2.startswith("ERROR"):
                 self._log("reflect", f"attempt#{i+1} SUCCESS")
