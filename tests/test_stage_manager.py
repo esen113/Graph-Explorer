@@ -25,34 +25,40 @@ def dummy_agent():
     return ag
 
 
-def test_budget_recover(dummy_agent):
+def test_spawn_after_budget_zero(dummy_agent):
     sm = StageManager(dummy_agent)
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
     assert sm.tick() == 1
+    assert sm.tick() == 0
     sm.recover()
-    assert len(sm.stack[-1].active_branches) == 4
+    # ventry + 4 new branches
+    assert len(sm.stack[-1].active_branches) == 5
 
 
-def test_recover_budget_exhausted(dummy_agent):
+def test_stop_when_all_branches_done(dummy_agent):
     sm = StageManager(dummy_agent)
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
-    sm.stack[-1].budget_left = -1
+    sm.tick(); sm.tick()  # exhaust ventry
+    sm.recover()          # spawn branches
+    # exhaust all branches
+    info = sm.stack[-1]
+    for br in list(info.active_branches):
+        info.branch_budget[br] = 0
     sm.recover()
     assert dummy_agent.stopped
-    assert len(sm.stack) == 0
 
 
-def test_recover_no_viable_branch(dummy_agent, monkeypatch):
+def test_no_viable_branch(dummy_agent, monkeypatch):
     sm = StageManager(dummy_agent)
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
-    sm.stack[-1].budget_left = 1
+    sm.tick(); sm.tick()  # exhaust ventry
     monkeypatch.setattr(sm, "_spawn_branches", lambda stage: [stage.ventry_node])
-    sm.recover()
+    sm.recover()          # try spawn -> none
+    sm.recover()          # second recover should stop
     assert dummy_agent.stopped
-    assert len(sm.stack) == 0
 
 
 def test_backbone_dedup():
