@@ -1074,7 +1074,7 @@ Reason: wrong direction, need reverse Hop.
 {{"name":"Hop","args":{{"src":["123"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":true}}}}
 
 Reason: hop id not in latest Observation.
-{{"name":"Hop","args":{{"src":["<latest_id>"],"rel":"Disease-presents-Symptom","k":1,"reverse":true}}}}
+{{"name":"Hop","args":{{"src":["<latest_id_from_last_observation>"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":False}}}}
 """
 
         # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d
