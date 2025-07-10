@@ -1303,16 +1303,10 @@ Reason: hop id not in latest Observation.
                 )
                 if refc:
                     stage = self.stage_mgr.stack[-1]
-                    if stage.active_branches:
-                        old_node = stage.active_branches[0]
-                        stage.active_branches[0] = refc
-                        # 同步旧分支剩余预算
-                        stage.branch_budget[refc] = stage.branch_budget.pop(
-                            old_node, self.stage_budget
-                        )
-                    else:
-                        stage.active_branches.append(refc)
-                        stage.branch_budget[refc] = self.stage_budget
+                    # ☆ 不再覆盖 ventry，而是追加
+                    stage.active_branches.append(refc)
+                    stage.branch_budget[refc] = self.stage_budget
+                    stage.branch_idx = len(stage.active_branches) - 1
                     current = refc
                     continue
 
@@ -1340,16 +1334,12 @@ Reason: hop id not in latest Observation.
                 # ----- active_branches 维护 -----
                 stage = self.stage_mgr.stack[-1]
                 if not child.failed:
-                    # 用 child 替换当前活动分支的首元素，并同步预算
-                    if stage.active_branches:
-                        old_node = stage.active_branches[0]
-                        stage.active_branches[0] = child
-                        stage.branch_budget[child] = stage.branch_budget.pop(
-                            old_node, self.stage_budget
-                        )
-                    else:  # 理论上不会空，但稳妥起见
-                        stage.active_branches.append(child)
-                        stage.branch_budget[child] = self.stage_budget
+                    # ☆ 改为 append，不覆盖 ventry
+                    stage.active_branches.append(child)
+                    # 给 child 独立新预算 n = self.stage_budget
+                    stage.branch_budget[child] = self.stage_budget
+                    # 指针立即切到 child，继续在新分支上探索
+                    stage.branch_idx = len(stage.active_branches) - 1
                 # create child
             else:
                 done = False
@@ -1370,16 +1360,10 @@ Reason: hop id not in latest Observation.
                 )
                 if refc:
                     stage = self.stage_mgr.stack[-1]
-                    if stage.active_branches:
-                        old_node = stage.active_branches[0]
-                        stage.active_branches[0] = refc
-                        # 同步旧分支剩余预算
-                        stage.branch_budget[refc] = stage.branch_budget.pop(
-                            old_node, self.stage_budget
-                        )
-                    else:
-                        stage.active_branches.append(refc)
-                        stage.branch_budget[refc] = self.stage_budget
+                    # ☆ 不再覆盖 ventry，而是追加
+                    stage.active_branches.append(refc)
+                    stage.branch_budget[refc] = self.stage_budget
+                    stage.branch_idx = len(stage.active_branches) - 1
                     current = refc
                     continue
                 child.failed = True
