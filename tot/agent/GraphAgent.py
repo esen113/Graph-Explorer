@@ -933,14 +933,17 @@ class GraphAgent:
                 uniq_reasons = {r for _, r in bad_ids}
                 if len(uniq_reasons) == 1:
                     reason = uniq_reasons.pop()
+                    reason_msg = self._error(reason)
                 elif len(uniq_reasons) == 0:
                     reason = "no_such_neighbor"
+                    reason_msg = self._error(reason)
                 else:
                     reason = None
+                    reason_msg = "all_src_failed"
 
                 if reason:
                     obs_text = (
-                        f"ERROR: {reason}\n"
+                        f"ERROR: {reason_msg}\n"
                         + f"Hop results via rel={rel} (reverse={rev}):\n"
                         + "\n".join(detail_lines)
                     )
@@ -1069,6 +1072,9 @@ Write **two lines only**:
 Example
 Reason: wrong direction, need reverse Hop.
 {{"name":"Hop","args":{{"src":["123"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":true}}}}
+
+Reason: hop id not in latest Observation.
+{{"name":"Hop","args":{{"src":["<latest_id>"],"rel":"Disease-presents-Symptom","k":1,"reverse":true}}}}
 """
 
         # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d
