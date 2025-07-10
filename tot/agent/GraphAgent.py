@@ -469,7 +469,7 @@ class GraphAgent:
                     + f"\nStart next Thought like: Thought: I should {hop_hint} \u2026"
                 )
 
-        self.debug_log.append(f"[PROMPT-{phase.upper()}] len={len(text.split())}tok")
+
 
         sys_hint = ""
         if append_sys_hint:
@@ -525,6 +525,14 @@ class GraphAgent:
                 f"prompt too long: {len(self.llm.enc.encode(prompt))} > {max_len}"
             )
 
+        # ---------- (A) \u5148\u5c06 prompt \u5168\u6587\u5199\u5165 debug_log ----------
+        tok_cnt = len(self.llm.enc.encode(prompt))
+        short_prompt = prompt if len(prompt) <= 800 else prompt[:800] + " \u2026"
+        self.debug_log.append(
+            f"[PROMPT-{phase.upper()}] ({tok_cnt} tok)\n{short_prompt}\n"
+        )
+
+        # ---------- (B) \u771f\u6b63\u8c03\u7528 LLM ----------
         resp = self.llm.invoke(
             prompt, temperature=self.temperature, expect_json=(phase == "action")
         ).strip()
@@ -543,6 +551,7 @@ class GraphAgent:
             resp = re.sub(
                 r"^\s*(Action|\u52A8\u4F5C)\s*:\s*", "", resp.strip(), flags=re.I
             )
+        # (C) \u4fdd\u7559\u539f\u6709\u300c\u9636\u6bb5+\u54cd\u5e94\u6982\u8981\u300d\u6b64\u884c
         self._log(phase, resp)
         self.full_log.append(
             f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}"
