@@ -1303,10 +1303,16 @@ Reason: hop id not in latest Observation.
                 )
                 if refc:
                     stage = self.stage_mgr.stack[-1]
-                    idx = stage.branch_idx
-                    remaining = stage.branch_budget.pop(current)
-                    stage.active_branches[idx] = refc
-                    stage.branch_budget[refc] = remaining
+                    if current is stage.ventry_node:                       # 👉①
+                        stage.active_branches.append(refc)
+                        stage.branch_budget[refc] = stage.branch_budget[current]
+                        stage.branch_budget[current] = 0
+                        stage.branch_idx = len(stage.active_branches) - 1
+                    else:                                                # 👉②
+                        idx = stage.branch_idx
+                        remaining = stage.branch_budget.pop(current)
+                        stage.active_branches[idx] = refc
+                        stage.branch_budget[refc] = remaining
                     current = refc
                     continue
 
@@ -1334,10 +1340,18 @@ Reason: hop id not in latest Observation.
                 # ----- active_branches 维护 -----
                 stage = self.stage_mgr.stack[-1]
                 if not child.failed:
-                    idx = stage.branch_idx
-                    remaining = stage.branch_budget.pop(current)
-                    stage.active_branches[idx] = child
-                    stage.branch_budget[child] = remaining
+                    # 👉① 如果 current 就是 ventry — 保留 ventry，直接清零它余费
+                    if current is stage.ventry_node:
+                        stage.active_branches.append(child)
+                        stage.branch_budget[child] = stage.branch_budget[current]
+                        stage.branch_budget[current] = 0
+                        stage.branch_idx = len(stage.active_branches) - 1
+                    else:
+                        # 👉② 其他链仍使用「替换+继承」
+                        idx = stage.branch_idx
+                        remaining = stage.branch_budget.pop(current)
+                        stage.active_branches[idx] = child
+                        stage.branch_budget[child] = remaining
                 # create child
             else:
                 done = False
@@ -1358,10 +1372,16 @@ Reason: hop id not in latest Observation.
                 )
                 if refc:
                     stage = self.stage_mgr.stack[-1]
-                    idx = stage.branch_idx
-                    remaining = stage.branch_budget.pop(current)
-                    stage.active_branches[idx] = refc
-                    stage.branch_budget[refc] = remaining
+                    if current is stage.ventry_node:                       # 👉①
+                        stage.active_branches.append(refc)
+                        stage.branch_budget[refc] = stage.branch_budget[current]
+                        stage.branch_budget[current] = 0
+                        stage.branch_idx = len(stage.active_branches) - 1
+                    else:
+                        idx = stage.branch_idx
+                        remaining = stage.branch_budget.pop(current)
+                        stage.active_branches[idx] = refc
+                        stage.branch_budget[refc] = remaining
                     current = refc
                     continue
                 child.failed = True
