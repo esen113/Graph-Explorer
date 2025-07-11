@@ -394,6 +394,17 @@ class GraphAgent:
             stage.branch_budget[new] > 0
         ), "new branch inherits non-positive budget"
 
+        # 保证 new 分支带着正预算
+        assert stage.branch_budget[new] > 0, "new branch inherits non-positive budget"
+
+        # === 追加链路 / 预算快照到 debug_log ===
+        snap = []
+        for i, br in enumerate(stage.active_branches):
+            mark = "★" if i == stage.branch_idx else " "
+            bud = stage.branch_budget.get(br, "NA")
+            snap.append(f"{mark}{i}:id={id(br)} bud={bud}")
+        self._log("branch", "idx/budget snapshot => " + " | ".join(snap))
+
     # ---------------- Prompt构造 ----------------
     def _render_prompt(
         self,
