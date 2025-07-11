@@ -301,8 +301,9 @@ class GraphAgent:
     # ======★ 状态初始化与重置 ★======
     def _init_state(self):
         """Initialize all mutable runtime fields."""
+        # 兜底：只有在 __init__ 没跑、或属性被删掉时才会触发
         if not hasattr(self, "stage_budget"):
-            self.stage_budget = 30
+            self.stage_budget = getattr(self, "stage_budget", 6)
         self.question = ""
         self.key = ""
         self.debug_log: List[str] = []
