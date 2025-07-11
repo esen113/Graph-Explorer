@@ -1303,10 +1303,10 @@ Reason: hop id not in latest Observation.
                 )
                 if refc:
                     stage = self.stage_mgr.stack[-1]
-                    # ☆ 不再覆盖 ventry，而是追加
-                    stage.active_branches.append(refc)
-                    stage.branch_budget[refc] = self.stage_budget
-                    stage.branch_idx = len(stage.active_branches) - 1
+                    idx = stage.branch_idx
+                    remaining = stage.branch_budget.pop(current)
+                    stage.active_branches[idx] = refc
+                    stage.branch_budget[refc] = remaining
                     current = refc
                     continue
 
@@ -1334,12 +1334,10 @@ Reason: hop id not in latest Observation.
                 # ----- active_branches 维护 -----
                 stage = self.stage_mgr.stack[-1]
                 if not child.failed:
-                    # ☆ 改为 append，不覆盖 ventry
-                    stage.active_branches.append(child)
-                    # 给 child 独立新预算 n = self.stage_budget
-                    stage.branch_budget[child] = self.stage_budget
-                    # 指针立即切到 child，继续在新分支上探索
-                    stage.branch_idx = len(stage.active_branches) - 1
+                    idx = stage.branch_idx
+                    remaining = stage.branch_budget.pop(current)
+                    stage.active_branches[idx] = child
+                    stage.branch_budget[child] = remaining
                 # create child
             else:
                 done = False
@@ -1360,10 +1358,10 @@ Reason: hop id not in latest Observation.
                 )
                 if refc:
                     stage = self.stage_mgr.stack[-1]
-                    # ☆ 不再覆盖 ventry，而是追加
-                    stage.active_branches.append(refc)
-                    stage.branch_budget[refc] = self.stage_budget
-                    stage.branch_idx = len(stage.active_branches) - 1
+                    idx = stage.branch_idx
+                    remaining = stage.branch_budget.pop(current)
+                    stage.active_branches[idx] = refc
+                    stage.branch_budget[refc] = remaining
                     current = refc
                     continue
                 child.failed = True
