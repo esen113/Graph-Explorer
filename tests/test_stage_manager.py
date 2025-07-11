@@ -36,6 +36,40 @@ def test_spawn_after_budget_zero(dummy_agent):
     assert len(sm.stack[-1].active_branches) == 5
 
 
+def test_spawn_only_once(dummy_agent):
+    sm = StageManager(dummy_agent)
+    root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    # exhaust ventry -> first spawn
+    sm.tick(); sm.tick()
+    sm.recover()
+    info = sm.stack[-1]
+    assert info.spawned
+    first_count = len(info.active_branches)
+    # exhaust the next branch -> should not spawn again
+    info.branch_idx = 1
+    sm.tick(); sm.tick()
+    sm.recover()
+    assert len(info.active_branches) == first_count
+
+
+def test_spawn_when_other_branch_exhausts_first(dummy_agent):
+    sm = StageManager(dummy_agent)
+    root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    info = sm.stack[-1]
+    # manually add another branch before spawning
+    br = SearchNode(state={}, delta="", depth=1, parent=root, backbone_log="")
+    info.active_branches.append(br)
+    info.branch_budget[br] = 1
+    info.branch_idx = 1
+    sm.tick()  # exhaust new branch
+    sm.recover()  # should spawn even though ventry still has budget
+    assert info.spawned
+    # root + manual br + 4 spawned branches
+    assert len(info.active_branches) == 6
+
+
 def test_stop_when_all_branches_done(dummy_agent):
     sm = StageManager(dummy_agent)
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")

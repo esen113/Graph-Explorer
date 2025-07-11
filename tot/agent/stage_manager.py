@@ -18,6 +18,7 @@ class StageInfo:
     branch_budget: dict = field(default_factory=dict)
     branch_idx: int = 0
     past_fail_specs: set = field(default_factory=set)
+    spawned: bool = False
 
 class StageManager:
     """维护阶段栈、预算、扰动分支。"""
@@ -60,8 +61,8 @@ class StageManager:
         cur.branch_idx %= max(1, len(cur.active_branches))
         node = cur.active_branches[cur.branch_idx]
 
-        # -------- A. ventry first exhausted -> spawn a round --------
-        if cur.branch_budget[node] == 0 and node is cur.ventry_node:
+        # -------- A. first exhaustion in this stage -> spawn once --------
+        if cur.branch_budget[node] == 0 and not cur.spawned:
             new_br = self._spawn_branches(cur)
             for b in new_br:
                 if b not in cur.active_branches:
@@ -69,6 +70,7 @@ class StageManager:
                     cur.branch_budget[b] = self.agent.stage_budget
             cur.branch_budget[node] = self.EXHAUSTED
             cur.branch_idx = 1 if len(cur.active_branches) > 1 else 0
+            cur.spawned = True
             return cur.active_branches[cur.branch_idx]
 
         # -------- B. other branch exhausted -> switch to next --------
