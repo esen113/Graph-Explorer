@@ -22,6 +22,8 @@ class StageInfo:
 class StageManager:
     """维护阶段栈、预算、扰动分支。"""
 
+    EXHAUSTED = -999
+
     def __init__(self, agent):
         self.agent = agent
         self.stack: list[StageInfo] = []
@@ -44,6 +46,8 @@ class StageManager:
         cur = self.stack[-1]
         cur.branch_idx %= max(1, len(cur.active_branches))
         node = cur.active_branches[cur.branch_idx]
+        if cur.branch_budget[node] == self.EXHAUSTED:
+            return self.EXHAUSTED
         cur.branch_budget[node] -= 1
         return cur.branch_budget[node]
 
@@ -63,13 +67,13 @@ class StageManager:
                 if b not in cur.active_branches:
                     cur.active_branches.append(b)
                     cur.branch_budget[b] = self.agent.stage_budget
-            cur.branch_budget[node] = -999
+            cur.branch_budget[node] = self.EXHAUSTED
             cur.branch_idx = 1 if len(cur.active_branches) > 1 else 0
             return cur.active_branches[cur.branch_idx]
 
         # -------- B. other branch exhausted -> switch to next --------
         if cur.branch_budget[node] <= 0:
-            cur.branch_budget[node] = -999
+            cur.branch_budget[node] = self.EXHAUSTED
             while True:
                 cur.branch_idx += 1
                 if cur.branch_idx >= len(cur.active_branches):
