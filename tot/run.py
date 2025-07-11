@@ -104,7 +104,7 @@ def main():
                     help="Disable fallback entity resolver when planner hint fails")
     ap.add_argument("--eval_mode", default="exact", choices=["exact", "gpt4"],
                     help="Scoring method: exact or gpt4")
-    ap.add_argument("--stage_budget", type=int, default=30,
+    ap.add_argument("--stage_budget", type=int, default=6,
                     help="Max steps per stage before触发扰动分支")
 
     args = ap.parse_args()
