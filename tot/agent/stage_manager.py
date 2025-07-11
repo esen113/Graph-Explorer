@@ -91,8 +91,25 @@ class StageManager:
     # ---------- 分支生成 ----------
     def _spawn_branches(self, stage: StageInfo, n=4) -> List[SearchNode]:
         prompt = build_branch_gen_prompt(stage)
+
+        # ==== DEBUG: 记录分支生成 prompt ====
+        # 避免过长占日志，这里截到 1200 字符，可自行调
+        pr_short = prompt if len(prompt) <= 1200 else prompt[:1200] + " …"
+        self.agent._log("branch_prompt", pr_short)
+
         try:
             raw = self.agent.llm.invoke(prompt, expect_json=True)
+
+            # ==== DEBUG: 记录 LLM 返回 ====
+            # LLM 返的可能是 dict，也可能是 str，统一转成 str
+            self.agent._log("branch_resp", str(raw))
+
+            # 可选：顺手塞进 full_log
+            if hasattr(self.agent, "full_log"):
+                self.agent.full_log.append(
+                    f"=== BRANCH PROMPT ===\n{prompt}\n=== RESPONSE ===\n{raw}"
+                )
+
             specs = safe_json_loads(raw)
         except Exception as e:
             self.agent._log("stage", f"branch_gen_fail: {e}")
