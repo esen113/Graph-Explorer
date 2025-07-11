@@ -1365,6 +1365,8 @@ Reason: hop id not in latest Observation.
                 child.last_action = aobj
                 child.finished = done
                 child.answer = an
+                # --- NEW: 提前标记是否失败，防止提前换分支 ---
+                child.failed = ob.startswith("ERROR")
                 progress_val = progress
                 # ----- active_branches 维护 -----
                 stage = self.stage_mgr.stack[-1]
