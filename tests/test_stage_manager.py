@@ -30,7 +30,8 @@ def test_spawn_after_budget_zero(dummy_agent):
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
     assert sm.tick() == 1
-    assert sm.tick() == 0
+    # 刚好扣到 0 时会返回 EXHAUSTED 并立即 spawn
+    assert sm.tick() == StageManager.EXHAUSTED
     sm.recover()
     # ventry + 4 new branches
     assert len(sm.stack[-1].active_branches) == 5
@@ -88,10 +89,11 @@ def test_no_viable_branch(dummy_agent, monkeypatch):
     sm = StageManager(dummy_agent)
     root = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
-    sm.tick(); sm.tick()  # exhaust ventry
+    sm.tick()  # use 1 budget
+    # next exhaustion -> spawn returns only the original branch
     monkeypatch.setattr(sm, "_spawn_branches", lambda stage: [stage.ventry_node])
-    sm.recover()          # try spawn -> none
-    sm.recover()          # second recover should stop
+    sm.tick()  # exhaust ventry and trigger spawn (no new branches)
+    sm.recover()  # should detect no viable branch and stop
     assert dummy_agent.stopped
 
 
