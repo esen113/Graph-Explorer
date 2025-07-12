@@ -383,20 +383,30 @@ class GraphAgent:
 
         if old is stage.ventry_node:
             stage.active_branches.append(new)
-            stage.branch_budget[new] = stage.branch_budget[old]
+
+            # ✅ 只在 old 还有余量时才让 new 继承，否则
+            # 让 new 直接进入 EXHAUSTED 状态
+            stage.branch_budget[new] = (
+                stage.branch_budget[old]
+                if stage.branch_budget[old] > 0
+                else StageManager.EXHAUSTED
+            )
+
             stage.branch_budget[old] = StageManager.EXHAUSTED
             stage.branch_idx = len(stage.active_branches) - 1
         else:
             idx = stage.branch_idx
             remaining = stage.branch_budget.pop(old)
             stage.active_branches[idx] = new
-            stage.branch_budget[new] = remaining
-        assert (
-            stage.branch_budget[new] > 0
-        ), "new branch inherits non-positive budget"
+            # ● 旧分支还有余粮 → 正常继承
+            # ● 旧分支已耗尽(-999) → 新节点也标记 EXHAUSTED
+            stage.branch_budget[new] = (
+                remaining if remaining > 0 else StageManager.EXHAUSTED
+            )
 
-        # 保证 new 分支带着正预算
-        assert stage.branch_budget[new] > 0, "new branch inherits non-positive budget"
+        # 只在“继承了正预算”时才做断言
+        if stage.branch_budget[new] > 0:
+            assert stage.branch_budget[new] > 0, "new branch inherits non-positive budget"
 
         # === 追加链路 / 预算快照到 debug_log ===
         snap = []

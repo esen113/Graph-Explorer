@@ -47,9 +47,28 @@ class StageManager:
         cur = self.stack[-1]
         cur.branch_idx %= max(1, len(cur.active_branches))
         node = cur.active_branches[cur.branch_idx]
+
+        # A. 已废弃节点，直接返回
         if cur.branch_budget[node] == self.EXHAUSTED:
             return self.EXHAUSTED
+
+        # B. 正常扣 1
         cur.branch_budget[node] -= 1
+
+        # C. 刚好扣到 0 ——> 立刻多分枝（仅首次）
+        if cur.branch_budget[node] == 0 and not cur.spawned:
+            new_br = self._spawn_branches(cur)
+            for b in new_br:
+                if b not in cur.active_branches:
+                    cur.active_branches.append(b)
+                    cur.branch_budget[b] = self.agent.stage_budget
+            # 标记旧链头已耗尽
+            cur.branch_budget[node] = self.EXHAUSTED
+            cur.spawned = True
+            # 游标跳到第一条新分支
+            cur.branch_idx = len(cur.active_branches) - len(new_br)
+            return self.EXHAUSTED  # 让外层 run() 立即进入 recover()
+
         return cur.branch_budget[node]
 
     def recover(self) -> Optional[SearchNode]:
@@ -61,17 +80,7 @@ class StageManager:
         cur.branch_idx %= max(1, len(cur.active_branches))
         node = cur.active_branches[cur.branch_idx]
 
-        # -------- A. first exhaustion in this stage -> spawn once --------
-        if cur.branch_budget[node] == 0 and not cur.spawned:
-            new_br = self._spawn_branches(cur)
-            for b in new_br:
-                if b not in cur.active_branches:
-                    cur.active_branches.append(b)
-                    cur.branch_budget[b] = self.agent.stage_budget
-            cur.branch_budget[node] = self.EXHAUSTED
-            cur.branch_idx = 1 if len(cur.active_branches) > 1 else 0
-            cur.spawned = True
-            return cur.active_branches[cur.branch_idx]
+        # (A) 不再负责 spawn，直接进入 (B)/(C)
 
         # -------- B. other branch exhausted -> switch to next --------
         if cur.branch_budget[node] <= 0:
