@@ -1391,6 +1391,19 @@ Reason: hop id not in latest Observation.
 
             current.children.append(child)
 
+            # ---- ⓵ 里程碑检测【提前】----
+            if (
+                self.detector
+                and self.detector.enabled
+                and self.detector.reached_milestone(child.state)
+            ):
+                # 立即压栈开启下一 stage，并让 current 指向新 ventry
+                self.stage_mgr.start_stage(
+                    child, milestone=self.detector.next_milestone()
+                )
+                current = child
+                continue
+
             if done:
                 self.finished = True
                 self.answer = an
@@ -1416,19 +1429,7 @@ Reason: hop id not in latest Observation.
                 current = next_node
                 continue
 
-            # ---- ② 里程碑检测 ----
-            if (
-                self.detector
-                and self.detector.enabled
-                and self.detector.reached_milestone(child.state)
-            ):
-                self.stage_mgr.start_stage(
-                    child, milestone=self.detector.next_milestone()
-                )
-                current = child
-                continue
-
-            # ---- ③ 分支死亡处理 ----
+            # ---- ② 分支死亡处理（序号减一） ----
             if child.failed:
                 stage = self.stage_mgr.stack[-1]
                 if child in stage.active_branches:
