@@ -404,7 +404,7 @@ class GraphAgent:
             # ② ventry → child 保持 -999，不在此处重置；
             # ③ 横向 spawn 已经拿到预算，不会再走到这里。
             if remaining <= 1 and old is not stage.ventry_node:
-                remaining = self.agent.stage_budget  # 重新给满额 (一般是 6)
+                remaining = self.stage_budget  # 重新给满额 (一般是 6)
 
             stage.branch_budget[new] = (
                 remaining if remaining > 0 else StageManager.EXHAUSTED
