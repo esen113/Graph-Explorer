@@ -29,13 +29,18 @@ class StageManager:
         self.agent = agent
         self.stack: list[StageInfo] = []
 
+    def _refresh_backbone(self, stage: StageInfo):
+        """把当前 active_branches[branch_idx] 的 scratchpad 写入 backbone_log。"""
+        node = stage.active_branches[stage.branch_idx]
+        stage.backbone_log = node.scratchpad[-2048:]
+
     # ---------- 生命周期 ----------
     def start_stage(self, ventry: SearchNode, milestone):
         k = len(self.stack)
         info = StageInfo(
             k=k,
             milestone=milestone,
-            backbone_log=ventry.scratchpad,
+            backbone_log=ventry.scratchpad[-2048:],
             ventry_node=ventry,
             active_branches=[ventry],
         )
@@ -67,6 +72,8 @@ class StageManager:
             cur.spawned = True
             # 游标跳到第一条新分支
             cur.branch_idx = len(cur.active_branches) - len(new_br)
+            # ✨ spawn 后游标已指向第一条新分支，刷新 backbone
+            self._refresh_backbone(cur)
             return self.EXHAUSTED  # 让外层 run() 立即进入 recover()
 
         return cur.branch_budget[node]
@@ -93,6 +100,8 @@ class StageManager:
                     return None
                 nxt = cur.active_branches[cur.branch_idx]
                 if cur.branch_budget.get(nxt, 0) > 0:
+                    # ✨ 换到下一条活跃分支
+                    self._refresh_backbone(cur)
                     return nxt
 
         # -------- C. still have budget -> stay on current --------
