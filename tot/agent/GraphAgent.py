@@ -398,8 +398,14 @@ class GraphAgent:
             idx = stage.branch_idx
             remaining = stage.branch_budget.pop(old)
             stage.active_branches[idx] = new
-            # ● 旧分支还有余粮 → 正常继承
-            # ● 旧分支已耗尽(-999) → 新节点也标记 EXHAUSTED
+
+            # ---------- 修补点 ----------
+            # ① 只有 “父分支已耗尽/只剩 1 步” 才视为真正跑空；
+            # ② ventry → child 保持 -999，不在此处重置；
+            # ③ 横向 spawn 已经拿到预算，不会再走到这里。
+            if remaining <= 1 and old is not stage.ventry_node:
+                remaining = self.agent.stage_budget  # 重新给满额 (一般是 6)
+
             stage.branch_budget[new] = (
                 remaining if remaining > 0 else StageManager.EXHAUSTED
             )
