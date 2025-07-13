@@ -2,7 +2,7 @@ import os
 import pytest
 os.environ["TOT_SKIP_DOWNLOAD"] = "1"
 from tot.agent.search_node import SearchNode
-from tot.agent.stage_manager import StageManager
+from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
 from tot.utils.utils_branch import apply_spec
 from types import SimpleNamespace
 
@@ -115,3 +115,34 @@ def test_apply_spec_bootstrap():
     apply_spec(st, spec)
     assert st["last_action"]["name"] == "RetrieveNode"
     assert "next_hop_hint" in st
+
+
+class CaptureLLM(DummyLLM):
+    def invoke(self, prompt, **kw):
+        self.prompt = prompt
+        return super().invoke(prompt, **kw)
+
+
+class DummyDetector:
+    def __init__(self, hint):
+        self.value = hint
+        self.enabled = True
+
+    def hint(self):
+        return self.value
+
+
+def test_branch_prompt_full_ctx_and_hint(dummy_agent):
+    dummy_agent.llm = CaptureLLM()
+    dummy_agent.detector = DummyDetector("You are on stage 0")
+    sm = StageManager(dummy_agent)
+    root = SearchNode(state={}, delta="X" * 5000, depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    stage = sm.stack[-1]
+
+    dummy_agent.detector.value = "You are on stage 3"
+    sm._spawn_branches(stage, n=1)
+    prompt = dummy_agent.llm.prompt
+    assert "You are on stage 3" in prompt
+    ctx = prompt.split("===== Context (main chain) =====\n")[1].split("\n\nStage-hint:")[0]
+    assert len(ctx) == MAX_BACKBONE_CHARS

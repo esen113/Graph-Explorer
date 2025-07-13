@@ -10,7 +10,11 @@ def synonym_keyword(kw: str) -> str:
 def sample_new_rel(pref_list):
     return random.choice(pref_list) if pref_list else "Gene-interacts-Gene"
 
-def build_branch_gen_prompt(stage, ctx_chars: int = 1200) -> str:
+def build_branch_gen_prompt(stage, ctx_chars: int | None = None) -> str:
+    """Build prompt for branch generation with optional context length."""
+    if ctx_chars is None:
+        ctx_chars = len(stage.backbone_log)
+    # 二次截断与主裁剪保持一致
     backbone_ctx = stage.backbone_log[-ctx_chars:]
     past = [{"keyword": k, "rel": r, "reverse": rv}
             for (k, r, rv) in list(stage.past_fail_specs)[-10:]]
