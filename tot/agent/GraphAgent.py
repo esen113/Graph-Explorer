@@ -36,7 +36,7 @@ from tot.planner.select_best_path import pick_best_path
 from stage_detector import StageDetector, _compress_triples
 
 # ------------- Stage-mode -------------
-from tot.agent.stage_manager import StageManager
+from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
 from tot.utils.json_fallback import safe_json_loads
 from tot.agent.search_node import SearchNode
 
@@ -413,8 +413,11 @@ class GraphAgent:
                 remaining if remaining > 0 else StageManager.EXHAUSTED
             )
 
-        # ✨ 主链切换完，立即刷新 backbone_log
-        stage.backbone_log = stage.active_branches[stage.branch_idx].scratchpad[-2048:]
+        # 主链切换完，追加并裁剪 backbone_log
+        cur_node = stage.active_branches[stage.branch_idx]
+        stage.backbone_log = (
+            stage.backbone_log + cur_node.scratchpad[-MAX_BACKBONE_CHARS:]
+        )[-MAX_BACKBONE_CHARS:]
 
         # 只在“继承了正预算”时才做断言
         if stage.branch_budget[new] > 0:
