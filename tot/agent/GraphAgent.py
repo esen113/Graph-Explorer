@@ -413,6 +413,9 @@ class GraphAgent:
                 remaining if remaining > 0 else StageManager.EXHAUSTED
             )
 
+        # ✨ 主链切换完，立即刷新 backbone_log
+        stage.backbone_log = stage.active_branches[stage.branch_idx].scratchpad[-2048:]
+
         # 只在“继承了正预算”时才做断言
         if stage.branch_budget[new] > 0:
             assert stage.branch_budget[new] > 0, "new branch inherits non-positive budget"
