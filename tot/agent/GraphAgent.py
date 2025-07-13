@@ -28,7 +28,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
    + **额外4**: 把 "Context Info" 文案改为 "Observation"
 """
 
-import os, re, json, copy, logging, random
+import os, re, json, copy, logging, random, datetime, uuid
 from typing import List, Dict, Any, Set
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
@@ -136,6 +136,8 @@ class GraphAgent:
 
         self.agent_prompt = prompt_tmpl
         self.llm = llm
+        # run.py will inject runtime attrs like:
+        #   self._log_dir, self._qid
         self.temperature = getattr(args, "temperature", 0.0)
         self.eval_mode = getattr(args, "eval_mode", "exact")
 
@@ -370,6 +372,7 @@ class GraphAgent:
 
     def _swap_branch(self, stage, old, new):
         """Atomically switch active_branches & branch_budget from old to new."""
+        self._log("branch", f"Branch plan picked ← {getattr(new,'last_action',None)}")
         self._log(
             "branch",
             f"swap {id(old)} → {id(new)} (ven? {old is stage.ventry_node})",
@@ -573,18 +576,32 @@ class GraphAgent:
         }
         return tbl.get(getattr(self.llm, "model", None), 16_384)
 
+    def _dump_oversize_prompt(self, prompt: str, phase: str):
+        """把过长 prompt 落到文件，文件名含 qid/phase/时间戳。"""
+        qid = getattr(self, "_qid", "unknown")
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S_%f")[:21]
+        log_dir = getattr(self, "_log_dir", ".")
+        os.makedirs(log_dir, exist_ok=True)
+        fname = f"{qid}_oversize_{phase}_{ts}.txt"
+        path = os.path.join(log_dir, fname)
+        with open(path, "w", encoding="utf-8") as fp:
+            fp.write(prompt)
+        self._log("oversize", f"prompt saved to {path}")
+
     def _call_llm(self, prompt: str, phase: str) -> str:
+        toks = self.llm.enc.encode(prompt)
+        tok_cnt = len(toks)
         max_len = self._max_ctx_len()
-        if len(self.llm.enc.encode(prompt)) > max_len - 256:
-            raise RuntimeError(
-                f"prompt too long: {len(self.llm.enc.encode(prompt))} > {max_len}"
-            )
+        if tok_cnt > max_len - 256:
+            self._dump_oversize_prompt(prompt, phase)
+            raise RuntimeError(f"prompt too long ({tok_cnt} > {max_len})")
 
         # ---------- (A) \u5148\u5c06 prompt \u5168\u6587\u5199\u5165 debug_log ----------
-        tok_cnt = len(self.llm.enc.encode(prompt))
         short_prompt = prompt if len(prompt) <= 800 else prompt[:800] + " \u2026"
+        counter = getattr(self, f"_{phase}_cnt", 0) + 1
+        setattr(self, f"_{phase}_cnt", counter)
         self.debug_log.append(
-            f"[PROMPT-{phase.upper()}] ({tok_cnt} tok)\n{short_prompt}\n"
+            f"[PROMPT-{phase.upper()}#{counter}] ({tok_cnt} tok)\n{short_prompt}\n"
         )
 
         # ---------- (B) \u771f\u6b63\u8c03\u7528 LLM ----------

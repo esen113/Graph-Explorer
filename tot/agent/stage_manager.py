@@ -109,7 +109,10 @@ class StageManager:
         self.agent._log("branch_prompt", pr_short)
 
         try:
-            raw = self.agent.llm.invoke(prompt, expect_json=True)
+            if hasattr(self.agent, "_call_llm"):
+                raw = self.agent._call_llm(prompt, phase="branch")
+            else:
+                raw = self.agent.llm.invoke(prompt, expect_json=True)
 
             # ==== DEBUG: 记录 LLM 返回 ====
             # LLM 返的可能是 dict，也可能是 str，统一转成 str
@@ -121,7 +124,7 @@ class StageManager:
                     f"=== BRANCH PROMPT ===\n{prompt}\n=== RESPONSE ===\n{raw}"
                 )
 
-            specs = safe_json_loads(raw)
+            specs = raw if isinstance(raw, dict) else safe_json_loads(raw)
         except Exception as e:
             self.agent._log("stage", f"branch_gen_fail: {e}")
             return [stage.ventry_node]

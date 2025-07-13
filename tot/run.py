@@ -151,6 +151,7 @@ def main():
 
     # 初始化 Agent
     agent = GraphAgent(llm, args, prompt_tmpl)
+    agent._log_dir = log_dir
 
     planner_logger = logging.getLogger("tot.planner")
     planner_logger.setLevel(logging.DEBUG)
@@ -162,6 +163,7 @@ def main():
         qid = qa.get("qid", f"item_{idx}")
         question = qa["question"]
         gt_answer = qa["answer"]
+        agent._qid = qid
 
         # reset agent state between questions
         agent._hard_reset()
