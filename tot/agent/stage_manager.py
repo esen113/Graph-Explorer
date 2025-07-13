@@ -21,6 +21,7 @@ class StageInfo:
     branch_idx: int = 0
     past_fail_specs: set = field(default_factory=set)
     spawned: bool = False
+    stage_hint: str = ""
 
 class StageManager:
     """维护阶段栈、预算、扰动分支。"""
@@ -50,12 +51,17 @@ class StageManager:
             prev_ctx + ventry.scratchpad[-MAX_BACKBONE_CHARS:]
         )[-MAX_BACKBONE_CHARS:]
 
+        hint = ""
+        if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
+            hint = (self.agent.detector.hint() or "").strip()
+
         info = StageInfo(
             k=k,
             milestone=milestone,
             backbone_log=merged_ctx,
             ventry_node=ventry,
             active_branches=[ventry],
+            stage_hint=hint,
         )
         info.branch_budget[ventry] = self.agent.stage_budget
         info.branch_idx = 0

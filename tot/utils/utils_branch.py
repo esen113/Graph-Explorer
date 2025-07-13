@@ -15,11 +15,15 @@ def build_branch_gen_prompt(stage, ctx_chars: int = 1200) -> str:
     past = [{"keyword": k, "rel": r, "reverse": rv}
             for (k, r, rv) in list(stage.past_fail_specs)[-10:]]
     rels = stage.milestone.get("rels", []) if isinstance(stage.milestone, dict) else []
+    stage_hint = stage.stage_hint or "(none)"
     return f"""
 System: You are a *branch generator*.
 
 ===== Context (main chain) =====
 {backbone_ctx}
+
+Stage-hint:
+{stage_hint}
 
 Past-failures: {json.dumps(past, ensure_ascii=False)}
 Milestone: {stage.milestone}
