@@ -129,7 +129,11 @@ class StageManager:
 
     # ---------- 分支生成 ----------
     def _spawn_branches(self, stage: StageInfo, n=4) -> List[SearchNode]:
-        prompt = build_branch_gen_prompt(stage)
+        # ---- 实时刷新 Stage-hint ----
+        if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
+            stage.stage_hint = (self.agent.detector.hint() or "").strip()
+
+        prompt = build_branch_gen_prompt(stage, ctx_chars=MAX_BACKBONE_CHARS)
 
         # ==== DEBUG: 记录分支生成 prompt ====
         # 避免过长占日志，这里截到 1200 字符，可自行调
