@@ -1,4 +1,8 @@
 import json, random
+try:
+    from tot.prompts.graph_prompts import graph_agent_prompt
+except Exception:  # pragma: no cover - optional dep
+    graph_agent_prompt = None
 
 # ------- 从 ontology 同义词表或 WordNet 之类加载 ----------
 _SYNONYM = {"cancer": ["tumour", "carcinoma"]}   # 示例，可替换
@@ -10,6 +14,19 @@ def synonym_keyword(kw: str) -> str:
 def sample_new_rel(pref_list):
     return random.choice(pref_list) if pref_list else "Gene-interacts-Gene"
 
+# ---- pre-render workflow block ----
+if graph_agent_prompt:
+    _full_tmpl = graph_agent_prompt.format_prompt(
+        examples="",
+        question="(dummy)",
+        graph_definition="",
+        scratchpad="",
+    ).to_messages()[-1].content
+    # 包含 Workflow guideline、Rules、Example QA、Graph definition
+    _workflow_block = _full_tmpl.split("### Workflow guideline", 1)[1].strip()
+else:  # fallback when optional deps missing
+    _workflow_block = ""
+
 def build_branch_gen_prompt(stage, ctx_chars: int | None = None) -> str:
     """Build prompt for branch generation with optional context length."""
     if ctx_chars is None:
@@ -20,7 +37,7 @@ def build_branch_gen_prompt(stage, ctx_chars: int | None = None) -> str:
             for (k, r, rv) in list(stage.past_fail_specs)[-10:]]
     rels = stage.milestone.get("rels", []) if isinstance(stage.milestone, dict) else []
     stage_hint = stage.stage_hint or "(none)"
-    return f"""
+    base_prompt = f"""
 System: You are a *branch generator*.
 
 ===== Context (main chain) =====
@@ -42,7 +59,10 @@ Strict format:
   {{"keyword":"...","rel":"...","reverse":false,"k":1}},
   ...
 ]
-"""
+""".lstrip()
+    if _workflow_block:
+        return "### Workflow guideline\n" + _workflow_block + "\n\n" + base_prompt
+    return base_prompt
 
 def apply_spec(state: dict, spec: dict):
     """
