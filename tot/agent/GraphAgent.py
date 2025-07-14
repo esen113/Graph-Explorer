@@ -1445,10 +1445,25 @@ Reason: hop id not in latest Observation.
                 stage_idx = len(self.stage_mgr.stack) - 1
                 prev_stage = self.stage_mgr.stack[stage_idx]
 
-                # 把这一步 delta 认定为主干 → 归入上一 stage 的 static_backbone
+                # --- ① 追加到上一 stage 主干之前，先做 DEBUG ---
+                self._log(
+                    "Backbone-DEBUG",
+                    f"[before] id={id(prev_stage)} "
+                    f"len(bk)={len(prev_stage.static_backbone)} "
+                    f"len(delta)={len(child.delta)}",
+                )
+
                 prev_stage.static_backbone = (
                     prev_stage.static_backbone + child.delta
                 )[-MAX_BACKBONE_CHARS:]
+
+                self._log(
+                    "Backbone-DEBUG",
+                    f"[after ] id={id(prev_stage)} "
+                    f"len(bk)={len(prev_stage.static_backbone)} "
+                    f"sample={repr(prev_stage.static_backbone[:120])}",
+                )
+
                 self._log(
                     "Backbone",
                     f"static_backbone[-1000:]\n{prev_stage.static_backbone[-1000:]}"
@@ -1462,11 +1477,28 @@ Reason: hop id not in latest Observation.
                 continue
 
             if done:
-                # 1) 把最后一步 delta 也写入主干
-                last_stage = self.stage_mgr.stack[-1]
+                # --- ② Finish 也要追加并 DEBUG ---
+                stage_idx = len(self.stage_mgr.stack) - 1
+                last_stage = self.stage_mgr.stack[stage_idx]
+
+                self._log(
+                    "Backbone-DEBUG",
+                    f"[before] id={id(last_stage)} "
+                    f"len(bk)={len(last_stage.static_backbone)} "
+                    f"len(delta)={len(child.delta)}",
+                )
+
                 last_stage.static_backbone = (
                     last_stage.static_backbone + child.delta
                 )[-MAX_BACKBONE_CHARS:]
+
+                self._log(
+                    "Backbone-DEBUG",
+                    f"[after ] id={id(last_stage)} "
+                    f"len(bk)={len(last_stage.static_backbone)} "
+                    f"sample={repr(last_stage.static_backbone[:120])}",
+                )
+
                 self._log(
                     "Backbone",
                     f"static_backbone[-1000:]\n{last_stage.static_backbone[-1000:]}"
