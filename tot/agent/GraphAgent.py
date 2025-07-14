@@ -1393,6 +1393,16 @@ Reason: hop id not in latest Observation.
                 new_st = copy.deepcopy(current.state)
                 ob, done, an, newc, progress = self._exec_single(aobj, new_st)
                 self._log("observation", ob)
+                # ---- NEW ★ snapshot static_backbone after O-tuple ----
+                try:
+                    stage = self.stage_mgr.stack[-1]
+                    snap = stage.static_backbone[-1000:]
+                    self._log(
+                        "backbone",
+                        "static_backbone[−1000:]\n" + snap.replace("\n", "\\n"),
+                    )
+                except Exception as e:
+                    self._log("backbone", f"(snapshot error: {e})")
                 c_delta = (
                     current.delta
                     + f"\nThought: {t}"
