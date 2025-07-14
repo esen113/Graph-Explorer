@@ -50,14 +50,17 @@ Past-failures: {json.dumps(past, ensure_ascii=False)}
 Milestone: {stage.milestone}
 Preferred-relations-this-stage: {rels}
 
-Please output **EXACTLY 4 JSON objects**.  
-For each object, modify **at least TWO** of these fields: `keyword`, `rel`, `reverse`, `k`.  
-Do **NOT** repeat any (keyword, rel, reverse) triple that already appears in *Past-failures*.
+Please output **EXACTLY 4 JSON objects** – one per branch.
+Each object must contain **ONE executable Action JSON** (RetrieveNode / Hop / NodeFeature / Finish).
+After that Action add a key "_latest_obs" with the Observation text you expect
+to see right after executing the Action.
 
 Strict format:
 [
-  {{"keyword":"...","rel":"...","reverse":false,"k":1}},
-  ...
+  {{"name":"...","args":{{...}}, "_latest_obs":"..."}},
+  {{"name":"...","args":{{...}}, "_latest_obs":"..."}},
+  {{"name":"...","args":{{...}}, "_latest_obs":"..."}},
+  {{"name":"...","args":{{...}}, "_latest_obs":"..."}}
 ]
 """.lstrip()
     if _workflow_block:
@@ -65,11 +68,10 @@ Strict format:
     return base_prompt
 
 def apply_spec(state: dict, spec: dict):
-    """
-    将 branch_spec 写入 state：
-    1. keyword ⇒ 直接替换或 append 到待执行动作队列
-    2. rel、reverse、k ⇒ 写入 last_action 原型
-    """
+    """Apply legacy branch spec to state."""
+    # 新格式已是 Action JSON，则兼容性跳过
+    if "name" in spec:
+        return
     # 1) 立即安排一次 Retrieve
     state["last_action"] = {
         "name": "RetrieveNode",

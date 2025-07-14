@@ -84,9 +84,8 @@ class StageManager:
         if cur.branch_budget[node] == 0 and not cur.spawned:
             new_br = self._spawn_branches(cur)
             for b in new_br:
-                if b not in cur.active_branches:
-                    cur.active_branches.append(b)
-                    cur.branch_budget[b] = self.agent.stage_budget
+                cur.active_branches.append(b)
+                cur.branch_budget.setdefault(b, self.agent.stage_budget - 1)
             # 标记旧链头已耗尽
             cur.branch_budget[node] = self.EXHAUSTED
             cur.spawned = True
@@ -157,7 +156,7 @@ class StageManager:
                     f"=== BRANCH PROMPT ===\n{prompt}\n=== RESPONSE ===\n{raw}"
                 )
 
-            specs = raw if isinstance(raw, dict) else safe_json_loads(raw)
+            specs = safe_json_loads(raw)
         except Exception as e:
             self.agent._log("stage", f"branch_gen_fail: {e}")
             return [stage.ventry_node]
@@ -170,17 +169,38 @@ class StageManager:
 
         branches = []
         for spec in specs[:n]:
-            tri = (spec["keyword"], spec["rel"], spec["reverse"])
-            if tri in stage.past_fail_specs:
-                continue
-            stage.past_fail_specs.add(tri)
-
             new_state = deepcopy(stage.ventry_node.state)
-            apply_spec(new_state, spec)
-            node = SearchNode(
-                new_state, delta="", depth=stage.ventry_node.depth,
-                parent=stage.ventry_node, backbone_log=stage.static_backbone
-            )
+            if "name" in spec and hasattr(self.agent, "_exec_single"):
+                ob_text, done, ans, _, _ = self.agent._exec_single(spec, new_state)
+                delta = (
+                    f'Action: {json.dumps(spec,ensure_ascii=False)}\n'
+                    f'Observation: {ob_text}'
+                )
+                node = SearchNode(
+                    new_state,
+                    delta=delta,
+                    depth=stage.ventry_node.depth,
+                    parent=stage.ventry_node,
+                    backbone_log=stage.static_backbone,
+                )
+                node.last_action = spec
+                node.finished = done
+                node.answer = ans
+                stage.branch_budget[node] = self.agent.stage_budget - 1
+            else:
+                tri = (spec["keyword"], spec["rel"], spec["reverse"])
+                if tri in stage.past_fail_specs:
+                    continue
+                stage.past_fail_specs.add(tri)
+                apply_spec(new_state, spec)
+                node = SearchNode(
+                    new_state,
+                    delta="",
+                    depth=stage.ventry_node.depth,
+                    parent=stage.ventry_node,
+                    backbone_log=stage.static_backbone,
+                )
+                stage.branch_budget[node] = self.agent.stage_budget
             branches.append(node)
 
         return branches or [stage.ventry_node]
