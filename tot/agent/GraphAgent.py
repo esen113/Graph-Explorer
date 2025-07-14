@@ -413,10 +413,10 @@ class GraphAgent:
                 remaining if remaining > 0 else StageManager.EXHAUSTED
             )
 
-        # 主链切换完，追加并裁剪 backbone_log
+        # 主链切换完，追加并裁剪 dynamic_log
         cur_node = stage.active_branches[stage.branch_idx]
-        stage.backbone_log = (
-            stage.backbone_log + cur_node.scratchpad[-MAX_BACKBONE_CHARS:]
+        stage.dynamic_log = (
+            stage.dynamic_log + cur_node.scratchpad[-MAX_BACKBONE_CHARS:]
         )[-MAX_BACKBONE_CHARS:]
 
         # 只在“继承了正预算”时才做断言
@@ -509,12 +509,14 @@ class GraphAgent:
     def _prompt(
         self, scratch: str, phase: str, st=None, *, append_sys_hint: bool = True
     ) -> str:
-        bk = self.stage_mgr.stack[-1].backbone_log
-        if scratch.startswith(bk):
-            delta = scratch[len(bk) :]
-        else:  # 回退：不切片，保证 prompt 完整
+        stage = self.stage_mgr.stack[-1]
+        bk_static = stage.static_backbone
+        bk_dyn = stage.dynamic_log
+        if scratch.startswith(bk_dyn):
+            delta = scratch[len(bk_dyn) :]
+        else:
             delta = scratch
-        text = self._render_prompt(bk, delta, phase, st)
+        text = self._render_prompt(bk_static + bk_dyn, delta, phase, st)
         if phase == "thought" and st:
             err = st.get("last_err_code")
             if err in _TIPS_EN:
@@ -1218,12 +1220,13 @@ Reason: hop id not in latest Observation.
                 + f"\n[Reflection] {reason_line}"
                 + f"\nAction: {json_line}\nObservation: {ob2}"
             )
+            stage = self.stage_mgr.stack[-1]
             child = SearchNode(
                 new_st,
                 child_delta,
                 node.depth + 1,
                 node,
-                backbone_log=self.stage_mgr.stack[-1].backbone_log,
+                backbone_log=stage.static_backbone + stage.dynamic_log,
             )
             child.last_action = new_a
             child.finished = dn2
@@ -1365,13 +1368,14 @@ Reason: hop id not in latest Observation.
             except (json.JSONDecodeError, ValueError):
                 parsing_failed = True
                 ob = "parse error: Could not parse your JSON."
+                stage = self.stage_mgr.stack[-1]
                 child = SearchNode(
                     copy.deepcopy(current.state),
                     current.delta
                     + f"\nThought: {t}\nAction: {aline}\nObservation: {ob}",
                     current.depth + 1,
                     current,
-                    backbone_log=self.stage_mgr.stack[-1].backbone_log,
+                    backbone_log=stage.static_backbone + stage.dynamic_log,
                 )
                 child.failed = True
                 current.children.append(child)
@@ -1395,12 +1399,13 @@ Reason: hop id not in latest Observation.
                     + f"\nAction: {json.dumps(aobj, ensure_ascii=False)}"
                     + f"\nObservation: {ob}"
                 )
+                stage = self.stage_mgr.stack[-1]
                 child = SearchNode(
                     new_st,
                     c_delta,
                     current.depth + 1,
                     current,
-                    backbone_log=self.stage_mgr.stack[-1].backbone_log,
+                    backbone_log=stage.static_backbone + stage.dynamic_log,
                 )
                 child.last_action = aobj
                 child.finished = done

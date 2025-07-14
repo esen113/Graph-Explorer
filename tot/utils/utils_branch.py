@@ -30,9 +30,9 @@ else:  # fallback when optional deps missing
 def build_branch_gen_prompt(stage, ctx_chars: int | None = None) -> str:
     """Build prompt for branch generation with optional context length."""
     if ctx_chars is None:
-        ctx_chars = len(stage.backbone_log)
+        ctx_chars = len(stage.static_backbone)
     # 二次截断与主裁剪保持一致
-    backbone_ctx = stage.backbone_log[-ctx_chars:]
+    backbone_ctx = stage.static_backbone[-ctx_chars:]
     past = [{"keyword": k, "rel": r, "reverse": rv}
             for (k, r, rv) in list(stage.past_fail_specs)[-10:]]
     rels = stage.milestone.get("rels", []) if isinstance(stage.milestone, dict) else []
