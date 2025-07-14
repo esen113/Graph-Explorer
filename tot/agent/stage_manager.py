@@ -13,7 +13,7 @@ MAX_BACKBONE_CHARS = 4096  # 裁剪长度，可自由调大/调小
 @dataclass
 class StageInfo:
     k: int
-    milestone: Optional[str]
+    milestone: Optional[dict]
     static_backbone: str
     dynamic_log: str
     ventry_node: SearchNode

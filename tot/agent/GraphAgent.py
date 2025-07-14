@@ -1328,12 +1328,11 @@ Reason: hop id not in latest Observation.
         self.root = root
 
         # ---------- Stage-0 ----------
-        first_milestone = (
-            self.detector.next_milestone()
-            if self.detector and self.detector.enabled
-            else None
-        )
-        self.stage_mgr.start_stage(root, milestone=first_milestone)
+        if self.detector and self.detector.enabled:
+            first_info = self.detector.next_milestone()
+        else:
+            first_info = None
+        self.stage_mgr.start_stage(root, milestone=first_info)
 
         current = root
         step = 0
@@ -1455,7 +1454,7 @@ Reason: hop id not in latest Observation.
 
                 prev_stage.static_backbone = (
                     prev_stage.static_backbone + child.delta
-                )[-MAX_BACKBONE_CHARS or None:]
+                )[-MAX_BACKBONE_CHARS:]
 
                 self._log(
                     "backbone",
@@ -1470,9 +1469,10 @@ Reason: hop id not in latest Observation.
                 )
 
                 # 2) 开启下一 stage
-                self.stage_mgr.start_stage(
-                    child, milestone=self.detector.next_milestone()
-                )
+                milestone_info = None
+                if self.detector and self.detector.enabled:
+                    milestone_info = self.detector.next_milestone()
+                self.stage_mgr.start_stage(child, milestone=milestone_info)
                 current = child
                 continue
 
@@ -1490,7 +1490,7 @@ Reason: hop id not in latest Observation.
 
                 last_stage.static_backbone = (
                     last_stage.static_backbone + child.delta
-                )[-MAX_BACKBONE_CHARS or None:]
+                )[-MAX_BACKBONE_CHARS:]
 
                 self._log(
                     "backbone",
