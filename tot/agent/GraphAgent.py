@@ -1441,7 +1441,20 @@ Reason: hop id not in latest Observation.
                 and self.detector.enabled
                 and self.detector.reached_milestone(child.state)
             ):
-                # 立即压栈开启下一 stage，并让 current 指向新 ventry
+                # 1) 缓存当前 stage 索引，防止后续 push 挤移
+                stage_idx = len(self.stage_mgr.stack) - 1
+                prev_stage = self.stage_mgr.stack[stage_idx]
+
+                # 把这一步 delta 认定为主干 → 归入上一 stage 的 static_backbone
+                prev_stage.static_backbone = (
+                    prev_stage.static_backbone + child.delta
+                )[-MAX_BACKBONE_CHARS:]
+                self._log(
+                    "Backbone",
+                    f"static_backbone[-1000:]\n{prev_stage.static_backbone[-1000:]}"
+                )
+
+                # 2) 开启下一 stage
                 self.stage_mgr.start_stage(
                     child, milestone=self.detector.next_milestone()
                 )
@@ -1449,6 +1462,17 @@ Reason: hop id not in latest Observation.
                 continue
 
             if done:
+                # 1) 把最后一步 delta 也写入主干
+                last_stage = self.stage_mgr.stack[-1]
+                last_stage.static_backbone = (
+                    last_stage.static_backbone + child.delta
+                )[-MAX_BACKBONE_CHARS:]
+                self._log(
+                    "Backbone",
+                    f"static_backbone[-1000:]\n{last_stage.static_backbone[-1000:]}"
+                )
+
+                # 2) 标记完成
                 self.finished = True
                 self.answer = an
                 self.best_path = child.scratchpad
