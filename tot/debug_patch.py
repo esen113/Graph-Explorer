@@ -99,3 +99,45 @@ if os.getenv("TOT_BRANCH_DEBUG"):
         _install()
     except Exception as e:  # pragma: no cover - safeguard
         print("[branch-debug] patch failed:", e)
+
+# -------- extra verbose patch --------
+def _install_verbose():
+    from tot.agent.stage_manager import StageManager
+
+    # a. 在 _refresh_backbone 里打印写入长度
+    orig_refresh = StageManager._refresh_backbone
+
+    def _wrap_refresh(self, stage, *a, **kw):
+        before = len(stage.static_backbone)
+        orig_refresh(self, stage, *a, **kw)
+        after = len(stage.static_backbone)
+        print(f"[backbone] stage{stage.k} refresh \u0394={after-before} -> {after}")
+
+    StageManager._refresh_backbone = _wrap_refresh
+
+    # b. 在 start_stage 打印切换及里程碑
+    orig_start = StageManager.start_stage
+
+    def _wrap_start(self, ventry, milestone=None, *a, **kw):
+        print(
+            f"[stage] >>> enter stage{len(self.stack)} (milestone={milestone}) "
+            f"prev_backbone_len={len(self.stack[-1].static_backbone) if self.stack else 0}"
+        )
+        return orig_start(self, ventry, milestone=milestone, *a, **kw)
+
+    StageManager.start_stage = _wrap_start
+
+    # c. 在 _spawn_branches 打印触发时机
+    orig_spawn = StageManager._spawn_branches
+
+    def _wrap_spawn(self, stage, *a, **kw):
+        print(
+            f"[spawn] try@stage{stage.k} backbone={len(stage.static_backbone)} "
+            f"delta={len(getattr(stage, 'delta', ''))}"
+        )
+        return orig_spawn(self, stage, *a, **kw)
+
+    StageManager._spawn_branches = _wrap_spawn
+
+_install_verbose()
+
