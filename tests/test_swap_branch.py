@@ -16,7 +16,7 @@ def test_swap_branch_exhausted_ventry():
     ga._log = lambda *a, **k: None
 
     ventry = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
-    stage = StageInfo(k=0, milestone=None, backbone_log="", ventry_node=ventry, active_branches=[ventry])
+    stage = StageInfo(k=0, milestone=None, static_backbone="", dynamic_log="", ventry_node=ventry, active_branches=[ventry])
     stage.branch_budget[ventry] = StageManager.EXHAUSTED
     stage.branch_idx = 0
 

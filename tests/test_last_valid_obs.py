@@ -110,7 +110,7 @@ def test_cache_and_reflection_prompt(agent):
     )
     assert st["last_valid_obs"].startswith("Hop results")
     node = GA.SearchNode(st, "", 1, None, backbone_log="")
-    agent.stage_mgr.stack = [types.SimpleNamespace(backbone_log="")]
+    agent.stage_mgr.stack = [types.SimpleNamespace(static_backbone="", dynamic_log="")]
     agent.agent_prompt = types.SimpleNamespace(
         format_prompt=lambda **kw: types.SimpleNamespace(
             to_messages=lambda: [

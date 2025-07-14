@@ -14,7 +14,8 @@ MAX_BACKBONE_CHARS = 4096  # 裁剪长度，可自由调大/调小
 class StageInfo:
     k: int
     milestone: Optional[str]
-    backbone_log: str
+    static_backbone: str
+    dynamic_log: str
     ventry_node: SearchNode
     active_branches: List[SearchNode]
     branch_budget: dict = field(default_factory=dict)
@@ -33,20 +34,19 @@ class StageManager:
         self.stack: list[StageInfo] = []
 
     def _refresh_backbone(self, stage: StageInfo):
-        """
-        把 **当前活跃分支节点** 的 scratchpad 追加到 backbone_log，
-        再整体裁剪到最后 MAX_BACKBONE_CHARS 字符。
-        这样可以在同一 stage 切换分支时保留之前上下文，而不会无限膨胀。
-        """
+        """Refresh dynamic log with current active branch scratchpad."""
         node = stage.active_branches[stage.branch_idx]
-        stage.backbone_log = (
-            stage.backbone_log + node.scratchpad[-MAX_BACKBONE_CHARS:]
+        stage.dynamic_log = (
+            stage.dynamic_log + node.scratchpad[-MAX_BACKBONE_CHARS:]
         )[-MAX_BACKBONE_CHARS:]
 
     # ---------- 生命周期 ----------
     def start_stage(self, ventry: SearchNode, milestone):
         k = len(self.stack)
-        prev_ctx = self.stack[-1].backbone_log if self.stack else ""
+        if self.stack:
+            prev_ctx = self.stack[-1].static_backbone
+        else:
+            prev_ctx = ""
         merged_ctx = (
             prev_ctx + ventry.scratchpad[-MAX_BACKBONE_CHARS:]
         )[-MAX_BACKBONE_CHARS:]
@@ -58,7 +58,8 @@ class StageManager:
         info = StageInfo(
             k=k,
             milestone=milestone,
-            backbone_log=merged_ctx,
+            static_backbone=merged_ctx,
+            dynamic_log="",
             ventry_node=ventry,
             active_branches=[ventry],
             stage_hint=hint,
@@ -178,7 +179,7 @@ class StageManager:
             apply_spec(new_state, spec)
             node = SearchNode(
                 new_state, delta="", depth=stage.ventry_node.depth,
-                parent=stage.ventry_node, backbone_log=stage.backbone_log
+                parent=stage.ventry_node, backbone_log=stage.static_backbone
             )
             branches.append(node)
 
