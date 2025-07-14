@@ -1447,7 +1447,7 @@ Reason: hop id not in latest Observation.
 
                 # --- ① 追加到上一 stage 主干之前，先做 DEBUG ---
                 self._log(
-                    "Backbone-DEBUG",
+                    "backbone",
                     f"[before] id={id(prev_stage)} "
                     f"len(bk)={len(prev_stage.static_backbone)} "
                     f"len(delta)={len(child.delta)}",
@@ -1455,10 +1455,10 @@ Reason: hop id not in latest Observation.
 
                 prev_stage.static_backbone = (
                     prev_stage.static_backbone + child.delta
-                )[-MAX_BACKBONE_CHARS:]
+                )[-MAX_BACKBONE_CHARS or None:]
 
                 self._log(
-                    "Backbone-DEBUG",
+                    "backbone",
                     f"[after ] id={id(prev_stage)} "
                     f"len(bk)={len(prev_stage.static_backbone)} "
                     f"sample={repr(prev_stage.static_backbone[:120])}",
@@ -1482,7 +1482,7 @@ Reason: hop id not in latest Observation.
                 last_stage = self.stage_mgr.stack[stage_idx]
 
                 self._log(
-                    "Backbone-DEBUG",
+                    "backbone",
                     f"[before] id={id(last_stage)} "
                     f"len(bk)={len(last_stage.static_backbone)} "
                     f"len(delta)={len(child.delta)}",
@@ -1490,10 +1490,10 @@ Reason: hop id not in latest Observation.
 
                 last_stage.static_backbone = (
                     last_stage.static_backbone + child.delta
-                )[-MAX_BACKBONE_CHARS:]
+                )[-MAX_BACKBONE_CHARS or None:]
 
                 self._log(
-                    "Backbone-DEBUG",
+                    "backbone",
                     f"[after ] id={id(last_stage)} "
                     f"len(bk)={len(last_stage.static_backbone)} "
                     f"sample={repr(last_stage.static_backbone[:120])}",
