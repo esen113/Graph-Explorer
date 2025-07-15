@@ -8,7 +8,7 @@ class DummyAgent:
     stage_budget = 6
 
     def _exec_single(self, act, st):
-        return "OK", False, "", 0, False
+        return "OK", False, "", 0, False, []
 
     def _call_llm(self, prompt, phase="branch"):
         return [{"name": "Finish", "args": {}}]
