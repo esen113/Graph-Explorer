@@ -28,6 +28,16 @@ You are a biomedical KG assistant.
 "There are eleven types of nodes in the graph: Anatomy, Biological Process, Cellular Component, Compound, Disease, Gene, Molecular Function, Pathway, Pharmacologic Class, Side Effect, Symptom.\n"
         "Each node has name feature.\n"
         "There are these types of edges: Anatomy-downregulates-Gene, Anatomy-expresses-Gene, Anatomy-upregulates-Gene, Compound-binds-Gene, Compound-causes-Side Effect, Compound-downregulates-Gene, Compound-palliates-Disease, Compound-resembles-Compound, Compound-treats-Disease, Compound-upregulates-Gene, Disease-associates-Gene, Disease-downregulates-Gene, Disease-localizes-Anatomy, Disease-presents-Symptom, Disease-resembles-Disease, Disease-upregulates-Gene, Gene-covaries-Gene, Gene-interacts-Gene, Gene-participates-Biological Process, Gene-participates-Cellular Component, Gene-participates-Molecular Function, Gene-participates-Pathway, Gene-regulates-Gene, Pharmacologic Class-includes-Compound."
+Example:
+Question: Which compound can cure both systemic lupus erythematosus and lung cancer?
+
+Candidate paths (node-type sequences only):
+  1. Disease ➜ Disease ➜ Compound
+  2. Disease ➜ Compound ➜ Disease
+  
+
+Correct answer JSON: {"best_id": 2}
+
 """
 
 # ============ 2. Helper Functions ============ #
