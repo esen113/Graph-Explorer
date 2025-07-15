@@ -95,17 +95,17 @@ def agent():
 def test_cache_and_reflection_prompt(agent):
     st = copy.deepcopy(agent.root_state_tpl)
     # first retrieve success
-    obs1, _, _, _, _ = agent._exec_single(
+    obs1, _, _, _, _, _ = agent._exec_single(
         {"name": "RetrieveNode", "args": {"keyword": "disease1"}}, st
     )
     assert st["last_valid_obs"].startswith("Candidates:")
     # hop success updates the cache
-    obs2, _, _, _, _ = agent._exec_single(
+    obs2, _, _, _, _, _ = agent._exec_single(
         {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
     )
     assert st["last_valid_obs"].startswith("Hop results")
     # failing retrieve keeps last_valid_obs
-    obs3, _, _, _, _ = agent._exec_single(
+    obs3, _, _, _, _, _ = agent._exec_single(
         {"name": "RetrieveNode", "args": {"keyword": "none"}}, st
     )
     assert st["last_valid_obs"].startswith("Hop results")

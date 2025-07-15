@@ -97,15 +97,15 @@ def agent():
 
 def test_old_id_rejected_after_hop(agent):
     st = copy.deepcopy(agent.root_state_tpl)
-    ob, dn, an, _, _ = agent._exec_single(
+    ob, dn, an, _, _, _ = agent._exec_single(
         {"name": "RetrieveNode", "args": {"keyword": "disease1"}}, st
     )
     assert st["latest_ids"] == {"D1"}
-    ob, dn, an, _, _ = agent._exec_single(
+    ob, dn, an, _, _, _ = agent._exec_single(
         {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
     )
     assert st["latest_ids"] == {"S1"}
-    ob, dn, an, _, _ = agent._exec_single(
+    ob, dn, an, _, _, _ = agent._exec_single(
         {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
     )
     assert st["last_err_code"] == "id_not_latest"
@@ -123,7 +123,7 @@ def test_retrieve_miss_clears_latest(agent):
     # failed retrieve should clear latest_ids
     agent._exec_single({"name": "RetrieveNode", "args": {"keyword": "none"}}, st)
     assert st["latest_ids"] == set()
-    ob, dn, an, _, _ = agent._exec_single(
+    ob, dn, an, _, _, _ = agent._exec_single(
         {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
     )
     assert st["last_err_code"] == "id_not_latest"
