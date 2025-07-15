@@ -109,9 +109,14 @@ def _install_verbose():
 
     def _wrap_refresh(self, stage, *a, **kw):
         before = len(stage.static_backbone)
-        orig_refresh(self, stage, *a, **kw)
+        print(
+            f"[refresh] stage{stage.k} before={before} "
+            f"delta={len(getattr(stage, 'delta', ''))}"
+        )
+        res = orig_refresh(self, stage, *a, **kw)
         after = len(stage.static_backbone)
-        print(f"[backbone] stage{stage.k} refresh \u0394={after-before} -> {after}")
+        print(f"[refresh] stage{stage.k} after ={after}")
+        return res
 
     StageManager._refresh_backbone = _wrap_refresh
 
@@ -119,10 +124,7 @@ def _install_verbose():
     orig_start = StageManager.start_stage
 
     def _wrap_start(self, ventry, milestone=None, *a, **kw):
-        print(
-            f"[stage] >>> enter stage{len(self.stack)} (milestone={milestone}) "
-            f"prev_backbone_len={len(self.stack[-1].static_backbone) if self.stack else 0}"
-        )
+        print(f"[stage] >>> enter stage{len(self.stack)} (milestone={milestone})")
         return orig_start(self, ventry, milestone=milestone, *a, **kw)
 
     StageManager.start_stage = _wrap_start
@@ -131,10 +133,7 @@ def _install_verbose():
     orig_spawn = StageManager._spawn_branches
 
     def _wrap_spawn(self, stage, *a, **kw):
-        print(
-            f"[spawn] try@stage{stage.k} backbone={len(stage.static_backbone)} "
-            f"delta={len(getattr(stage, 'delta', ''))}"
-        )
+        print(f"[spawn ] try stage{stage.k} backbone_len={len(stage.static_backbone)}")
         return orig_spawn(self, stage, *a, **kw)
 
     StageManager._spawn_branches = _wrap_spawn
