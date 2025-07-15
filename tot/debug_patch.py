@@ -89,7 +89,8 @@ def _install_prompt_dump():
     def _wrap_build(stage, *a, **kw):
         prompt = _orig_build(stage, *a, **kw)
         if os.getenv("TOT_BRANCH_DEBUG"):
-            _dump(stage._manager, stage, prompt, note="via build()")
+            # Stage 不一定带 _manager，用 getattr 兜底
+            _dump(getattr(stage, "manager", None), stage, prompt, note="via build()")
         return prompt
     _bmod.build_branch_gen_prompt = _wrap_build
 
