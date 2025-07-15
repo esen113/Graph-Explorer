@@ -142,7 +142,7 @@ def _install_refresh_probe():
 
 
 def _install_delta_probe():
-    from tot.agent.graph_agent import GraphAgent
+    from tot.agent.GraphAgent import GraphAgent
     orig_swap = GraphAgent._swap_branch
     @wraps(orig_swap)
     def _wrap_swap(self, stage, old, new):
