@@ -41,6 +41,7 @@ def build_branch_gen_prompt(stage, ctx_chars: int | None = None) -> str:
 System: You are a *branch generator*.
 
 ===== Context (main chain) =====
+main chain:
 {backbone_ctx}
 
 Stage-hint:
