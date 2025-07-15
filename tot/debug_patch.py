@@ -138,5 +138,47 @@ def _install_verbose():
 
     StageManager._spawn_branches = _wrap_spawn
 
-_install_verbose()
+# _install_verbose()
+
+# -------- call order probe patch --------
+def _install_call_order_probe():
+    """Print call order for key StageManager methods."""
+    from tot.agent.stage_manager import StageManager
+
+    # ---------- _refresh_backbone ----------
+    orig_refresh = StageManager._refresh_backbone
+
+    def _wrap_refresh(self, stage, *a, **kw):
+        print(
+            f"[probe][refresh] stage{stage.k} delta_len={len(getattr(stage, 'delta', ''))}"
+            f"  back_before={len(stage.static_backbone)}"
+        )
+        res = orig_refresh(self, stage, *a, **kw)
+        print(f"[probe][refresh] stage{stage.k} back_after={len(stage.static_backbone)}")
+        return res
+
+    StageManager._refresh_backbone = _wrap_refresh
+
+    # ---------- _spawn_branches ----------
+    orig_spawn = StageManager._spawn_branches
+
+    def _wrap_spawn(self, stage, *a, **kw):
+        print(
+            f"[probe][spawn ] try stage{stage.k}  backbone_len={len(stage.static_backbone)}"
+        )
+        return orig_spawn(self, stage, *a, **kw)
+
+    StageManager._spawn_branches = _wrap_spawn
+
+    # ---------- start_stage ----------
+    orig_start = StageManager.start_stage
+
+    def _wrap_start(self, ventry, milestone=None, *a, **kw):
+        print(f"[probe][stage ] >>> enter stage{len(self.stack)} (milestone={milestone})")
+        return orig_start(self, ventry, milestone=milestone, *a, **kw)
+
+    StageManager.start_stage = _wrap_start
+
+
+_install_call_order_probe()
 
