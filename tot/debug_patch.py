@@ -99,7 +99,7 @@ def _install_prompt_dump():
     @wraps(orig_spawn)
     def _wrap_spawn(self, stage, *a, **kw):
         if os.getenv("TOT_BRANCH_DEBUG"):
-            prompt = _wrap_build(stage, *a, **kw)  # 用 wrap 后的 build，可确保 probe 已收集
+            prompt = _wrap_build(stage)  # 用 wrap 后的 build，可确保 probe 已收集
             _dump(self, stage, prompt, note="via spawn()")
         return orig_spawn(self, stage, *a, **kw)
     StageManager._spawn_branches = _wrap_spawn
