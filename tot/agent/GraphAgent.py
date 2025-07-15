@@ -431,6 +431,10 @@ class GraphAgent:
             snap.append(f"{mark}{i}:id={id(br)} bud={bud}")
         self._log("branch", "idx/budget snapshot => " + " | ".join(snap))
 
+        # Refresh backbone after branch swap so StageDetector can trigger
+        if getattr(self, "stage_mgr", None):
+            self.stage_mgr._refresh_backbone(stage)
+
     # ---------------- Prompt构造 ----------------
     def _render_prompt(
         self,
@@ -839,7 +843,7 @@ class GraphAgent:
             obs_text = self._error(err, fn, st)
             st["last_err_code"] = err
             self._log("action", f"step={self._step_no} {fn} ERROR {err}")
-            return (obs_text, False, None, 0, False)
+            return (obs_text, False, None, 0, False, [])
 
         if fn == "RetrieveNode":
             kw = args_local.get("keyword", "").strip()
@@ -848,12 +852,12 @@ class GraphAgent:
             if kw.lower() in self._nodetype_keywords:
                 obs_text = self._error("nodetype_keyword")
                 st["last_err_code"] = "nodetype_keyword"
-                return (obs_text, False, None, 0, False)
+                return (obs_text, False, None, 0, False, [])
             # ----------------------------------------------------------------------
             if kw in self.used_keywords_global:
                 obs_text = "ERROR: repeated keyword"
                 st["last_err_code"] = "repeated_keyword"
-                return (obs_text, False, None, 0, False)
+                return (obs_text, False, None, 0, False, [])
             self.used_keywords_global.add(kw)
 
             pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
@@ -861,7 +865,7 @@ class GraphAgent:
                 st["latest_ids"] = set()
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
-                return (obs_text, False, None, 0, False)
+                return (obs_text, False, None, 0, False, [])
 
             nodes = []
             relu, featu = set(), set()
@@ -914,6 +918,7 @@ class GraphAgent:
                     "action",
                     f'step={self._step_no} Retrieve "{kw}" +{len(newly_added_ids)} nodes',
                 )
+            new_types = []
             if self.detector and self.detector.enabled and progress:
                 new_types = [
                     self.g_evidence.get(nid, {}).get(
@@ -922,8 +927,7 @@ class GraphAgent:
                     )
                     for nid in newly_added_ids
                 ]
-                self.detector.feed_types(new_types)
-            return (obs_text, False, None, len(pairs), progress)
+            return (obs_text, False, None, len(pairs), progress, new_types)
 
         if fn == "Hop":
             rel = args_local.get("rel", "")
@@ -1047,7 +1051,7 @@ class GraphAgent:
                 else:
                     st["last_err_code"] = "all_src_failed"
                 st["latest_ids"] = set()
-                return (obs_text, False, None, 0, False)
+                return (obs_text, False, None, 0, False, [])
             # ---------- NEW END ----------
 
             if union_results:
@@ -1099,6 +1103,7 @@ class GraphAgent:
                     "action",
                     f"step={self._step_no} Hop {rel} rev={rev} +{len(union_results)} nodes",
                 )
+            new_types = []
             if self.detector and self.detector.enabled and progress:
                 new_types = [
                     self.g_evidence.get(nid, {}).get(
@@ -1107,8 +1112,7 @@ class GraphAgent:
                     )
                     for nid in newly_added_ids
                 ]
-                self.detector.feed_types(new_types)
-            return (obs_text, False, None, len(union_results), progress)
+            return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":
             tid = args_local.get("id", "")
@@ -1117,20 +1121,20 @@ class GraphAgent:
             if val is None:
                 obs_text = "value_missing: The requested feature is missing."
                 st["last_err_code"] = "value_missing"
-                return (obs_text, False, None, 0, False)
+                return (obs_text, False, None, 0, False, [])
             obs_text = f"{attr}: {val}"
             st.pop("last_err_code", None)
-            return (obs_text, False, None, 0, False)
+            return (obs_text, False, None, 0, False, [])
 
         if fn == "Finish":
             obs_text = f"Finish: {args_local.get('final answer','')}"
             st.pop("last_err_code", None)
             st["last_action"] = action
-            return (obs_text, True, args_local.get("final answer", ""), 0, False)
+            return (obs_text, True, args_local.get("final answer", ""), 0, False, [])
 
         obs_text = "ERROR: unknown_fn"
         st["last_err_code"] = "unknown_fn"
-        return (obs_text, False, None, 0, False)
+        return (obs_text, False, None, 0, False, [])
 
     # ---------------- stuck + reflection ----------------
     def _stuck_detector(self, *_, **__):
@@ -1214,7 +1218,7 @@ Reason: hop id not in latest Observation.
                 continue
 
             new_st = copy.deepcopy(node.state)
-            ob2, dn2, an2, _, progress = self._exec_single(new_a, new_st)
+            ob2, dn2, an2, _, progress, _ = self._exec_single(new_a, new_st)
             child_delta = (
                 node.delta
                 + f"\n[Reflection] {reason_line}"
@@ -1329,7 +1333,7 @@ Reason: hop id not in latest Observation.
 
         # ---------- Stage-0 ----------
         if self.detector and self.detector.enabled:
-            first_info = self.detector.next_milestone()
+            first_info = self.detector.current()
         else:
             first_info = None
         self.stage_mgr.start_stage(root, milestone=first_info)
@@ -1390,7 +1394,7 @@ Reason: hop id not in latest Observation.
 
             if not parsing_failed:
                 new_st = copy.deepcopy(current.state)
-                ob, done, an, newc, progress = self._exec_single(aobj, new_st)
+                ob, done, an, newc, progress, new_types = self._exec_single(aobj, new_st)
                 self._log("observation", ob)
                 # ---- NEW ★ snapshot static_backbone after O-tuple ----
                 try:
@@ -1426,6 +1430,11 @@ Reason: hop id not in latest Observation.
                 stage = self.stage_mgr.stack[-1]
                 if not child.failed:
                     self._swap_branch(stage, current, child)
+                    if new_types and self.detector and self.detector.enabled:
+                        self.detector.feed_types(new_types)
+                        self.stage_mgr.stack[-1].stage_hint = (
+                            self.detector.hint() or ""
+                        ).strip()
                 # create child
             else:
                 done = False
@@ -1433,48 +1442,6 @@ Reason: hop id not in latest Observation.
                 progress_val = False
 
             current.children.append(child)
-
-            # ---- ⓵ 里程碑检测【提前】----
-            if (
-                self.detector
-                and self.detector.enabled
-                and self.detector.reached_milestone(child.state)
-            ):
-                # 1) 缓存当前 stage 索引，防止后续 push 挤移
-                stage_idx = len(self.stage_mgr.stack) - 1
-                prev_stage = self.stage_mgr.stack[stage_idx]
-
-                # --- ① 追加到上一 stage 主干之前，先做 DEBUG ---
-                self._log(
-                    "backbone",
-                    f"[before] id={id(prev_stage)} "
-                    f"len(bk)={len(prev_stage.static_backbone)} "
-                    f"len(delta)={len(child.delta)}",
-                )
-
-                prev_stage.static_backbone = (
-                    prev_stage.static_backbone + child.delta
-                )[-MAX_BACKBONE_CHARS:]
-
-                self._log(
-                    "backbone",
-                    f"[after ] id={id(prev_stage)} "
-                    f"len(bk)={len(prev_stage.static_backbone)} "
-                    f"sample={repr(prev_stage.static_backbone[:120])}",
-                )
-
-                self._log(
-                    "Backbone",
-                    f"static_backbone[-1000:]\n{prev_stage.static_backbone[-1000:]}"
-                )
-
-                # 2) 开启下一 stage
-                milestone_info = None
-                if self.detector and self.detector.enabled:
-                    milestone_info = self.detector.next_milestone()
-                self.stage_mgr.start_stage(child, milestone=milestone_info)
-                current = child
-                continue
 
             if done:
                 # --- ② Finish 也要追加并 DEBUG ---

@@ -34,14 +34,27 @@ class StageManager:
         self.stack: list[StageInfo] = []
 
     def _refresh_backbone(self, stage: StageInfo):
-        """Refresh dynamic log with current active branch scratchpad."""
+        """Refresh dynamic log and auto switch stage via StageDetector."""
         node = stage.active_branches[stage.branch_idx]
         stage.dynamic_log = (
             stage.dynamic_log + node.scratchpad[-MAX_BACKBONE_CHARS:]
         )[-MAX_BACKBONE_CHARS:]
 
+        # ----- NEW: auto stage switch, fully driven by StageDetector -----
+        det = getattr(self.agent, "detector", None)
+        if det and det.enabled and det.reached_milestone(node.state):
+            # advance detector before starting the new stage
+            nxt_type = det.next_milestone()
+            if nxt_type:
+                det.feed_types([nxt_type])
+            nxt = det.current()
+            if not self.stack or self.stack[-1].milestone.get("idx") != nxt["idx"]:
+                self.agent._log("stage", f"auto_switch \u2192 idx={nxt['idx']} {nxt['nxt']}")
+                self.start_stage(node, milestone=nxt)
+
     # ---------- 生命周期 ----------
-    def start_stage(self, ventry: SearchNode, milestone):
+    def start_stage(self, ventry: SearchNode, milestone: dict | None):
+        milestone = milestone or {"idx": -1, "cur": "ENT"}
         k = len(self.stack)
         if self.stack:
             prev_ctx = self.stack[-1].static_backbone
