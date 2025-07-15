@@ -1,5 +1,8 @@
 from typing import List, Tuple, Deque, Callable, Any
-from collections import deque
+from collections import defaultdict, deque
+
+Milestone = Tuple[str, int]      # ('Disease', 1) / ('Disease', 2)
+HaveType = Deque[Milestone]
 
 
 def _compress_triples(triples: List[Tuple[str, str, str]]) -> List[Tuple[str, str, List[str]]]:
@@ -56,22 +59,39 @@ class StageDetector:
             segments = _compress_triples(segments)  # type: ignore[arg-type]
 
         self.segments: List[Tuple[str, str, List[str]]] = segments
-        self.milestones = [segments[0][0]] + [t for _, t, _ in segments]
+        self.milestones_raw = [segments[0][0]] + [t for _, t, _ in segments]
+
+        counter = defaultdict(int)
+        self.milestones: List[Milestone] = []
+        for tp in self.milestones_raw:
+            counter[tp] += 1
+            self.milestones.append((tp, counter[tp]))
+
         self.rel_list = segments[0][2]
         self.rel = self.rel_list[0] if self.rel_list else ""
         self.enabled = True
-        self._log("stage", f"init milestones={self.milestones}")
+        self._log("stage", f"init milestones={self.milestones_raw}")
         self.agent = None   # 由 GraphAgent 构造后手动注入
 
     def reset_runtime(self):
         # \u5165\u53e3\u89c6\u4e3a "-1"\u3002\u53ea\u6709\u771f\u6b63\u68c0\u6d4b\u5230\u7b2c\u4e00\u4e2a\u8282\u70b9\u7c7b\u578b\u65f6\u624d\u4e58\u5230 0\u3002
         self.idx = -1
-        self.have_type: Deque[str] = deque(["ENT"], 32)
+        self.type_counter = defaultdict(int)
+        self.have_type: HaveType = deque([("ENT", 0)], maxlen=32)
 
-    def feed_types(self, new_types: List[str]) -> None:
+    def feed_types(self, new_types: List[str | Milestone]) -> None:
+        """
+        Accept type strings or (type, ordinal) tuples. StageManager only sends
+        raw strings while internal milestone passing uses tuples.
+        """
         for tp in new_types:
-            if tp and tp not in self.have_type:
-                self.have_type.append(tp)
+            if isinstance(tp, tuple):
+                tup = tp
+            else:
+                self.type_counter[tp] += 1
+                tup = (tp, self.type_counter[tp])
+            if tup not in self.have_type:
+                self.have_type.append(tup)
         old = self.idx
         while self.enabled and self.idx + 1 < len(self.milestones):
             nxt = self.milestones[self.idx + 1]
@@ -119,9 +139,17 @@ class StageDetector:
         return None
 
     def reached_milestone(self, state: dict) -> bool:
-        tp_set = {
-            self.agent.g_evidence.get(n, {}).get('type')
-            or self.agent.gfunc.graph_index.get(n, {}).get('features', {}).get('node_type')
-            for n in state.get('retrieved', {})
-        }
-        return self.next_milestone() in tp_set
+        nxt = self.next_milestone()
+        if not nxt:
+            return False
+
+        target_type, target_ord = nxt
+        seen = 0
+        for nid in state.get('retrieved', {}):
+            tp = (
+                self.agent.g_evidence.get(nid, {}).get('type')
+                or self.agent.gfunc.graph_index[nid]['features'].get('node_type')
+            )
+            if tp == target_type:
+                seen += 1
+        return seen >= target_ord

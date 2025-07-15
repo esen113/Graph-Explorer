@@ -13,8 +13,8 @@ class ErrAgent:
     def _exec_single(self, act, st):
         if self.fail_once:
             self.fail_once = False
-            return "ERROR: not_found", False, "", 0, False
-        return "OK", False, "", 0, False
+            return "ERROR: not_found", False, "", 0, False, []
+        return "OK", False, "", 0, False, []
 
     def _call_llm(self, prompt, phase="branch"):
         return [{"name": "RetrieveNode", "args": {"keyword": "disease"}}]
