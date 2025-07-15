@@ -184,7 +184,7 @@ class StageManager:
         for spec in specs[:n]:
             new_state = deepcopy(stage.ventry_node.state)
             if "name" in spec and hasattr(self.agent, "_exec_single"):
-                ob_text, done, ans, _, _ = self.agent._exec_single(spec, new_state)
+                ob_text, done, ans, _, _, _ = self.agent._exec_single(spec, new_state)
                 delta = (
                     f'Action: {json.dumps(spec,ensure_ascii=False)}\n'
                     f'Observation: {ob_text}'
