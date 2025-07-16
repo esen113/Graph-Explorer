@@ -12,8 +12,6 @@ Original file is located at
 run.py —— 执行单线 TOT (with Reflection) 并保存日志
 """
 import os
-if os.getenv("TOT_BRANCH_DEBUG"):
-    import tot.debug_patch  # noqa: F401
 import json
 import argparse
 import logging

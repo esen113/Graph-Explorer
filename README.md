@@ -101,18 +101,3 @@ should trigger a reflection step:
 When any of the above conditions occurs, the agent marks the node as stuck and
 may attempt a self-reflection to get back on track.
 
-## Branch Debugging
-
-Set the ``TOT_BRANCH_DEBUG`` environment variable to ``1`` and import
-``tot.debug_patch`` before importing the rest of the package to dump each
-branch's final prompt and associated probe trace to ``./logs/``.  For example:
-
-```python
-import tot.debug_patch  # install runtime wrappers
-import tot
-
-# ... your code using the library ...
-```
-
-The generated files are named ``branch_prompt_<pid>_<uid>_stage0_0001.json`` and
-contain the full prompt along with ``probe_trace`` entries.
