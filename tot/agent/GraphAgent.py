@@ -792,6 +792,8 @@ class GraphAgent:
         if fn == "Hop":
             # ⚠ LLM 可能输出 int，需要统一转成 str
             src_list_raw = args.get("src", [])
+            if not isinstance(src_list_raw, (list, tuple)):
+                src_list_raw = [src_list_raw]
             src_list = [str(x) for x in src_list_raw]
             args["src"] = src_list
             rel = args.get("rel", "")
