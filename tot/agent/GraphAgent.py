@@ -370,6 +370,13 @@ class GraphAgent:
         """Append a formatted line to debug log."""
         self.debug_log.append(f"{phase.capitalize()}: {content}")
 
+    def _stage_of(self, node):
+        """找到包含 *node* 的 StageInfo。若未找到则抛 RuntimeError。"""
+        for st in reversed(self.stage_mgr.stack):
+            if node in st.branch_budget:
+                return st
+        raise RuntimeError("node not found in any stage")
+
     def _swap_branch(self, stage, old, new):
         """Atomically switch active_branches & branch_budget from old to new."""
         self._log("branch", f"Branch plan picked ← {getattr(new,'last_action',None)}")
@@ -1389,7 +1396,7 @@ Reason: hop id not in latest Observation.
                     current, fail_action, ob, max_ref=self.max_steps
                 )
                 if refc:
-                    stage = self.stage_mgr.stack[-1]
+                    stage = self._stage_of(current)
                     self._swap_branch(stage, current, refc)
                     current = refc
                     continue
@@ -1429,7 +1436,7 @@ Reason: hop id not in latest Observation.
                 child.failed = ob.startswith("ERROR")
                 progress_val = progress
                 # ----- active_branches 维护 -----
-                stage = self.stage_mgr.stack[-1]
+                stage = self._stage_of(current)
                 if not child.failed:
                     self._swap_branch(stage, current, child)
                     if new_types and self.detector and self.detector.enabled:
@@ -1484,7 +1491,7 @@ Reason: hop id not in latest Observation.
                     current, aobj, ob, max_ref=self.max_steps
                 )
                 if refc:
-                    stage = self.stage_mgr.stack[-1]
+                    stage = self._stage_of(current)
                     self._swap_branch(stage, current, refc)
                     current = refc
                     continue
