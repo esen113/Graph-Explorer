@@ -108,8 +108,8 @@ def test_old_id_rejected_after_hop(agent):
     ob, dn, an, _, _, _ = agent._exec_single(
         {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
     )
-    assert st["last_err_code"] == "id_not_latest"
-    assert ob.startswith("ERROR: id_not_latest:")
+    assert st["last_err_code"] == "duplicate_action"
+    assert ob.startswith("ERROR: duplicate_action:")
 
 
 def test_retrieve_miss_clears_latest(agent):
@@ -126,5 +126,5 @@ def test_retrieve_miss_clears_latest(agent):
     ob, dn, an, _, _, _ = agent._exec_single(
         {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
     )
-    assert st["last_err_code"] == "id_not_latest"
-    assert ob.startswith("ERROR: id_not_latest:")
+    assert st["last_err_code"] == "duplicate_action"
+    assert ob.startswith("ERROR: duplicate_action:")

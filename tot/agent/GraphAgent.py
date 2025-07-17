@@ -313,6 +313,8 @@ class GraphAgent:
         self.ban_edges: Set[tuple] = set()
         self.g_evidence: Dict[str, Any] = {}
         self.used_keywords_global: Set[str] = set()
+        # cache executed actions signatures to detect duplicates
+        self.executed_actions: Set[str] = set()
         self.hop_counter = 0
         self.finished = False
         self.answer = ""
@@ -853,6 +855,17 @@ class GraphAgent:
             st["last_err_code"] = err
             self._log("action", f"step={self._step_no} {fn} ERROR {err}")
             return (obs_text, False, None, 0, False, [])
+
+        # duplicate action check: avoid executing same action twice
+        action_signature = f"{fn}:{json.dumps(args_local, sort_keys=True, ensure_ascii=False)}"
+        if action_signature in self.executed_actions:
+            st["last_err_code"] = "duplicate_action"
+            obs_text = (
+                "ERROR: duplicate_action: This action was executed before. Please rethink the next step."
+            )
+            self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
+            return (obs_text, False, None, 0, False, [])
+        self.executed_actions.add(action_signature)
 
         if fn == "RetrieveNode":
             kw = args_local.get("keyword", "").strip()
