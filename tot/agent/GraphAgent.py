@@ -69,6 +69,7 @@ _ERROR_MESSAGES = {
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
     "id_not_latest": "id_not_latest: src must come from the latest Observation.",
+    "duplicate_action": "ERROR: duplicate_action: This action was executed before. Please rethink the next step.",
 }
 
 # ---- Validation helper copy (English) ----
@@ -860,9 +861,7 @@ class GraphAgent:
         action_signature = f"{fn}:{json.dumps(args_local, sort_keys=True, ensure_ascii=False)}"
         if action_signature in self.executed_actions:
             st["last_err_code"] = "duplicate_action"
-            obs_text = (
-                "ERROR: duplicate_action: This action was executed before. Please rethink the next step."
-            )
+            obs_text = self._error("duplicate_action")
             self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
             return (obs_text, False, None, 0, False, [])
         self.executed_actions.add(action_signature)

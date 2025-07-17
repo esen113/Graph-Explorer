@@ -128,3 +128,16 @@ def test_retrieve_miss_clears_latest(agent):
     )
     assert st["last_err_code"] == "duplicate_action"
     assert ob.startswith("ERROR: duplicate_action:")
+
+
+def test_duplicate_retrieve(agent):
+    st = copy.deepcopy(agent.root_state_tpl)
+    agent._exec_single({"name": "RetrieveNode", "args": {"keyword": "disease1"}}, st)
+    agent._exec_single(
+        {"name": "Hop", "args": {"src": ["D1"], "rel": "Disease-presents-Symptom"}}, st
+    )
+    ob, dn, an, _, _, _ = agent._exec_single(
+        {"name": "RetrieveNode", "args": {"keyword": "disease1"}}, st
+    )
+    assert st["last_err_code"] == "duplicate_action"
+    assert ob.startswith("ERROR: duplicate_action:")
