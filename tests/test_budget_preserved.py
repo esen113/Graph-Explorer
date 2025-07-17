@@ -26,9 +26,9 @@ def test_pre_decrement_budget():
     stage = mgr.stack[-1]
     branches = mgr._spawn_branches(stage, n=1)
     br = branches[0]
-    assert stage.branch_budget[br] == 5
+    assert stage.branch_budget[br] == 6
     stage.active_branches.append(br)
     stage.branch_idx = stage.active_branches.index(br)
     mgr.tick()
-    assert stage.branch_budget[br] == 4
+    assert stage.branch_budget[br] == 5
 

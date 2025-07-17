@@ -98,7 +98,8 @@ class StageManager:
             new_br = self._spawn_branches(cur)
             for b in new_br:
                 cur.active_branches.append(b)
-                cur.branch_budget.setdefault(b, self.agent.stage_budget - 1)
+                # 若 spawn 时意外漏写，也给满额
+                cur.branch_budget.setdefault(b, self.agent.stage_budget)
             # 标记旧链头已耗尽
             cur.branch_budget[node] = self.EXHAUSTED
             cur.spawned = True
@@ -203,7 +204,8 @@ class StageManager:
                 node.last_action = spec
                 node.finished = done
                 node.answer = ans
-                stage.branch_budget[node] = self.agent.stage_budget - 1
+                # 新分支一律满额预算，不区分是否已执行 Action
+                stage.branch_budget[node] = self.agent.stage_budget
             else:
                 tri = (spec["keyword"], spec["rel"], spec["reverse"])
                 if tri in stage.past_fail_specs:
