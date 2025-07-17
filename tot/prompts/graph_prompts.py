@@ -107,46 +107,6 @@ Currently you can use **Three** graph functions
 
 # ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
 _raw_biomedical = escape_braces(dedent("""
-{
-Question: What disease located in cranial nerve II can Methimazole treat?
-
-Thought: First retrieve the compound “Methimazole”.
-Action: {"name":"RetrieveNode","args":{"keyword":"Methimazole"}}
-
-Observation:
-Candidates:
-[DB00763] relations=[Compound-treats-Disease, Compound-binds-Gene]
-         features=[name：Methimazole, node_type：Compound]
-
-Thought: now we hava Compound Methimazole node id Hop via “Compound-treats-Disease” to list diseases treated by Methimazole.
-Action: {"name":"Hop","args":{"src":["DB00763"],"rel":"Compound-treats-Disease","k":1,"reverse":false}}
-
-Observation:
-Hop results via rel=Compound-treats-Disease (reverse=False):
-✔ from DB00763 → 2 hits ['D001249', 'D009899']
-Union:
-[D001249] relations=[Disease-localizes-Anatomy]
-         features=[name：Graves' disease, node_type：Disease]
-[D009899] relations=[Disease-localizes-Anatomy]
-         features=[name：Optic neuritis, node_type：Disease]
-
-Thought: Continue hopping from these disease nodes via “Disease-localizes-Anatomy” to see their affected anatomy.
-Action: {"name":"Hop","args":{"src":["D001249","D009899"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":false}}
-
-Observation:
-Hop results via rel=Disease-localizes-Anatomy (reverse=False):
-✔ from D001249 → 1 hit ['A0002369']
-✔ from D009899 → 1 hit ['UBERON:0001780']
-Union:
-[A0002369] relations=[Anatomy-part_of-Anatomy]
-         features=[name：Thyroid gland, node_type：Anatomy]
-[UBERON:0001780] relations=[Anatomy-part_of-Anatomy]
-         features=[name：Cranial nerve II (optic nerve), node_type：Anatomy]
-
-Thought: Only D009899 (Optic neuritis) localizes to cranial nerve II. We can finish.
-Action: {"name":"Finish","args":{"final answer":"Optic neuritis"}}
-}
-
 
 ### Example: find a compound that treats BOTH Disease-A and Disease-B ###
 
@@ -195,6 +155,52 @@ Union:
          features=[name：Montelukast, node_type：Compound]
 Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
 Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
+
+
+### Example: find a disease that located in hippocampus and associated with GATA3###
+Question: What disease located in hippocampus is associated with GATA3?
+
+Thought: First retrieve the gene “GATA3”.
+Action: {"name":"RetrieveNode","args":{"keyword":"GATA3"}}
+
+Observation:
+Candidates:
+[G000111] relations=[Disease-associates-Gene, Gene-interacts-Gene]
+features=[name：GATA3, node_type：Gene]
+
+Thought: Hop reverse on “Disease-associates-Gene” to find diseases associated with GATA3.
+Action: {"name":"Hop","args":{"src":["G000111"],"rel":"Disease-associates-Gene","k":1,"reverse":true}}
+
+Observation:
+Hop results via rel=Disease-associates-Gene (reverse=True):
+✔ to G000111 ← 3 hits ['D900001','D900002','D900003']
+Union:
+[D900001] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
+features=[name：Hippocampal sclerosis, node_type：Disease]
+[D900002] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
+features=[name：Temporal lobe epilepsy, node_type：Disease]
+[D900003] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
+features=[name：Glioblastoma, node_type：Disease]
+
+Thought: Filter these diseases by their anatomical location.
+Action: {"name":"Hop","args":{"src":["D900001","D900002","D900003"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Disease-localizes-Anatomy:
+✔ from D900001 → 1 hit ['A777000']
+✔ from D900002 → 1 hit ['A777001']
+✔ from D900003 → 1 hit ['A777002']
+Union:
+[A777000] relations=[Anatomy-part_of-Anatomy]
+features=[name：Hippocampus, node_type：Anatomy]
+[A777001] relations=[Anatomy-part_of-Anatomy]
+features=[name：Temporal lobe, node_type：Anatomy]
+[A777002] relations=[Anatomy-part_of-Anatomy]
+features=[name：Cerebral cortex, node_type：Anatomy]
+
+Thought: Only D900001 localizes to hippocampus. That is our answer.
+Action: {"name":"Finish","args":{"final answer":"Hippocampal sclerosis"}}
+
 """))
 
 
