@@ -193,8 +193,8 @@ Union:
          features=[name：Prednisone, node_type：Compound]
 [DB00973] relations=[Compound-treats-Disease]
          features=[name：Montelukast, node_type：Compound]
-Thought: Intersect the two compound sets → C002 is common.
-Action: {"name":"Finish","args":{"final answer":"C002"}}
+Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
+Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
 """))
 
 
