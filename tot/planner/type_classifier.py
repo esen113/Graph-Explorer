@@ -26,7 +26,7 @@ NODE_TYPES = [
 
 # ---- similarity-based type classifier (global model) ---------------------
 _SIM_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
-_SIM_THRESHOLD = 0.55  # >= 判为 type
+_SIM_THRESHOLD = 0.7  # >= 判为 type
 
 
 @lru_cache(maxsize=1)
@@ -202,10 +202,7 @@ def classify_keywords(
         best_sim = float(sims[best_idx])
         best_type = NODE_TYPES[best_idx]
         if best_sim >= _SIM_THRESHOLD:
-            if kw_norm in best_type.lower():
-                types_map[kw] = best_type
-            else:
-                entities.append(kw)
+            types_map[kw] = best_type
         else:
             entities.append(kw)
 
