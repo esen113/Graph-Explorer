@@ -45,7 +45,6 @@ def test_hop_accepts_int_id():
     gfunc = build_graph()
     st = {
         "retrieved": {"10143": True},
-        "latest_ids": {"10143"},
         "last_features": [],
         "last_relations": [],
     }
