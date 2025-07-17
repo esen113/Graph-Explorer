@@ -397,13 +397,13 @@ class GraphAgent:
         if old is stage.ventry_node:
             stage.active_branches.append(new)
 
-            # ✅ 只在 old 还有余量时才让 new 继承，否则
-            # 让 new 直接进入 EXHAUSTED 状态
-            stage.branch_budget[new] = (
-                stage.branch_budget[old]
-                if stage.branch_budget[old] > 0
-                else StageManager.EXHAUSTED
-            )
+            bud = stage.branch_budget[old]
+            if bud == StageManager.EXHAUSTED:
+                stage.branch_budget[new] = StageManager.EXHAUSTED
+            elif bud <= 1:
+                stage.branch_budget[new] = self.stage_budget
+            else:
+                stage.branch_budget[new] = bud
 
             stage.branch_budget[old] = StageManager.EXHAUSTED
             stage.branch_idx = len(stage.active_branches) - 1
