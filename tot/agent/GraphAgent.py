@@ -755,6 +755,10 @@ class GraphAgent:
         """
         val_extra = {}
 
+        # ---------- ★ Special case: allow Finish anytime ----------
+        if fn == "Finish":
+            return (True, "", val_extra)
+
         # ---------- ★ 0. 顺序合法性检查 ----------
         prev_name = st.get("last_action", {}).get("name")
         phase = st.get("retr_phase", "INIT")
