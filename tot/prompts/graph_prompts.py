@@ -65,7 +65,6 @@ Currently you can use **Three** graph functions
    ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
 
 2. Hop{{"src":[ids], "rel":"REL", "k":1, "reverse":false}}
-   ↔ walk *REL* for k ≤ 3 hops;
      if "reverse":true, it tries the inverse direction
 
 3. Finish{{"final answer":"..."}}
@@ -83,8 +82,6 @@ Currently you can use **Three** graph functions
    → immediately retry the *same* Hop, toggling `"reverse"`.  
    • After the **first successful Hop** you may do *one* extra `RetrieveNode` (e.g. to switch keywords) **before** hopping again.  
 
-   **Important:** The very first Hop must use **one** `src` ID. After that succeeds you may hop multiple sources at once.
-
 4. When you are sure of the answer, call `Finish{…}`.
 
 ---
@@ -94,14 +91,14 @@ Currently you can use **Three** graph functions
  1. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).  
  2. After a `RetrieveNode`, the **very next Action** must be a `Hop`. Two consecutive retrieves are forbidden.  
  3. During the first Hop you must supply exactly **one** `src` ID.  
- 4. The `"rel"` you hop must appear in the last Observation; do not invent relations.  
- 5. `Hop{"k":…}` must be 1 – 3.  
+ 4. The `"rel"` you hop must appear in the past Observation; do not invent relations.  
+ 5. `Hop{"k":…}` must be 1 
  6. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
  7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** line explaining why (≤ 2 sentences) and propose one new Action JSON to fix it.  
  Always give real IDs, not placeholders like `"id of X"`.  
  If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.  
  Keep Thoughts concise; reserve JSON only for Action lines.
- Every `Hop`’s **`src` ID _must_ come from the _latest_ Observation (either the “Candidates” list or the “Union” list).
+ Every `Hop`’s **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
 
 """))
 
