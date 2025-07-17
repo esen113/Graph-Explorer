@@ -67,7 +67,6 @@ def agent():
         "retrieved_nodes": [],
         "retr_phase": "INIT",
         "retr_after_hop": False,
-        "latest_ids": set(),
         "last_valid_obs": "",
     }
     ag.allowed_relations = {"Disease-presents-Symptom"}

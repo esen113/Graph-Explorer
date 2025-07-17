@@ -47,7 +47,6 @@ def test_entity_hint_preserved(monkeypatch):
         "union_hist": [],
         "retr_phase": "INIT",
         "retr_after_hop": False,
-        "latest_ids": set(),
         "last_valid_obs": "",
     }
     agent.allowed_relations = set()

@@ -68,7 +68,6 @@ _ERROR_MESSAGES = {
     "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
-    "id_not_latest": "id_not_latest: src must come from the latest Observation.",
     "duplicate_action": "ERROR: duplicate_action: This action was executed before. Please rethink the next step.",
 }
 
@@ -78,7 +77,6 @@ _TIPS_EN = {
     "need_hop_chain": "After Hop you may only Hop again or Finish. One extra Retrieve is allowed right after the first successful Hop.",
     "repeated_retrieve": "Consecutive Retrieve calls are forbidden.",
     "retr_budget_exhausted": "Extra Retrieve already used for this Hop-chain.",
-    "id_not_latest": "Pick an ID that appears in the latest Observation (Candidates/Union). Try Hop with an ID from the last Candidates/Union.",
 }
 
 
@@ -202,7 +200,6 @@ class GraphAgent:
             "retrieved_nodes": [],
             "retr_phase": "INIT",  # INIT | POSTHOP | DONE
             "retr_after_hop": False,
-            "latest_ids": set(),
             "last_valid_obs": "",
         }
 
@@ -725,9 +722,6 @@ class GraphAgent:
     def _validate_one_src(self, node_id: str, rel: str, kval: int, rev: bool, st: dict):
         """Validate a single node in Hop, return (ok, reason)."""
         node_id = str(node_id)  # ==== NEW ====
-        latest = st.get("latest_ids", set())
-        if node_id not in latest:
-            return (False, "id_not_latest")
         if node_id not in st["retrieved"]:
             return (False, "id_not_retrieved")
 
@@ -835,6 +829,9 @@ class GraphAgent:
             # 把校验结果放入 val_extra，而不是写回原 args
             val_extra["ok_ids"] = ok_ids
             val_extra["bad_ids"] = bad_ids
+            if not ok_ids:
+                err_code = bad_ids[0][1] if bad_ids else "id_not_retrieved"
+                return (False, err_code, val_extra)
             return (True, "", val_extra)
 
         # RetrieveNode / Finish => no extra check
@@ -887,7 +884,6 @@ class GraphAgent:
 
             pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
             if not pairs:
-                st["latest_ids"] = set()
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
                 return (obs_text, False, None, 0, False, [])
@@ -924,9 +920,6 @@ class GraphAgent:
                 nodes.append(node_obj)
             st["last_relations"] = list(relu)
             st["last_features"] = list(featu)
-            # --- 保存本轮可选 ID ---------------------------
-            st["latest_ids"] = set(node.get("id") for _, node in pairs)
-            # ---------------------------------------------
             obs_text = self._format_candidates(nodes)
             if st.get("retr_phase") == "POSTHOP":
                 st["retr_after_hop"] = True
@@ -1075,14 +1068,10 @@ class GraphAgent:
                     st["last_err_code"] = reason
                 else:
                     st["last_err_code"] = "all_src_failed"
-                st["latest_ids"] = set()
                 return (obs_text, False, None, 0, False, [])
             # ---------- NEW END ----------
 
             if union_results:
-                # --- 保存本轮可选 ID -----------------------
-                st["latest_ids"] = set(union_results)
-                # ------------------------------------------
                 st["retr_phase"] = "POSTHOP"
                 st["retr_after_hop"] = False
 
@@ -1190,9 +1179,6 @@ Write **two lines only**:
 Example
 Reason: wrong direction, need reverse Hop.
 {{"name":"Hop","args":{{"src":["123"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":true}}}}
-
-Reason: hop id not in latest Observation.
-{{"name":"Hop","args":{{"src":["<latest_id_from_last_observation>"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":False}}}}
 """
 
         # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d

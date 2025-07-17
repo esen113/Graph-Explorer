@@ -124,7 +124,6 @@ def make_agent():
         "union_hist": [],
         "retr_phase": "INIT",
         "retr_after_hop": False,
-        "latest_ids": set(),
         "last_valid_obs": "",
     }
     GraphAgent._init_state(ag)
