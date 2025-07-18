@@ -22,6 +22,9 @@ class DummyAgent:
         self.stage_budget = stage_budget
         self.detector = None
         self.stopped = False
+        self.examples = ""
+        self.question = ""
+        self.graph_def = ""
 
     def _log(self, *a, **k):
         pass
@@ -37,6 +40,9 @@ class GAStub(GraphAgent):
         self.stage_budget = stage_budget
         self.debug_log = []
         self.stage_mgr = SimpleNamespace(_refresh_backbone=lambda st: None)
+        self.examples = ""
+        self.question = ""
+        self.graph_def = ""
 
     def _log(self, *a, **k):
         pass

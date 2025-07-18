@@ -23,6 +23,9 @@ class ErrAgent:
         pass
 
     llm = None
+    examples = ""
+    question = ""
+    graph_def = ""
 
 
 def test_reflection_flagged_on_error():

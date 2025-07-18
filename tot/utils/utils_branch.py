@@ -15,22 +15,22 @@ def sample_new_rel(pref_list):
     return random.choice(pref_list) if pref_list else "Gene-interacts-Gene"
 
 # ---- pre-render workflow block ----
-if graph_agent_prompt:
-    _full_tmpl = graph_agent_prompt.format_prompt(
-        examples="",
-        question="(dummy)",
-        graph_definition="",
-        scratchpad="",
-    ).to_messages()[-1].content
-    # 包含 Workflow guideline、Rules、Example QA、Graph definition
-    _workflow_block = _full_tmpl.split("### Workflow guideline", 1)[1].strip()
-else:  # fallback when optional deps missing
-    _workflow_block = ""
+# (will be generated dynamically inside build_branch_gen_prompt)
 
-def build_branch_gen_prompt(stage, ctx_chars: int | None = None) -> str:
+def build_branch_gen_prompt(agent, stage, ctx_chars: int | None = None) -> str:
     """Build prompt for branch generation with optional context length."""
     if ctx_chars is None:
         ctx_chars = len(stage.static_backbone)
+    if graph_agent_prompt:
+        _full_tmpl = graph_agent_prompt.format_prompt(
+            examples=agent.examples,
+            question=agent.question,
+            graph_definition=agent.graph_def,
+            scratchpad="",
+        ).to_messages()[-1].content
+        workflow_block = _full_tmpl.split("### Workflow guideline", 1)[1].strip()
+    else:
+        workflow_block = ""
     # 二次截断与主裁剪保持一致
     backbone_ctx = stage.static_backbone[-ctx_chars:]
     past = [{"keyword": k, "rel": r, "reverse": rv}
@@ -64,8 +64,8 @@ Strict format:
   {{"name":"...","args":{{...}}, "_latest_obs":"..."}}
 ]
 """.lstrip()
-    if _workflow_block:
-        return "### Workflow guideline\n" + _workflow_block + "\n\n" + base_prompt
+    if workflow_block:
+        return "### Workflow guideline\n" + workflow_block + "\n\n" + base_prompt
     return base_prompt
 
 def apply_spec(state: dict, spec: dict):

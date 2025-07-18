@@ -10,6 +10,9 @@ class DummyAgent:
     def _log(self, *args, **kwargs):
         pass
     llm = None
+    examples = ""
+    question = ""
+    graph_def = ""
 
 
 def test_spawn_skips_nondict_spec():

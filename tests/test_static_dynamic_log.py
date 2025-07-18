@@ -4,7 +4,9 @@ from tot.agent.search_node import SearchNode
 from tot.utils.utils_branch import build_branch_gen_prompt
 
 class DummyAgent:
-    pass
+    examples = ""
+    question = ""
+    graph_def = ""
 
 def test_static_dynamic_log_flow():
     ag = DummyAgent()
@@ -35,7 +37,7 @@ def test_static_dynamic_log_flow():
     assert stage1.dynamic_log.endswith("b2")
     assert len(stage1.dynamic_log) >= len(first_dyn)
 
-    prompt1 = build_branch_gen_prompt(stage1, ctx_chars=MAX_BACKBONE_CHARS)
+    prompt1 = build_branch_gen_prompt(ag, stage1, ctx_chars=MAX_BACKBONE_CHARS)
     assert "Hop results" not in prompt1
 
     # start next stage with br2
@@ -44,5 +46,5 @@ def test_static_dynamic_log_flow():
     assert first_dyn not in stage2.static_backbone
     assert stage2.dynamic_log == ""
 
-    prompt = build_branch_gen_prompt(stage2, ctx_chars=MAX_BACKBONE_CHARS)
+    prompt = build_branch_gen_prompt(ag, stage2, ctx_chars=MAX_BACKBONE_CHARS)
     assert "Hop results" not in prompt
