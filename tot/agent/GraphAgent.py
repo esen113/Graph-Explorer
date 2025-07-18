@@ -395,9 +395,8 @@ class GraphAgent:
             stage.active_branches.append(new)
 
             bud = stage.branch_budget[old]
-            if bud == StageManager.EXHAUSTED:
-                stage.branch_budget[new] = StageManager.EXHAUSTED
-            elif bud <= 1:
+            # ventry 已空 (0 / -999) 或仅剩 1 步 → child 拿满额
+            if bud == StageManager.EXHAUSTED or bud <= 1:
                 stage.branch_budget[new] = self.stage_budget
             else:
                 stage.branch_budget[new] = bud
