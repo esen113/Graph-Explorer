@@ -48,20 +48,25 @@ Stage-hint:
 {stage_hint}
 
 Past-failures: {json.dumps(past, ensure_ascii=False)}
-Milestone: {stage.milestone}
-Preferred-relations-this-stage: {rels}
 
-Please output **EXACTLY 4 JSON objects** – one per branch.
-Each object must contain **ONE executable Action JSON** (RetrieveNode / Hop / NodeFeature / Finish).
-After that Action add a key "_latest_obs" with the Observation text you expect
-to see right after executing the Action.
+You are to propose **four new branch ideas** that are most likely to move the task forward,
+given the current main chain and the list of past failures.
 
-Strict format:
+1. Output **exactly 4 JSON objects** inside one JSON array – no more, no fewer.
+2. Each object must contain **one executable Action JSON** with only:
+   * `"name"` – one of `RetrieveNode`, `Hop`, `NodeFeature`, `Finish`
+   * `"args"` – its argument object  
+   No other keys (e.g. `_latest_obs`) are allowed.
+3. **Do NOT repeat** any action that already appears in the main chain **or** in *Past-failures*.
+4. Provide diversity: the 4 actions should not all be identical
+
+
+Strict Jason format:
 [
-  {{"name":"...","args":{{...}}, "_latest_obs":"..."}},
-  {{"name":"...","args":{{...}}, "_latest_obs":"..."}},
-  {{"name":"...","args":{{...}}, "_latest_obs":"..."}},
-  {{"name":"...","args":{{...}}, "_latest_obs":"..."}}
+  {{"name":"...","args":{{...}}}},
+  {{"name":"...","args":{{...}}}},
+  {{"name":"...","args":{{...}}}},
+  {{"name":"...","args":{{...}}}}
 ]
 """.lstrip()
     if workflow_block:
