@@ -23,6 +23,9 @@ def dummy_agent():
     ag.llm = DummyLLM()
     ag._log = lambda *a, **k: None
     ag.stopped = False
+    ag.examples = ""
+    ag.question = ""
+    ag.graph_def = ""
     return ag
 
 

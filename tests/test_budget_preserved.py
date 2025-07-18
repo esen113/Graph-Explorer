@@ -17,6 +17,9 @@ class DummyAgent:
         pass
 
     llm = None
+    examples = ""
+    question = ""
+    graph_def = ""
 
 
 def test_pre_decrement_budget():

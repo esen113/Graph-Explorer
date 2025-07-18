@@ -147,7 +147,8 @@ class StageManager:
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
             stage.stage_hint = (self.agent.detector.hint() or "").strip()
 
-        prompt = build_branch_gen_prompt(stage, ctx_chars=MAX_BACKBONE_CHARS)
+        prompt = build_branch_gen_prompt(self.agent, stage,
+                                         ctx_chars=MAX_BACKBONE_CHARS)
 
         # ==== DEBUG: 记录分支生成 prompt ====
         # 避免过长占日志，这里截到 1200 字符，可自行调

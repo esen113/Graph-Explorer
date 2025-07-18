@@ -10,6 +10,9 @@ class DummyAgent:
         self.detector = None
         self.stopped = False
         self.llm_resp = []
+        self.examples = ""
+        self.question = ""
+        self.graph_def = ""
 
     def _log(self, *args, **kwargs):
         pass
