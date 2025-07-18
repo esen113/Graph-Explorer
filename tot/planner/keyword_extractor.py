@@ -31,8 +31,8 @@ Rules:
 4. Output MUST be a pure JSON array of strings, nothing else.
 
 Examples:
-Q: "What compounds treat fever?"
-A: ["Compound", "fever"]
+Q: "What is the disease related to TCTE1 and located in the strand of hair?"
+A: ["disease", "TCTE1", "strand of hair"]
 """.strip()
 
     feedback_tail = ""
