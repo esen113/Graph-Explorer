@@ -14,6 +14,7 @@ def test_swap_branch_exhausted_ventry():
     ga = GraphAgent.__new__(GraphAgent)
     ga.debug_log = []
     ga._log = lambda *a, **k: None
+    ga.stage_budget = 6
 
     ventry = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     stage = StageInfo(k=0, milestone=None, static_backbone="", dynamic_log="", ventry_node=ventry, active_branches=[ventry])
@@ -23,4 +24,4 @@ def test_swap_branch_exhausted_ventry():
     new = SearchNode(state={}, delta="", depth=1, parent=ventry, backbone_log="")
     GraphAgent._swap_branch(ga, stage, ventry, new)
 
-    assert stage.branch_budget[new] == StageManager.EXHAUSTED
+    assert stage.branch_budget[new] == 6
