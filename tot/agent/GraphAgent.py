@@ -395,11 +395,8 @@ class GraphAgent:
             stage.active_branches.append(new)
 
             bud = stage.branch_budget[old]
-            # ventry 已空 (0 / -999) 或仅剩 1 步 → child 拿满额
-            if bud == StageManager.EXHAUSTED or bud <= 1:
-                stage.branch_budget[new] = self.stage_budget
-            else:
-                stage.branch_budget[new] = bud
+            # ventry -> child: 直接继承剩余预算；若已耗尽则标记 EXHAUSTED
+            stage.branch_budget[new] = bud if bud > 0 else StageManager.EXHAUSTED
 
             stage.branch_budget[old] = StageManager.EXHAUSTED
             stage.branch_idx = len(stage.active_branches) - 1
@@ -408,13 +405,7 @@ class GraphAgent:
             remaining = stage.branch_budget.pop(old)
             stage.active_branches[idx] = new
 
-            # ---------- 修补点 ----------
-            # ① 只有 “父分支已耗尽/只剩 1 步” 才视为真正跑空；
-            # ② ventry → child 保持 -999，不在此处重置；
-            # ③ 横向 spawn 已经拿到预算，不会再走到这里。
-            if remaining <= 1 and old is not stage.ventry_node:
-                remaining = self.stage_budget  # 重新给满额 (一般是 6)
-
+            # 纵向 reflection: 不再重置预算，直接继承剩余值
             stage.branch_budget[new] = (
                 remaining if remaining > 0 else StageManager.EXHAUSTED
             )

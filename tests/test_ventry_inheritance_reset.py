@@ -62,7 +62,7 @@ def test_ventry_inheritance_reset():
     g = GAStub(stage_budget=6)
     g._swap_branch(stage=stage, old=ventry, new=child)
 
-    assert stage.branch_budget[child] == 6
+    assert stage.branch_budget[child] == 1
 
 
 class FakeAgent:
@@ -96,7 +96,7 @@ def test_ventry_child_full_budget():
     child, *_ = sm._spawn_branches(sm.stack[-1], n=1)
     agent._swap_branch(sm.stack[-1], ventry, child)
 
-    assert sm.stack[-1].branch_budget[child] == 6
+    assert sm.stack[-1].branch_budget[child] == StageManager.EXHAUSTED
     assert sm.stack[-1].branch_budget[ventry] == StageManager.EXHAUSTED
 
 
