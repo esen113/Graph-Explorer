@@ -35,6 +35,13 @@ def build_branch_gen_prompt(agent, stage, ctx_chars: int | None = None) -> str:
     backbone_ctx = stage.static_backbone[-ctx_chars:]
     past = [{"keyword": k, "rel": r, "reverse": rv}
             for (k, r, rv) in list(stage.past_fail_specs)[-10:]]
+    past_actions = []
+    for sig in getattr(agent, "executed_actions", []):
+        try:
+            name, args_json = sig.split(":", 1)
+            past_actions.append({"name": name, "args": json.loads(args_json)})
+        except Exception:
+            continue
     rels = stage.milestone.get("rels", []) if isinstance(stage.milestone, dict) else []
     stage_hint = stage.stage_hint or "(none)"
     base_prompt = f"""
@@ -47,6 +54,8 @@ main chain:
 Stage-hint:
 {stage_hint}
 
+Past-actions: {json.dumps(past_actions, ensure_ascii=False)}
+
 Past-failures: {json.dumps(past, ensure_ascii=False)}
 
 You are to propose **four new branch ideas** that are most likely to move the task forward,
@@ -57,7 +66,7 @@ given the current main chain and the list of past failures.
    * `"name"` – one of `RetrieveNode`, `Hop`, `NodeFeature`, `Finish`
    * `"args"` – its argument object  
    No other keys (e.g. `_latest_obs`) are allowed.
-3. **Do NOT repeat** any action that already appears in the main chain **or** in *Past-failures*.
+3. **Do NOT repeat** any action that already appears in *Past-actions* or in *Past-failures*.
 4. Provide diversity: the 4 actions should not all be identical
 
 

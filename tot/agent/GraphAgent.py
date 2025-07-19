@@ -527,6 +527,26 @@ class GraphAgent:
         else:
             delta = scratch
         text = self._render_prompt(bk_static + bk_dyn, delta, phase, st)
+        if self.executed_actions:
+            actions_list = []
+            for sig in sorted(self.executed_actions):
+                try:
+                    name, args_json = sig.split(":", 1)
+                    actions_list.append(f'{{"name":"{name}","args":{args_json}}}')
+                except Exception:
+                    continue
+            if actions_list:
+                do_not_repeat = (
+                    "Do not repeat any of the following actions:\n- "
+                    + "\n- ".join(actions_list)
+                )
+                text += "\n\n" + do_not_repeat
+                short = (
+                    do_not_repeat
+                    if len(do_not_repeat) < 200
+                    else do_not_repeat[:200] + "\u2026"
+                )
+                self._log("prompt", f"Past-actions injected: {short}")
         if phase == "thought" and st:
             err = st.get("last_err_code")
             if err in _TIPS_EN:
