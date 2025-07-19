@@ -334,6 +334,8 @@ class GraphAgent:
         Wipe ALL mutable runtime state created during one QA session.
         Call this before starting a new question if you keep the same object.
         """
+        self.executed_actions.clear()
+        self.used_keywords_global.clear()
         self._init_state()
 
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
