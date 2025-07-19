@@ -518,9 +518,15 @@ class GraphAgent:
         else:
             delta = scratch
         text = self._render_prompt(bk_static + bk_dyn, delta, phase, st)
-        if self.executed_actions:
+
+        history_actions = set()
+        if getattr(self, "stage_mgr", None):
+            for s in self.stage_mgr.stack:
+                history_actions |= getattr(s, "executed_actions", set())
+
+        if history_actions:
             actions_list = []
-            for sig in sorted(self.executed_actions):
+            for sig in sorted(history_actions):
                 try:
                     name, args_json = sig.split(":", 1)
                     actions_list.append(f'{{"name":"{name}","args":{args_json}}}')
@@ -876,6 +882,8 @@ class GraphAgent:
             self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
             return (obs_text, False, None, 0, False, [])
         self.executed_actions.add(action_signature)
+        if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+            self.stage_mgr.stack[-1].executed_actions.add(action_signature)
 
         if fn == "RetrieveNode":
             kw = args_local.get("keyword", "").strip()

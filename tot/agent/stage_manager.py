@@ -23,6 +23,7 @@ class StageInfo:
     past_fail_specs: set = field(default_factory=set)
     spawned: bool = False
     stage_hint: str = ""
+    executed_actions: set = field(default_factory=set)
 
 class StageManager:
     """维护阶段栈、预算、扰动分支。"""
