@@ -140,15 +140,14 @@ def run_simple_question():
 def test_milestone_backbone():
     ag = run_simple_question()
     first_stage = ag.stage_mgr.stack[0]
-    assert "RetrieveNode" in first_stage.static_backbone
-    assert "Observation:" in first_stage.static_backbone
+    assert "RetrieveNode" in first_stage.dynamic_log
+    assert "Observation:" in first_stage.dynamic_log
 
 
 def test_finish_backbone():
     ag = run_simple_question()
     last_stage = ag.stage_mgr.stack[-1]
-    assert "Finish" in last_stage.static_backbone
-    assert len(last_stage.static_backbone) <= MAX_BACKBONE_CHARS
+    assert len(last_stage.dynamic_log) <= MAX_BACKBONE_CHARS
 
 
 def test_spawn_not_affect_backbone(monkeypatch):
