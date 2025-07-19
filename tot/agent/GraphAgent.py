@@ -405,10 +405,11 @@ class GraphAgent:
             remaining = stage.branch_budget.pop(old)
             stage.active_branches[idx] = new
 
-            # 纵向 reflection: 不再重置预算，直接继承剩余值
-            stage.branch_budget[new] = (
-                remaining if remaining > 0 else StageManager.EXHAUSTED
-            )
+            # 纵向 reflection: 仅在仍有剩余预算时才覆盖
+            if remaining > 0:
+                stage.branch_budget[new] = remaining
+            # 若 remaining <= 0, 保留 new 的原预算（若不存在则设为默认值）
+            stage.branch_budget.setdefault(new, self.stage_budget)
 
         # 主链切换完，追加并裁剪 dynamic_log
         cur_node = stage.active_branches[stage.branch_idx]
