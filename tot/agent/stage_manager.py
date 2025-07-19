@@ -78,6 +78,7 @@ class StageManager:
             active_branches=[ventry],
             stage_hint=hint,
         )
+        info.executed_actions = set(getattr(self.agent, "executed_actions", set()))
         info.branch_budget[ventry] = self.agent.stage_budget
         info.branch_idx = 0
         self.stack.append(info)
