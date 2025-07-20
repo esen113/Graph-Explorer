@@ -56,7 +56,7 @@ _GRAPH_AGENT_INSTRUCTION = escape_braces(dedent("""
 You will answer a question by reasoning **step‑by‑step**.
 At every step write
 
-• **Thought** – what you still need to figure out
+• **Thought** – summerise what you have done and then think what still need to figure out
 • **ONE Action** – a single JSON function call
 
 Currently you can use **Three** graph functions
@@ -130,14 +130,22 @@ Union:
 [DB00356] relations=[Compound-treats-Disease]
          features=[name：Prednisone, node_type：Compound]
 
-Thought: now we have Compound that treat Rheumatoid Arthritis. Next, retrieve Asthma.
+Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. Next, retrieve Asthma.
 Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
 
 Observation: Candidates:
 [DOID:2841] relations=[Disease-associates-Gene, Compound-treats-Disease]
             features=[name：Asthma, node_type：Disease]
 
-Thought: now we have node id of Disease Asthma DOID:2841 Hop from Asthma via "Compound-treats-Disease" to get all compounds.
+Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. 
+after that I retrive Asthma node id DOID:2841. now we have node id of Disease Asthma DOID:2841.Hop from Asthma via "Compound-treats-Disease" to get all compounds.
+Action: {"name":"Hop","args":{"src":["DOID:7184"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
+
+Observation:
+ERROR: duplicate_action: This action was executed before. Please rethink the next step.
+
+reflection：I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. 
+after that I retrive Asthma node id DOID:2841. it seems like when I try to hop from Asthma to compound that treats Asthma I use the node id of Rheumatoid Arthritis DOID:7148. I should fix this problem. 
 Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
 
 Observation:
@@ -165,7 +173,7 @@ Candidates:
 [G000111] relations=[Disease-associates-Gene, Gene-interacts-Gene]
 features=[name：GATA3, node_type：Gene]
 
-Thought: Hop reverse on “Disease-associates-Gene” to find diseases associated with GATA3.
+Thought: I have retrive node id of“GATA3”. now Hop reverse on “Disease-associates-Gene” to find diseases associated with GATA3
 Action: {"name":"Hop","args":{"src":["G000111"],"rel":"Disease-associates-Gene","k":1,"reverse":true}}
 
 Observation:
@@ -179,7 +187,8 @@ features=[name：Temporal lobe epilepsy, node_type：Disease]
 [D900003] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
 features=[name：Glioblastoma, node_type：Disease]
 
-Thought: Filter these diseases by their anatomical location.
+Thought: I have retrive node id of“GATA3” and find three  that Disease associates with GATA3. now hop from these diseases to get their anatomical location. 
+and find out which disease located in hippocampus
 Action: {"name":"Hop","args":{"src":["D900001","D900002","D900003"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":false}}
 
 Observation:
