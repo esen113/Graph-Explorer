@@ -869,24 +869,30 @@ class GraphAgent:
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args", {}))
 
-        # 调用 _validate，获取额外信息
+        # -------- ① 生成唯一签名 --------
+        action_signature = (
+            f"{fn}:{json.dumps(args_local, sort_keys=True, ensure_ascii=False)}"
+        )
+
+        # -------- ② 重复检测（提前） --------
+        if action_signature in self.executed_actions:
+            st["last_err_code"] = "duplicate_action"
+            obs_text = self._error("duplicate_action")
+            self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
+            return (obs_text, False, None, 0, False, [])
+
+        # -------- ③ 先占坑；即使稍后验证失败也不允许再试 --------
+        self.executed_actions.add(action_signature)
+        if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+            self.stage_mgr.stack[-1].executed_actions.add(action_signature)
+
+        # -------- ④ 再做参数验证 --------
         ok, err, val_extra = self._validate(fn, args_local, st)
         if not ok:
             obs_text = self._error(err, fn, st)
             st["last_err_code"] = err
             self._log("action", f"step={self._step_no} {fn} ERROR {err}")
             return (obs_text, False, None, 0, False, [])
-
-        # duplicate action check: avoid executing same action twice
-        action_signature = f"{fn}:{json.dumps(args_local, sort_keys=True, ensure_ascii=False)}"
-        if action_signature in self.executed_actions:
-            st["last_err_code"] = "duplicate_action"
-            obs_text = self._error("duplicate_action")
-            self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
-            return (obs_text, False, None, 0, False, [])
-        self.executed_actions.add(action_signature)
-        if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
-            self.stage_mgr.stack[-1].executed_actions.add(action_signature)
 
         if fn == "RetrieveNode":
             kw = args_local.get("keyword", "").strip()
