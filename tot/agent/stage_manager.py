@@ -145,6 +145,12 @@ class StageManager:
 
     # ---------- 分支生成 ----------
     def _spawn_branches(self, stage: StageInfo, n=4) -> List[SearchNode]:
+        # --- merge the accumulated dynamic log into static_backbone ---
+        stage.static_backbone = (
+            stage.static_backbone + stage.dynamic_log
+        )[-MAX_BACKBONE_CHARS:]
+        stage.dynamic_log = ""
+
         # ---- 实时刷新 Stage-hint ----
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
             stage.stage_hint = (self.agent.detector.hint() or "").strip()
