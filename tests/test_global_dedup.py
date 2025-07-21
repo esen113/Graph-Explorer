@@ -122,3 +122,14 @@ def test_duplicate_action_blocked():
     obs, *_ = ag._exec_single({"name": "RetrieveNode", "args": {"keyword": "midbrain"}}, st)
     assert obs.startswith("ERROR: duplicate_action")
     assert len(ag.executed_actions) == 1
+
+
+def test_dedup_after_validation_fail():
+    ag = make_agent()
+    st = copy.deepcopy(ag.root_state_tpl)
+    act = {"name": "NodeFeature", "args": {"id": "999", "attr": "name"}}
+    obs, *_ = ag._exec_single(act, st)
+    assert obs.startswith("id_not_retrieved")
+    assert len(ag.executed_actions) == 1
+    obs2, *_ = ag._exec_single(act, st)
+    assert obs2.startswith("ERROR: duplicate_action")
