@@ -140,8 +140,9 @@ def run_simple_question():
 def test_milestone_backbone():
     ag = run_simple_question()
     first_stage = ag.stage_mgr.stack[0]
-    assert "RetrieveNode" in first_stage.dynamic_log
-    assert "Observation:" in first_stage.dynamic_log
+    assert "RetrieveNode" in first_stage.static_backbone
+    assert "Observation:" in first_stage.static_backbone
+    assert first_stage.dynamic_log == ""
 
 
 def test_finish_backbone():
