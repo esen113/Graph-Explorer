@@ -889,7 +889,25 @@ class GraphAgent:
         # -------- ④ 再做参数验证 --------
         ok, err, val_extra = self._validate(fn, args_local, st)
         if not ok:
-            obs_text = self._error(err, fn, st)
+            # --- 定制 no_such_neighbor 提示 -----------------
+            if err == "no_such_neighbor":
+                node_id = (
+                    val_extra.get("bad_ids", [[None]])[0][0]
+                    if val_extra.get("bad_ids") else "<node>"
+                )
+                rel = args_local.get("rel", "")
+                try:
+                    available = self.gfunc.list_relations(node_id)
+                except Exception:
+                    available = []
+                obs_text = (
+                    f"No neighbor found for relation '{rel}' from node {node_id}. "
+                    f"Node {node_id} has relations: {available}. "
+                    "You can choose a different relation from this list or try "
+                    "a different source node."
+                )
+            else:
+                obs_text = self._error(err, fn, st)
             st["last_err_code"] = err
             self._log("action", f"step={self._step_no} {fn} ERROR {err}")
             return (obs_text, False, None, 0, False, [])
@@ -1192,11 +1210,13 @@ class GraphAgent:
             last_choices_block = ""
 
         last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
+        failed_act = json.dumps(fail_action, ensure_ascii=False)
         prompt = f"""
 You seem stuck.
 
 Depth = {node.depth} Reflection attempt #{attempt}
 Last valid Action → {last_valid}
+Failed Action     → {failed_act}
 Error message     → {obs}
 
 Write **two lines only**:
