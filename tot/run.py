@@ -21,6 +21,7 @@ from tqdm import tqdm
 from openai import BadRequestError, APIStatusError as HTTPStatusError
 
 from tot.agent.GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
+from evaluator import gpt4_semantic_score, rouge_l_f1
 from tot.prompts.graph_prompts import (
     graph_agent_prompt,
     graph_agent_prompt_zeroshot,
@@ -271,22 +272,47 @@ def main():
         # unfinished runs yield score=0.0, which is fine for averaging
         stats["score_sum"] += agent.get_score()
 
+        # —— 额外计算 Rouge-L —— #
+        rouge = rouge_l_f1(gt_answer, agent.answer)
+        gpt4s = agent.get_score()
+
         outputs.append({
             "qid": qid,
             "question": question,
             "model_answer": agent.answer,
             "gt_answer": gt_answer,
             "finished": agent.is_finished(),
-            "gpt4_score": agent.get_score(),
+            "gpt4_score": gpt4s,
+            "rouge_l": rouge,
         })
+
+        # 累积统计
+        stats.setdefault("gpt4_sum", 0.0)
+        stats["gpt4_sum"] += gpt4s
+        stats.setdefault("rouge_sum", 0.0)
+        stats["rouge_sum"] += rouge
+        stats.setdefault("gpt4_hit", 0)
+        stats["gpt4_hit"] += int(gpt4s >= 0.5)
+        stats.setdefault("rouge_hit", 0)
+        stats["rouge_hit"] += int(rouge >= 0.5)
 
     # 结果写出
     with jsonlines.open(args.save_file, "w") as w:
         w.write_all(outputs)
 
-    avg_score = stats["score_sum"] / len(outputs)
-    print(f"Avg GPT4score: {avg_score:.4f}")
-    print(f"Done. halted={stats['halted']} / total={len(outputs)}")
+    N = len(outputs)
+    print("===== Statistics =====")
+    print(f"Samples: {N}   halted: {stats['halted']}")
+
+    # GPT-4 semantic score
+    avg_gpt4 = stats.get("gpt4_sum", 0.0) / N
+    acc_gpt4 = stats.get("gpt4_hit", 0) / N
+    print(f"GPT-4 semantic score: avg={avg_gpt4:.4f}  accuracy(≥0.5)={acc_gpt4:.3%}")
+
+    # Rouge-L
+    avg_rl = stats.get("rouge_sum", 0.0) / N
+    acc_rl = stats.get("rouge_hit", 0) / N
+    print(f"Rouge-L F1:  avg={avg_rl:.4f}  accuracy(≥0.5)={acc_rl:.3%}")
 
 
 if __name__ == "__main__":
