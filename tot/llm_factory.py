@@ -84,7 +84,7 @@ class OpenAIWrapper:
 
 
 class HFWrapper:
-    def __init__(self, model_path, fp16=True, max_gpu_mem="24GiB"):
+    def __init__(self, model_path, fp16=True, max_gpu_mem="24GiB", load_in_4bit=False):
         dtype = torch.float16 if fp16 else torch.bfloat16
 
         self.tok = AutoTokenizer.from_pretrained(
@@ -105,19 +105,26 @@ class HFWrapper:
         )
         del _tmp
 
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-        )
-
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            quantization_config=bnb_config,
-            device_map=device_map,
-            trust_remote_code=True,
-        )
+        if load_in_4bit:
+            bnb_config = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+            )
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                quantization_config=bnb_config,
+                device_map=device_map,
+                trust_remote_code=True,
+            )
+        else:
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                torch_dtype=getattr(torch, "float16", torch.bfloat16),
+                device_map=device_map,
+                trust_remote_code=True,
+            )
 
         self.pipe = pipeline(
             "text-generation",
