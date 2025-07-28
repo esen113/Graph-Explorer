@@ -56,13 +56,13 @@ _GRAPH_AGENT_INSTRUCTION = escape_braces(dedent("""
 You will answer a question by reasoning **step‑by‑step**.
 At every step write
 
-• **Thought** – summerise what you have done and then think what still need to figure out
+• **Thought** – summerise what you have done and then think what still need to figure out
 • **ONE Action** – a single JSON function call
 
 Currently you can use **Three** graph functions
 
 1. RetrieveNode{{"keyword":"..."}}
-   ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
+   ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
 
 2. Hop{{"src":[ids], "rel":"REL", "k":1, "reverse":false}}
      if "reverse":true, it tries the inverse direction
@@ -88,12 +88,12 @@ Currently you can use **Three** graph functions
 
 ### Rules & Tips
 
- 1. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).  
+ 1. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
  2. After a `RetrieveNode`, the **very next Action** must be a `Hop`. Two consecutive retrieves are forbidden.  
  3. During the first Hop you must supply exactly **one** `src` ID.  
  4. The `"rel"` you hop must appear in the past Observation; do not invent relations.  
  5. `Hop{"k":…}` must be 1 
- 6. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
+ 6. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).  
  7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** line explaining why (≤ 2 sentences) and propose one new Action JSON to fix it.  
  Always give real IDs, not placeholders like `"id of X"`.  
  If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.  
@@ -108,6 +108,9 @@ _raw_biomedical = escape_braces(dedent("""
 ### Example: find a compound that treats BOTH Disease-A and Disease-B ###
 
 Question: Which compound can treat both Rheumatoid Arthritis and Asthma?
+
+Suggested-Path (planner vote):
+Disease ➜ Compound ➜ Disease
 
 Thought: I should retrieve Rheumatoid Arthritis first.
 Action: {"name":"RetrieveNode","args":{"keyword":"Rheumatoid Arthritis"}}
@@ -161,9 +164,38 @@ Union:
 Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
 Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
 
+### Mini‑Example: finish right after first Hop ###
+
+Question: What side effect does Aspirin cause?
+
+Suggested-Path (planner vote):
+Compound ➜ Side Effect
+
+Thought: Retrieve Aspirin.
+Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
+
+Observation: Candidates:
+[DB00945] relations=[Compound-causes-Side Effect]
+            features=[name：Aspirin, node_type：Compound]
+
+Thought: Hop from Aspirin to find the side effect it causes.
+Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Compound-causes-Side Effect (reverse=False):
+✔ from DB00945 → 1 hit ['C0021641']
+Union:
+[C0021641] relations=[Compound-causes-Side Effect]
+         features=[name：Gastrointestinal hemorrhage, node_type：Side_Effect]
+
+Thought: I have find the side effect of Aspirin, lets finish the question.
+Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
 
 ### Example: find a disease that located in hippocampus and associated with GATA3###
 Question: What disease located in hippocampus is associated with GATA3?
+
+Suggested-Path (planner vote):
+Gene ➜ Disease ➜ Anatomy
 
 Thought: First retrieve the gene “GATA3”.
 Action: {"name":"RetrieveNode","args":{"keyword":"GATA3"}}
@@ -248,3 +280,4 @@ graph_agent_prompt_zeroshot = ChatPromptTemplate.from_messages(
                     "{scratchpad}")
     ]
 )
+
