@@ -1,8 +1,23 @@
 from typing import List, Tuple, Deque, Callable, Any
 from collections import defaultdict, deque
+import re
 
 Milestone = Tuple[str, int]      # ('Disease', 1) / ('Disease', 2)
 HaveType = Deque[Milestone]
+
+
+def _norm(s: Any) -> str:
+    """Return lowercase string with collapsed whitespace."""
+    if s is None:
+        return ""
+    if isinstance(s, (list, tuple)):
+        s = " ".join(map(str, s))
+    return re.sub(r"\s+", " ", str(s).lower().strip())
+
+
+def _normalize_type(t: Any) -> str:
+    """Normalize node type string (case, spaces, underscores)."""
+    return _norm(t).replace("_", " ")
 
 
 def _compress_triples(triples: List[Tuple[str, str, str]]) -> List[Tuple[str, str, List[str]]]:
@@ -64,8 +79,9 @@ class StageDetector:
         counter = defaultdict(int)
         self.milestones: List[Milestone] = []
         for tp in self.milestones_raw:
-            counter[tp] += 1
-            self.milestones.append((tp, counter[tp]))
+            nt = _normalize_type(tp)
+            counter[nt] += 1
+            self.milestones.append((nt, counter[nt]))
 
         self.rel_list = segments[0][2]
         self.rel = self.rel_list[0] if self.rel_list else ""
@@ -86,10 +102,12 @@ class StageDetector:
         """
         for tp in new_types:
             if isinstance(tp, tuple):
-                tup = tp
+                base = _normalize_type(tp[0])
+                tup = (base, tp[1])
             else:
-                self.type_counter[tp] += 1
-                tup = (tp, self.type_counter[tp])
+                base = _normalize_type(tp)
+                self.type_counter[base] += 1
+                tup = (base, self.type_counter[base])
             if tup not in self.have_type:
                 self.have_type.append(tup)
         old = self.idx
@@ -144,12 +162,13 @@ class StageDetector:
             return False
 
         target_type, target_ord = nxt
+        target_type = _normalize_type(target_type)
         seen = 0
         for nid in state.get('retrieved', {}):
             tp = (
                 self.agent.g_evidence.get(nid, {}).get('type')
                 or self.agent.gfunc.graph_index[nid]['features'].get('node_type')
             )
-            if tp == target_type:
+            if _normalize_type(tp) == target_type:
                 seen += 1
         return seen >= target_ord

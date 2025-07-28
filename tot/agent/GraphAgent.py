@@ -201,6 +201,8 @@ class GraphAgent:
             "retr_phase": "INIT",  # INIT | POSTHOP | DONE
             "retr_after_hop": False,
             "last_valid_obs": "",
+            # ☆ 全局检索关键字集合：沿 SearchNode 状态复制，永不丢失
+            "used_keywords_global": set(),
         }
 
         # ------- mutable runtime state -------
@@ -335,7 +337,6 @@ class GraphAgent:
         Call this before starting a new question if you keep the same object.
         """
         self.executed_actions.clear()
-        self.used_keywords_global.clear()
         self._init_state()
 
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
@@ -669,6 +670,9 @@ class GraphAgent:
         return resp
 
     def _parse_action(self, line: str) -> dict:
+        # ☆ quick fix：清理不属于 json 的重叠花括号
+        line = re.sub(r'"args"\s*:\s*\{\{', '"args": {', line)
+        line = line.replace("{{{", "{{").replace("}}}", "}}")
         obj = safe_json_loads(line)
         if (
             isinstance(obj, dict)
@@ -915,16 +919,19 @@ class GraphAgent:
         if fn == "RetrieveNode":
             kw = args_local.get("keyword", "").strip()
             old_total = len(st.get("retrieved", {}))
+            if "used_keywords_global" not in st:
+                st["used_keywords_global"] = set()
             # ---- NEW: forbid retrieving pure node-type keyword -------------------
             if kw.lower() in self._nodetype_keywords:
                 obs_text = self._error("nodetype_keyword")
                 st["last_err_code"] = "nodetype_keyword"
                 return (obs_text, False, None, 0, False, [])
             # ----------------------------------------------------------------------
-            if kw in self.used_keywords_global:
+            if kw in st["used_keywords_global"]:
                 obs_text = "ERROR: repeated keyword"
                 st["last_err_code"] = "repeated_keyword"
                 return (obs_text, False, None, 0, False, [])
+            st["used_keywords_global"].add(kw)
             self.used_keywords_global.add(kw)
 
             pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
