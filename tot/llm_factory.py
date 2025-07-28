@@ -1,4 +1,9 @@
-from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
+from transformers import (
+    AutoTokenizer,
+    AutoModelForCausalLM,
+    BitsAndBytesConfig,
+    pipeline,
+)
 from accelerate import init_empty_weights, infer_auto_device_map
 import torch
 
@@ -100,10 +105,17 @@ class HFWrapper:
         )
         del _tmp
 
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+
         self.model = AutoModelForCausalLM.from_pretrained(
             model_path,
+            quantization_config=bnb_config,
             device_map=device_map,
-            torch_dtype=dtype,
             trust_remote_code=True,
         )
 

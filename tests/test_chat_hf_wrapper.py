@@ -6,11 +6,13 @@ import types
 def test_chat_hf_wrapper_invoke(monkeypatch):
     # Provide a minimal torch stub so the module can be imported without PyTorch
     torch_stub = types.ModuleType("torch")
+    torch_stub.bfloat16 = object()
     sys.modules.setdefault("torch", torch_stub)
 
     trans_stub = types.ModuleType("transformers")
     trans_stub.AutoTokenizer = object()
     trans_stub.AutoModelForCausalLM = object()
+    trans_stub.BitsAndBytesConfig = lambda *a, **k: object()
     sys.modules.setdefault("transformers", trans_stub)
 
     chat_hf_wrapper = importlib.import_module("tot.chat_hf_wrapper")
