@@ -107,6 +107,11 @@ def main():
                     help="Scoring method: exact or gpt4")
     ap.add_argument("--stage_budget", type=int, default=6,
                     help="Max steps per stage before触发扰动分支")
+    ap.add_argument(
+        "--load_in_4bit",
+        action="store_true",
+        help="启用 bitsandbytes NF4 4-bit 量化加载模型",
+    )
 
     args = ap.parse_args()
 
@@ -123,9 +128,17 @@ def main():
             "openai", api_key=args.openai_api_key, model=args.llm_version
         )
     elif args.llm_backend == "hf_local":
-        llm = get_llm("hf_local", model_path=args.model_path)
+        llm = get_llm(
+            "hf_local",
+            model_path=args.model_path,
+            load_in_4bit=args.load_in_4bit,
+        )
     else:
-        llm = get_llm("hf_chat", model_path=args.model_path)
+        llm = get_llm(
+            "hf_chat",
+            model_path=args.model_path,
+            load_in_4bit=args.load_in_4bit,
+        )
 
     # 读取 data.json
     qa_file = os.path.join(args.path, "data.json")

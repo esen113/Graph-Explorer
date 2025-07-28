@@ -10,23 +10,32 @@ class ChatHFWrapper:
                  model_path: str,
                  dtype: str = "auto",
                  device_map: str = "auto",
-                 max_new_tokens: int = 256):
+                 max_new_tokens: int = 256,
+                 load_in_4bit: bool = False):
         self.tok = AutoTokenizer.from_pretrained(model_path,
                                                  trust_remote_code=True)
         # attach tokenizer as encoder for token counting
         self.enc = self.tok
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-        )
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            quantization_config=bnb_config,
-            device_map=device_map,
-            trust_remote_code=True,
-        )
+        if load_in_4bit:
+            bnb_cfg = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+            )
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                quantization_config=bnb_cfg,
+                device_map=device_map,
+                trust_remote_code=True,
+            )
+        else:
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                torch_dtype=getattr(torch, "float16", torch.bfloat16),
+                device_map=device_map,
+                trust_remote_code=True,
+            )
         self.max_new_tokens = max_new_tokens
 
     def invoke(self, prompt: str, *, expect_json=False, **gen_kw) -> str:
