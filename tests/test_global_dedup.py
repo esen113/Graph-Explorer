@@ -24,6 +24,8 @@ spec.loader.exec_module(graph_funcs_module)
 import tot.agent.GraphAgent as GA
 from tot.agent.stage_manager import StageManager
 from tot.agent.search_node import SearchNode
+from tests.dummy_llm import FakeLLM
+from types import SimpleNamespace
 
 class DummyRetriever:
     def search_and_filter(self, keyword, k=3, min_score=0.50):
@@ -133,3 +135,32 @@ def test_dedup_after_validation_fail():
     assert len(ag.executed_actions) == 1
     obs2, *_ = ag._exec_single(act, st)
     assert obs2.startswith("ERROR: duplicate_action")
+
+
+def test_duplicate_thought_triggers_reflection():
+    ag = make_agent()
+    ag.temperature = 0.0
+    ag.stage_budget = 4
+    ag.agent_prompt = SimpleNamespace(
+        format_prompt=lambda **kw: SimpleNamespace(
+            to_messages=lambda: [SimpleNamespace(content=kw.get("scratchpad", ""))]
+        )
+    )
+    ag.llm = FakeLLM(['{"name": "Finish", "args": {"final answer": "mid"}}'])
+    GA.GraphAgent._init_state(ag)
+
+    root = SearchNode(copy.deepcopy(ag.root_state_tpl), "", 0, None, backbone_log="")
+    ag.stage_mgr.start_stage(root, milestone=None)
+
+    ag.executed_thoughts.add("think1")
+    ag.stage_mgr.stack[-1].executed_thoughts.add("think1")
+
+    child = ag._reflection_and_retry(
+        root,
+        {"name": "Thought", "args": {"text": "think1!"}},
+        "ERROR: duplicate_thought",
+        max_ref=1,
+    )
+
+    assert child is not None
+    assert child.last_action["name"] == "Finish"

@@ -28,7 +28,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
    + **额外4**: 把 "Context Info" 文案改为 "Observation"
 """
 
-import os, re, json, copy, logging, random, datetime, uuid
+import os, re, json, copy, logging, random, datetime, uuid, string
 from typing import List, Dict, Any, Set
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
@@ -69,6 +69,7 @@ _ERROR_MESSAGES = {
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
     "duplicate_action": "ERROR: duplicate_action: This action was executed before. Please rethink the next step.",
+    "duplicate_thought": "ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.",
 }
 
 # ---- Validation helper copy (English) ----
@@ -89,11 +90,12 @@ def _norm(s: Any) -> str:
     """
     if s is None:
         return ""
-    # 如果传进来是 list / tuple，先拼成一个字符串
     if isinstance(s, (list, tuple)):
         s = " ".join(map(str, s))
-    # 再做大小写归一 + 去多余空格
-    return re.sub(r"\s+", " ", str(s).lower().strip())
+    s = str(s).lower().strip()
+    s = re.sub(r"\s+", " ", s)
+    s = s.rstrip(string.punctuation)
+    return s
 
 
 def EM(a: str, b: str) -> bool:
@@ -315,6 +317,8 @@ class GraphAgent:
         self.used_keywords_global: Set[str] = set()
         # cache executed actions signatures to detect duplicates
         self.executed_actions: Set[str] = set()
+        # cache thought texts to detect duplicates
+        self.executed_thoughts: Set[str] = set()
         self.hop_counter = 0
         self.finished = False
         self.answer = ""
@@ -337,6 +341,7 @@ class GraphAgent:
         Call this before starting a new question if you keep the same object.
         """
         self.executed_actions.clear()
+        self.executed_thoughts.clear()
         self._init_state()
 
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
@@ -435,6 +440,8 @@ class GraphAgent:
         # Refresh backbone after branch swap so StageDetector can trigger
         if getattr(self, "stage_mgr", None):
             self.stage_mgr._refresh_backbone(stage)
+            if hasattr(self, "executed_thoughts"):
+                stage.executed_thoughts = set(self.executed_thoughts)
 
     # ---------------- Prompt构造 ----------------
     def _render_prompt(
@@ -548,6 +555,26 @@ class GraphAgent:
                     else do_not_repeat[:200] + "\u2026"
                 )
                 self._log("prompt", f"Past-actions injected: {short}")
+
+        if phase == "thought":
+            history_thoughts = set()
+            if getattr(self, "stage_mgr", None):
+                for s in self.stage_mgr.stack:
+                    history_thoughts |= getattr(s, "executed_thoughts", set())
+            if history_thoughts:
+                thoughts_list = [f"Thought: {txt}" for txt in sorted(history_thoughts)]
+                do_not_repeat_th = (
+                    "Do not repeat any of the following thoughts:\n- "
+                    + "\n- ".join(thoughts_list)
+                )
+                text += "\n\n" + do_not_repeat_th
+                short = (
+                    do_not_repeat_th
+                    if len(do_not_repeat_th) < 200
+                    else do_not_repeat_th[:200] + "\u2026"
+                )
+                self._log("prompt", f"Past-thoughts injected: {short}")
+
         if phase == "thought" and st:
             err = st.get("last_err_code")
             if err in _TIPS_EN:
@@ -1416,6 +1443,37 @@ Reason: wrong direction, need reverse Hop.
                 self._prompt(current.scratchpad, "thought", current.state),
                 "thought",
             )
+
+            norm_t = _norm(t)
+            if norm_t in self.executed_thoughts:
+                current.state["last_err_code"] = "duplicate_thought"
+                ob = self._error("duplicate_thought")
+                self._log("thought", "ERROR duplicate_thought")
+                stage = self.stage_mgr.stack[-1]
+                child = SearchNode(
+                    copy.deepcopy(current.state),
+                    current.delta + f"\nThought: {t}\nObservation: {ob}",
+                    current.depth + 1,
+                    current,
+                    backbone_log=stage.static_backbone + stage.dynamic_log,
+                )
+                child.failed = True
+                current.children.append(child)
+                refc = self._reflection_and_retry(
+                    current,
+                    {"name": "Thought", "args": {"text": t}},
+                    ob,
+                    max_ref=self.max_steps,
+                )
+                if refc:
+                    stage = self._stage_of(current)
+                    self._swap_branch(stage, current, refc)
+                    current = refc
+                continue
+            else:
+                self.executed_thoughts.add(norm_t)
+                if getattr(self, "stage_mgr", None):
+                    self.stage_mgr.stack[-1].executed_thoughts.add(norm_t)
 
             # (2) Action —— **永远**重新发 Action prompt，让模型在 JSON 约束下输出
             parsing_failed = False
