@@ -24,6 +24,7 @@ class StageInfo:
     spawned: bool = False
     stage_hint: str = ""
     executed_actions: set = field(default_factory=set)
+    executed_thoughts: set = field(default_factory=set)
 
 class StageManager:
     """维护阶段栈、预算、扰动分支。"""
@@ -79,6 +80,7 @@ class StageManager:
             stage_hint=hint,
         )
         info.executed_actions = set(getattr(self.agent, "executed_actions", set()))
+        info.executed_thoughts = set(getattr(self.agent, "executed_thoughts", set()))
         info.branch_budget[ventry] = self.agent.stage_budget
         info.branch_idx = 0
         self.stack.append(info)
