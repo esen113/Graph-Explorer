@@ -22,18 +22,41 @@ def _norm(t: str) -> str:
 
 
 def rouge_l_f1(reference: str, candidate: str) -> float:
-    """简单 Rouge-L F1（token 级）。"""
-    ref, cand = reference.split(), candidate.split()
-    n, m = len(ref), len(cand)
-    if not n or not m:
+    """简单 Rouge-L F1（token级），对非常规输入做健壮性处理。"""
+    # -- 将非字符串或 None 的输入统一转换为字符串 --
+    if reference is None:
+        reference = ""
+    if candidate is None:
+        candidate = ""
+    if isinstance(reference, list):
+        reference = " ".join(str(x) for x in reference)
+    elif not isinstance(reference, str):
+        reference = str(reference)
+    if isinstance(candidate, list):
+        candidate = " ".join(str(x) for x in candidate)
+    elif not isinstance(candidate, str):
+        candidate = str(candidate)
+
+    # -- 拆分为 token 序列 --
+    ref_tokens = reference.split()
+    cand_tokens = candidate.split()
+    n, m = len(ref_tokens), len(cand_tokens)
+    if n == 0 or m == 0:
         return 0.0
+
+    # -- 计算 LCS 长度 --
     dp = [[0] * (m + 1) for _ in range(n + 1)]
     for i in range(n - 1, -1, -1):
         for j in range(m - 1, -1, -1):
-            dp[i][j] = dp[i + 1][j + 1] + 1 if ref[i] == cand[j] else max(dp[i + 1][j], dp[i][j + 1])
+            if ref_tokens[i] == cand_tokens[j]:
+                dp[i][j] = dp[i + 1][j + 1] + 1
+            else:
+                dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
     lcs = dp[0][0]
     if lcs == 0:
         return 0.0
+
+    # -- 根据 LCS 长度计算 Rouge-L F1 --
     prec = lcs / m
     rec = lcs / n
     return 2 * prec * rec / (prec + rec)

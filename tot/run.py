@@ -286,7 +286,20 @@ def main():
         stats["score_sum"] += agent.get_score()
 
         # —— 额外计算 Rouge-L —— #
-        rouge = rouge_l_f1(gt_answer, agent.answer)
+        ref_answer = gt_answer
+        model_answer = agent.answer
+        if ref_answer is None or not isinstance(ref_answer, str) or \
+           model_answer is None or not isinstance(model_answer, str):
+            logger.warning(
+                f"QID={qid}: 非字符串类型的答案检测到 (reference类型={type(ref_answer).__name__}, candidate类型={type(model_answer).__name__})，将转换为字符串处理。"
+            )
+            stats.setdefault("invalid_answers", 0)
+            stats["invalid_answers"] += 1
+        try:
+            rouge = rouge_l_f1(ref_answer, model_answer)
+        except Exception as e:
+            logger.error(f"QID={qid}: 计算 Rouge-L 时出现异常: {e} ，本样本 Rouge-L 记为0.0。")
+            rouge = 0.0
         gpt4s = agent.get_score()
 
         outputs.append({
@@ -326,6 +339,8 @@ def main():
     avg_rl = stats.get("rouge_sum", 0.0) / N
     acc_rl = stats.get("rouge_hit", 0) / N
     print(f"Rouge-L F1:  avg={avg_rl:.4f}  accuracy(≥0.5)={acc_rl:.3%}")
+    if stats.get("invalid_answers", 0) > 0:
+        print(f"Invalid answers encountered: {stats['invalid_answers']}")
 
 
 if __name__ == "__main__":
