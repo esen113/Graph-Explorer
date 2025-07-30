@@ -1511,7 +1511,12 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
                     stage = self._stage_of(current)
                     self._swap_branch(stage, current, refc)
                     current = refc
-                continue
+                    if current.finished:
+                        self.finished = True
+                        self.answer = current.answer
+                        break
+                    else:
+                        continue
             else:
                 self.executed_thoughts.add(norm_t)
                 if getattr(self, "stage_mgr", None):
@@ -1555,7 +1560,12 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
                     stage = self._stage_of(current)
                     self._swap_branch(stage, current, refc)
                     current = refc
-                    continue
+                    if current.finished:
+                        self.finished = True
+                        self.answer = current.answer
+                        break
+                    else:
+                        continue
 
             if not parsing_failed:
                 new_st = copy.deepcopy(current.state)
@@ -1650,7 +1660,12 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
                     stage = self._stage_of(current)
                     self._swap_branch(stage, current, refc)
                     current = refc
-                    continue
+                    if current.finished:
+                        self.finished = True
+                        self.answer = current.answer
+                        break
+                    else:
+                        continue
                 child.failed = True
 
             # ---- ① 预算计数 ----
