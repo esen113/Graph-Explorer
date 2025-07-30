@@ -35,12 +35,22 @@ class StageManager:
         self.agent = agent
         self.stack: list[StageInfo] = []
 
+    def _cat_unique(self, base: str, tail: str, limit: int = MAX_BACKBONE_CHARS) -> str:
+        """拼接两段文本并去重重叠部分，最后截断到 ``limit`` 长度。"""
+        limit = max(limit, 1)
+        if not tail:
+            return base[-limit:]
+        overlap = min(len(base), len(tail))
+        head = tail[:overlap]
+        for k in range(overlap, 0, -1):
+            if base.endswith(head[:k]):
+                return (base + tail[k:])[-limit:]
+        return (base + tail)[-limit:]
+
     def _refresh_backbone(self, stage: StageInfo):
         """Refresh dynamic log and auto switch stage via StageDetector."""
         node = stage.active_branches[stage.branch_idx]
-        stage.dynamic_log = (
-            stage.dynamic_log + node.scratchpad[-MAX_BACKBONE_CHARS:]
-        )[-MAX_BACKBONE_CHARS:]
+        stage.dynamic_log = self._cat_unique(stage.dynamic_log, node.scratchpad)
 
         # ----- NEW: auto stage switch, fully driven by StageDetector -----
         det = getattr(self.agent, "detector", None)
@@ -62,9 +72,7 @@ class StageManager:
             prev_ctx = self.stack[-1].static_backbone
         else:
             prev_ctx = ""
-        merged_ctx = (
-            prev_ctx + ventry.scratchpad[-MAX_BACKBONE_CHARS:]
-        )[-MAX_BACKBONE_CHARS:]
+        merged_ctx = self._cat_unique(prev_ctx, ventry.scratchpad)
 
         hint = ""
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
@@ -148,9 +156,7 @@ class StageManager:
     # ---------- 分支生成 ----------
     def _spawn_branches(self, stage: StageInfo, n=4) -> List[SearchNode]:
         # --- merge the accumulated dynamic log into static_backbone ---
-        stage.static_backbone = (
-            stage.static_backbone + stage.dynamic_log
-        )[-MAX_BACKBONE_CHARS:]
+        stage.static_backbone = self._cat_unique(stage.static_backbone, stage.dynamic_log)
         stage.dynamic_log = ""
 
         # ---- 实时刷新 Stage-hint ----

@@ -421,9 +421,13 @@ class GraphAgent:
 
         # 主链切换完，追加并裁剪 dynamic_log
         cur_node = stage.active_branches[stage.branch_idx]
-        stage.dynamic_log = (
-            stage.dynamic_log + cur_node.scratchpad[-MAX_BACKBONE_CHARS:]
-        )[-MAX_BACKBONE_CHARS:]
+        sm = getattr(self, "stage_mgr", None)
+        if sm and hasattr(sm, "_cat_unique"):
+            stage.dynamic_log = sm._cat_unique(stage.dynamic_log, cur_node.scratchpad)
+        else:
+            stage.dynamic_log = (
+                stage.dynamic_log + cur_node.scratchpad[-MAX_BACKBONE_CHARS:]
+            )[-MAX_BACKBONE_CHARS:]
 
         # 只在“继承了正预算”时才做断言
         if stage.branch_budget[new] > 0:
@@ -524,9 +528,13 @@ class GraphAgent:
         stage = self.stage_mgr.stack[-1]
         bk_static = stage.static_backbone
         bk_dyn = stage.dynamic_log
-        if scratch.startswith(bk_dyn):
-            delta = scratch[len(bk_dyn) :]
+        prefix = bk_static + bk_dyn
+        if scratch.startswith(prefix):
+            delta = scratch[len(prefix) :]
+        elif len(scratch) <= len(prefix):
+            delta = ""
         else:
+            # 兜底：如果意外错位，仍退化为整串（极少发生）
             delta = scratch
         text = self._render_prompt(bk_static + bk_dyn, delta, phase, st)
 
