@@ -7,6 +7,7 @@ def test_chat_hf_wrapper_invoke(monkeypatch):
     # Provide a minimal torch stub so the module can be imported without PyTorch
     torch_stub = types.ModuleType("torch")
     torch_stub.bfloat16 = object()
+    torch_stub.float16 = object()
     sys.modules.setdefault("torch", torch_stub)
 
     trans_stub = types.ModuleType("transformers")

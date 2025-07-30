@@ -121,8 +121,9 @@ class HFWrapper:
         else:
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_path,
-                torch_dtype=getattr(torch, "float16", torch.bfloat16),
+                torch_dtype=torch.float16,
                 device_map=device_map,
+                attn_implementation="flash_attention_2",
                 trust_remote_code=True,
             )
         # 权重按 channels_last 格式，进一步减碎片
