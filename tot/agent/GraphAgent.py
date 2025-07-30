@@ -1262,12 +1262,9 @@ Failed Action     → {failed_act}
 Error message     → {obs}
 
 Write **two lines only**:
-1. `Reason: <≤ 15 words why it failed>`
+1. Summarize what you’ve done so far and explain why the last action failed. Then think about one action that would move the problem‑solving process forward. 
+If the information you already have is enough to answer the question, call Finish and give the answer in
 2. ONE corrected Action JSON (change only what is necessary).
-
-Example
-Reason: wrong direction, need reverse Hop.
-{{"name":"Hop","args":{{"src":["123"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":true}}}}
 """
 
         # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d
