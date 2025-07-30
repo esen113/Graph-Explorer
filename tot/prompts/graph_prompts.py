@@ -164,33 +164,6 @@ Union:
 Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
 Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
 
-### Mini‑Example: finish right after first Hop ###
-
-Question: What side effect does Aspirin cause?
-
-Suggested-Path (planner vote):
-Compound ➜ Side Effect
-
-Thought: Retrieve Aspirin.
-Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
-
-Observation: Candidates:
-[DB00945] relations=[Compound-causes-Side Effect]
-            features=[name：Aspirin, node_type：Compound]
-
-Thought: Hop from Aspirin to find the side effect it causes.
-Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
-
-Observation:
-Hop results via rel=Compound-causes-Side Effect (reverse=False):
-✔ from DB00945 → 1 hit ['C0021641']
-Union:
-[C0021641] relations=[Compound-causes-Side Effect]
-         features=[name：Gastrointestinal hemorrhage, node_type：Side_Effect]
-
-Thought: I have find the side effect of Aspirin, lets finish the question.
-Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
-
 ### Example: find a disease that located in hippocampus and associated with GATA3###
 Question: What disease located in hippocampus is associated with GATA3?
 
