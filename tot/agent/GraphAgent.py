@@ -1265,6 +1265,42 @@ Write **two lines only**:
 1. Summarize what you’ve done so far and explain why the last action failed. Then think about one action that would move the problem‑solving process forward. 
 If the information you already have is enough to answer the question, call Finish and give the answer in
 2. ONE corrected Action JSON (change only what is necessary).
+
+example of refelction of duplicate_thought:
+Question: What side effect does Aspirin cause?
+
+Thought: Retrieve Aspirin.
+Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
+
+Observation: Candidates:
+[DB00945] relations=[Compound-causes-Side Effect]
+            features=[name：Aspirin, node_type：Compound]
+
+Thought: Hop from Aspirin to find the side effect it causes.
+Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Compound-causes-Side Effect (reverse=False):
+✔ from DB00945 → 1 hit ['C0021641']
+Union:
+[C0021641] relations=[Compound-causes-Side Effect]
+         features=[name：Gastrointestinal hemorrhage, node_type：Side_Effect]
+
+Thought: Hop from Aspirin to find the side effect it causes.
+
+ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.
+
+Write **two lines only**:
+1. Summarize what you’ve done so far and explain why the last action failed. Then think about one action that would move the problem‑solving process forward. 
+If the information you already have is enough to answer the question, call Finish and give the answer in
+2. ONE corrected Action JSON (change only what is necessary).
+
+Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
+
+
+Thought: I have retrieved Aspirin and its relations, and I have already hopped from it to find the side effects it causes. so now I have find the side effects of Benzyl Benzoate, I can call finish
+Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
+
 """
 
         # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d
