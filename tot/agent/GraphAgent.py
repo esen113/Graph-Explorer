@@ -1289,14 +1289,13 @@ Union:
 
 Thought: Hop from Aspirin to find the side effect it causes.
 
+Observation:
 ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.
 
 Write **two lines only**:
 1. Summarize what you’ve done so far and explain why the last action failed. Then think about one action that would move the problem‑solving process forward.
 If the information you already have is enough to answer the question, call Finish and give the answer in
 2. ONE corrected Action JSON (change only what is necessary).
-
-Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
 
 
 Thought: I have retrieved Aspirin and its relations, and I have already hopped from it to find the side effects it causes. so now I have find the side effects of Benzyl Benzoate, I can call finish
