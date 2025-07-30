@@ -1331,13 +1331,22 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
             self._log("reflect", f"attempt#{i+1} prompt→")
             resp = self._call_llm(rprompt, "reflection")
 
-            # === 先在所有非空行里找首个以 '{' 开头的行 ===
+            # === 直接從回應中擷取第一段合法 JSON ===
             lines = [l for l in resp.splitlines() if l.strip()]
-            json_line = next(
-                (l.strip() for l in lines if l.lstrip().startswith("{")), None
-            )
+            json_line = _extract_json_block(resp)
+
+            # === 若沒找到，再回退舊邏輯（支援 'Action: {...}' 等前綴） ===
             if not json_line:
-                # 找不到合法 JSON，继续下一轮 reflection
+                json_line = next(
+                    (
+                        l.strip().split("Action:", 1)[-1].strip()
+                        for l in lines
+                        if "{" in l and "}" in l
+                    ),
+                    None,
+                )
+            if not json_line:
+                # 找不到合法 JSON，繼續下一輪 reflection
                 continue
 
             reason_line = next((l for l in lines if l.lower().startswith("reason")), "")
