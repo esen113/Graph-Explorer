@@ -409,7 +409,13 @@ class GraphAgent:
             stage.branch_budget[old] = StageManager.EXHAUSTED
             stage.branch_idx = len(stage.active_branches) - 1
         else:
-            idx = stage.branch_idx
+            # locate old's *current* index to avoid stale branch_idx
+            try:
+                idx = stage.active_branches.index(old)
+            except ValueError:
+                raise RuntimeError("old branch missing from active_branches")
+
+            stage.branch_idx = idx  # keep them in-sync
             remaining = stage.branch_budget.pop(old)
             stage.active_branches[idx] = new
 
