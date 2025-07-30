@@ -1277,17 +1277,21 @@ Observation: Candidates:
 [DB00945] relations=[Compound-causes-Side Effect]
             features=[name：Aspirin, node_type：Compound]
 
-Thought: Hop from Aspirin to find the side effect it causes.
+Thought:I have Retrieve Aspirin and DB00945 has relation Compound-causes-Side Effect. I should Hop from Aspirin to find the side effect it causes.
 Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
 
-Observation:
 Hop results via rel=Compound-causes-Side Effect (reverse=False):
-✔ from DB00945 → 1 hit ['C0021641']
+✔ from DB00945 → 3 hit ['C0021641', 'C0020550', 'C0030054']
 Union:
 [C0021641] relations=[Compound-causes-Side Effect]
          features=[name：Gastrointestinal hemorrhage, node_type：Side_Effect]
+[C0020550] relations=[Compound-causes-Side Effect]
+         features=[name：Dermatitis, node_type：Side_Effect]
+[C0030054] relations=[Compound-causes-Side Effect]
+         features=[name：Bronchospasm, node_type：Side_Effect]
 
-Thought: Hop from Aspirin to find the side effect it causes.
+
+Thought: I have Retrieve Aspirin and DB00945 has relation Compound-causes-Side Effect. I should Hop from Aspirin to find the side effect it causes..
 
 Observation:
 ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.
@@ -1298,8 +1302,8 @@ If the information you already have is enough to answer the question, call Finis
 2. ONE corrected Action JSON (change only what is necessary).
 
 
-Thought: I have retrieved Aspirin and its relations, and I have already hopped from it to find the side effects it causes. so now I have find the side effects of Benzyl Benzoate, I can call finish
-Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage"}}
+Thought: I have retrieved Aspirin and its relations, and I have already hopped from it to find the side effects it causes. so now I have find all the side effects of Aspirin, I can call finish
+Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, Dermatitis ,Bronchospasm"}}
 """
 
         prompt = header + example_block
