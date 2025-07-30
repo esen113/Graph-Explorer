@@ -12,6 +12,8 @@ Original file is located at
 run.py —— 执行单线 TOT (with Reflection) 并保存日志
 """
 import os
+# 每次分配最大块 32 MB，启用 expandable_segments 减碎片
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,max_split_size_mb:32"
 import json
 import argparse
 import logging

@@ -36,6 +36,9 @@ class ChatHFWrapper:
                 device_map=device_map,
                 trust_remote_code=True,
             )
+        # 权重按 channels_last 格式加载，可减碎片
+        if hasattr(self.model, "to") and hasattr(torch, "channels_last"):
+            self.model.to(memory_format=torch.channels_last)
         self.max_new_tokens = max_new_tokens
 
     def invoke(self, prompt: str, *, expect_json=False, **gen_kw) -> str:
@@ -53,10 +56,19 @@ class ChatHFWrapper:
             ids,
             max_new_tokens=self.max_new_tokens,
             do_sample=False,
+            use_cache=False,        # 关闭 KV-cache 减少峰值显存
             **gen_kw
         )
         reply = self.tok.decode(
             out[0][ids.shape[-1]:],
             skip_special_tokens=True
         )
+
+        # 及时释放生成阶段占用的张量，防碎片
+        del ids, out
+        if hasattr(torch, "cuda"):
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+
         return reply.strip()

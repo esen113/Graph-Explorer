@@ -125,6 +125,9 @@ class HFWrapper:
                 device_map=device_map,
                 trust_remote_code=True,
             )
+        # 权重按 channels_last 格式，进一步减碎片
+        if hasattr(self.model, "to") and hasattr(torch, "channels_last"):
+            self.model.to(memory_format=torch.channels_last)
 
         self.pipe = pipeline(
             "text-generation",
@@ -140,9 +143,17 @@ class HFWrapper:
         print(">>> [HFWrapper] prompt:", prompt.replace("\n", "\\n")[:200])
         if expect_json:
             prompt = prompt.rstrip() + "\n\n(Respond in pure JSON only.)"
-        out = self.pipe(prompt, **kw)[0]["generated_text"]
+        out = self.pipe(
+            prompt,
+            use_cache=False,        # 关闭 KV-cache
+            **kw
+        )[0]["generated_text"]
         print("<<< [HFWrapper] raw out:", out.replace("\n", "\\n")[:200])
         # —— end DEBUG —— #
+        if hasattr(torch, "cuda"):
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
         return out.strip()
 
 
