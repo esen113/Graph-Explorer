@@ -28,6 +28,8 @@ dependencies = [
     "huggingface-hub>=0.23",
     "sentencepiece",
     "safetensors",
+    "flash-attn>=2.4.0",
+    "torch>=2.2",
 ]
 
 # ——★ 可选 GPU 额外依赖 ★——
