@@ -168,3 +168,26 @@ def test_detector_auto_switch(dummy_agent):
     sm._refresh_backbone(sm.stack[-1])
     assert len(sm.stack) == 2
     assert sm.stack[-1].milestone.get("nxt") == "Gene"
+
+
+@pytest.mark.parametrize(
+    "base,tail,expected",
+    [
+        ("abcde", "cdef", "abcdef"),
+        ("abc", "xyz", "abcxyz"),
+        ("", "foo", "foo"),
+        ("foo", "", "foo"),
+    ],
+)
+def test_cat_unique_simple(dummy_agent, base, tail, expected):
+    sm = StageManager(dummy_agent)
+    assert sm._cat_unique(base, tail) == expected
+
+
+def test_cat_unique_limit(dummy_agent):
+    sm = StageManager(dummy_agent)
+    base = "a" * (MAX_BACKBONE_CHARS - 2)
+    tail = "aab"
+    res = sm._cat_unique(base, tail)
+    assert len(res) <= MAX_BACKBONE_CHARS
+    assert res.endswith("ab")
