@@ -6,45 +6,59 @@ build-backend = "setuptools.build_meta"
 name = "tot-agent"
 version = "0.1.0"
 description = "Graph Tree-of-Thought agent framework"
-authors = [{name = "Yifeng Chen"}]
+authors = [{ name = "Yifeng Chen" }]
 requires-python = ">=3.9"
 
 # ——★ 运行期核心依赖（CPU 通用）★——
 dependencies = [
     # LLM 接口
-    "openai>=1.12.0",                # 固定到今年稳定版
-    "langchain>=0.1.16",             # >=0.1 系列已剥离 OpenAI 集成
-    "langchain-openai>=0.1.0",       # ↖↖ 由该子包与 OpenAI 对齐
+    "openai>=1.12.0",
+    "langchain>=0.1.16",
+    "langchain-openai>=0.1.0",
+
     # 基础工具
-    "tqdm", "jsonlines", "networkx",
-    "numpy>=1.24", "pandas>=2.0", "inflect",
-    "gdown>=4.7",                # 2023-12+ 版本无 oauth2client 依赖
-    # 检索/Embedding
-    "sentence-transformers==2.7.0",    # 与 retriever 版本保持一致
-    # 轻量 Faiss：Linux & x86 Mac ok，M1 可选跳过
-    "faiss-cpu; platform_machine!='arm64'",
-    "transformers>=4.36",       # >=4.36 才有 chat_template 支持
+    "tqdm",
+    "jsonlines",
+    "networkx",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "inflect",
+    "gdown>=4.7",
+
+    # 检索 / Embedding
+    "sentence-transformers==2.7.0",
+    "faiss-cpu; platform_machine != 'arm64'",
+
+    # HuggingFace 生态
+    "transformers>=4.36",
     "accelerate>=0.29",
     "huggingface-hub>=0.23",
     "sentencepiece",
     "safetensors",
-    "flash-attn>=2.4.0",
+
+    # Torch（无 CUDA tag，CPU 环境可用；GPU 时由 extra 覆盖）
     "torch>=2.2",
 ]
 
-# ——★ 可选 GPU 额外依赖 ★——
+# ——★ 可选依赖 ★——
 [project.optional-dependencies]
+
+# GPU 加速包（A100 / CUDA 12.1 示例）
 gpu = [
-    # 让 pip 自动挑带 cu118/cu121 tag 的官方轮子
-    "torch>=2.2",
-    "torchvision>=0.18",
-    "torchaudio>=2.2",
-    # 纯 CUDA 插件（可按需）
+    # — Torch 三件套：显式指定 cu121 轮子 —
+    "torch==2.2.1+cu121 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "torchvision==0.18.1+cu121 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "torchaudio==2.2.1+cu121 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
+
+    # 性能插件
     "bitsandbytes>=0.43.1",
     "xformers>=0.0.25",
-    "flash-attn>=2.4.0"
+
+    # Flash‑Attention 2  (与 Torch 2.2 / cu121 ABI 对齐)
+    "flash-attn==2.5.9.post1 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
 
+# 纯 HuggingFace 客户端（如只做推理、无 GPU）
 hf = [
     "transformers>=4.36",
     "accelerate>=0.29",
@@ -55,3 +69,9 @@ hf = [
 
 [project.scripts]
 tot-cli = "tot.cli:main"
+
+# ——★ 额外仓库：让 pip 找到 flash‑attn 轮子 ★——
+[tool.pip]
+extra-index-url = [
+    "https://huggingface.github.io/flash-attn/whl/cu121/"
+]
