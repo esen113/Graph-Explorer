@@ -54,8 +54,6 @@ gpu = [
     "bitsandbytes>=0.43.1",
     "xformers>=0.0.25",
 
-    # Flash‑Attention 2  (与 Torch 2.2 / cu121 ABI 对齐)
-    "flash-attn==2.5.9.post1 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
 
 # 纯 HuggingFace 客户端（如只做推理、无 GPU）
@@ -70,8 +68,3 @@ hf = [
 [project.scripts]
 tot-cli = "tot.cli:main"
 
-# ——★ 额外仓库：让 pip 找到 flash‑attn 轮子 ★——
-[tool.pip]
-extra-index-url = [
-    "https://huggingface.github.io/flash-attn/whl/cu121/"
-]

@@ -123,9 +123,11 @@ class HFWrapper:
                 model_path,
                 torch_dtype=torch.float16,
                 device_map=device_map,
-                attn_implementation="flash_attention_2",
                 trust_remote_code=True,
             )
+        # 确保 KV‑cache 打开
+        if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
+            self.model.config.use_cache = True
         # 权重按 channels_last 格式，进一步减碎片
         if hasattr(self.model, "to") and hasattr(torch, "channels_last"):
             self.model.to(memory_format=torch.channels_last)
@@ -146,7 +148,7 @@ class HFWrapper:
             prompt = prompt.rstrip() + "\n\n(Respond in pure JSON only.)"
         out = self.pipe(
             prompt,
-            use_cache=False,        # 关闭 KV-cache
+            use_cache=True,         # ✅ 重新打开
             **kw
         )[0]["generated_text"]
         print("<<< [HFWrapper] raw out:", out.replace("\n", "\\n")[:200])
