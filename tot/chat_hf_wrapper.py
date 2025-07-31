@@ -34,9 +34,10 @@ class ChatHFWrapper:
                 model_path,
                 torch_dtype=torch.float16,
                 device_map=device_map,
-                attn_implementation="flash_attention_2",
                 trust_remote_code=True,
             )
+        if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
+            self.model.config.use_cache = True
         # 权重按 channels_last 格式加载，可减碎片
         if hasattr(self.model, "to") and hasattr(torch, "channels_last"):
             self.model.to(memory_format=torch.channels_last)
@@ -57,7 +58,7 @@ class ChatHFWrapper:
             ids,
             max_new_tokens=self.max_new_tokens,
             do_sample=False,
-            use_cache=False,        # 关闭 KV-cache 减少峰值显存
+            use_cache=True,         # ✅ 打开 KV‑cache
             **gen_kw
         )
         reply = self.tok.decode(
