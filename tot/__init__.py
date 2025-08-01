@@ -3,7 +3,7 @@ import os
 import subprocess
 
 DATA_DIR = Path(__file__).parent / "data"
-need_files = ["graph.json", "my_precomputed_embeddings.pkl"]
+need_files = ["graph.json"]
 
 def ensure_data():
     if os.environ.get("TOT_SKIP_DOWNLOAD"):

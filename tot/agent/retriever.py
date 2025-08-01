@@ -15,6 +15,7 @@ from typing import List, Dict, Tuple
 import faiss
 import numpy as np
 import sentence_transformers
+import torch
 from tqdm import tqdm
 
 # ---- similarity filter (new) -----------------------------------------------
@@ -23,6 +24,49 @@ MAX_K   = 3             # 最多取多少个候选送给 LLM
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Mapping from dataset name to node type → text fields used for embeddings
+NODE_TEXT_KEYS: Dict[str, Dict[str, List[str]]] = {
+    "maple": {
+        "paper": ["title"],
+        "author": ["name"],
+        "venue": ["name"],
+    },
+    "amazon": {
+        "item": ["title"],
+        "brand": ["name"],
+    },
+    "biomedical": {
+        "Anatomy": ["name"],
+        "Biological_Process": ["name"],
+        "Cellular_Component": ["name"],
+        "Compound": ["name"],
+        "Disease": ["name"],
+        "Gene": ["name"],
+        "Molecular_Function": ["name"],
+        "Pathway": ["name"],
+        "Pharmacologic_Class": ["name"],
+        "Side_Effect": ["name"],
+        "Symptom": ["name"],
+    },
+    "legal": {
+        "opinion": ["plain_text"],
+        "opinion_cluster": ["syllabus"],
+        "docket": ["pacer_case_id", "case_name"],
+        "court": ["full_name"],
+    },
+    "goodreads": {
+        "book": ["title"],
+        "author": ["name"],
+        "publisher": ["name"],
+        "series": ["title"],
+    },
+    "dblp": {
+        "paper": ["title"],
+        "author": ["name", "organization"],
+        "venue": ["name"],
+    },
+}
 
 def safe_strip_quotes(s: str) -> str:
     """
@@ -35,29 +79,56 @@ def safe_strip_quotes(s: str) -> str:
     return s.strip()
 
 class Retriever:
-    """
-    Loads precomputed embeddings from pkl,
-    builds a Faiss index (CPU or GPU),
-    can search by text query,
-    can map doc -> graph data.
-    """
+    """Vector search helper with optional on-the-fly embedding generation."""
+
     def __init__(
         self,
         embedding_pkl: str,
         graph: Dict,
         embed_model_name: str = "sentence-transformers/all-mpnet-base-v2",
-        use_gpu: bool = False
+        use_gpu: bool = False,
+        node_text_keys: Dict[str, List[str]] | None = None,
+        cache: bool = True,
+        cache_dir: str | None = None,
     ):
-        logger.info("Loading precomputed embeddings from: %s", embedding_pkl)
-        with open(embedding_pkl, 'rb') as f:
-            self.embeds, self.doc_lookup, self.doc_type = pickle.load(f)
-        logger.info(f"Embedding shape={self.embeds.shape}, doc_lookup size={len(self.doc_lookup)}")
+        logger.info("Initializing Retriever...")
 
         self.graph = graph
-        self.use_gpu = use_gpu
+        self.use_gpu = use_gpu and torch.cuda.is_available()
+        if use_gpu and not self.use_gpu:
+            logger.warning("use_gpu=True but CUDA is not available. Falling back to CPU.")
 
-        logger.info("Loading query model for search: %s", embed_model_name)
         self.query_model = sentence_transformers.SentenceTransformer(embed_model_name)
+        if self.use_gpu:
+            self.query_model = self.query_model.to(torch.device("cuda"))
+
+        if cache_dir is None and embedding_pkl:
+            cache_dir = os.path.dirname(embedding_pkl)
+
+        if cache and embedding_pkl and os.path.isfile(embedding_pkl):
+            logger.info("Loading precomputed embeddings from: %s", embedding_pkl)
+            with open(embedding_pkl, "rb") as f:
+                self.embeds, self.doc_lookup, self.doc_type = pickle.load(f)
+            faiss.normalize_L2(self.embeds)
+            logger.info(
+                "Embedding shape=%s, doc_lookup size=%d",
+                self.embeds.shape,
+                len(self.doc_lookup),
+            )
+        else:
+            logger.info("Precomputed embedding file not found. Generating embeddings now...")
+            if node_text_keys is None:
+                raise ValueError("node_text_keys mapping is required to generate embeddings.")
+            docs, ids, types = self._process_graph_text(node_text_keys)
+            embeds = self.query_model.encode(docs, show_progress_bar=True, batch_size=64)
+            embeds = np.asarray(embeds, dtype="float32")
+            faiss.normalize_L2(embeds)
+            self.embeds, self.doc_lookup, self.doc_type = embeds, ids, types
+            if cache and embedding_pkl:
+                os.makedirs(os.path.dirname(embedding_pkl), exist_ok=True)
+                with open(embedding_pkl, "wb") as f:
+                    pickle.dump([embeds, ids, types], f)
+                logger.info("Saved embeddings to %s", embedding_pkl)
 
         self.build_index()
 
@@ -70,12 +141,42 @@ class Retriever:
         self.index.add(self.embeds)
 
         if self.use_gpu:
-            logger.info("Moving index to GPU (faiss.index_cpu_to_all_gpus)...")
-            ngpu = faiss.get_num_gpus()
-            if ngpu <= 0:
-                logger.warning("No GPU found for FAISS, index remains on CPU.")
-            else:
-                self.index = faiss.index_cpu_to_all_gpus(self.index)
+            try:
+                self._move_index_to_gpu()
+            except (faiss.GpuClonerError, RuntimeError) as e:
+                logger.warning("Move to GPU failed (%s). Keep index on CPU.", e)
+
+    def _move_index_to_gpu(self):
+        logger.info("Moving index to GPU (faiss.index_cpu_to_all_gpus)...")
+        ngpu = faiss.get_num_gpus()
+        if ngpu <= 0:
+            raise faiss.GpuClonerError("no GPU available")
+        self.index = faiss.index_cpu_to_all_gpus(self.index)
+
+    def _process_graph_text(self, node_text_keys: Dict[str, List[str]]):
+        docs: List[str] = []
+        ids: List[str] = []
+        types: List[str] = []
+        for node_set_key, nodes in self.graph.items():
+            if not node_set_key.endswith("_nodes"):
+                continue
+            node_type = node_set_key.replace("_nodes", "")
+            if node_type not in node_text_keys:
+                logger.warning("No text key mapping for node type '%s', skipping.", node_type)
+                continue
+            text_field = node_text_keys[node_type][0]
+            logger.info("Extracting text for node type: %s", node_type)
+            for nid, node_data in nodes.items():
+                text_val = ""
+                if isinstance(node_data, dict):
+                    if text_field in node_data:
+                        text_val = node_data[text_field]
+                    elif isinstance(node_data.get("features"), dict):
+                        text_val = node_data["features"].get(text_field, "")
+                docs.append(str(text_val))
+                ids.append(nid)
+                types.append(node_type)
+        return docs, ids, types
 
     # -------------------- new search API --------------------
     def search_single_score(self, query_text: str, top_k: int = 1):

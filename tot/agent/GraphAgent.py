@@ -159,13 +159,22 @@ class GraphAgent:
             if os.path.isabs(args.embedding_pkl)
             else os.path.join(args.path, args.embedding_pkl)
         )
-        from .retriever import Retriever, MIN_SIM, MAX_K
+        from .retriever import Retriever, NODE_TEXT_KEYS, MIN_SIM, MAX_K
+
+        text_keys_map = NODE_TEXT_KEYS.get(args.dataset)
+        if text_keys_map is None:
+            logger.warning(
+                "No predefined text key mapping for dataset '%s'.", args.dataset
+            )
 
         self.retriever = Retriever(
             embedding_pkl=embed_path,
             graph=self.graph,
             embed_model_name=args.embed_model_name,
             use_gpu=args.faiss_gpu,
+            node_text_keys=text_keys_map,
+            cache=True,
+            cache_dir=args.path,
         )
 
         # optional planner hint
