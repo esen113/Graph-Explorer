@@ -38,14 +38,14 @@ Provide your dataset path and either an OpenAI API key or a local model path to 
 
 ## Quick Start
 
-Download the graph data and embeddings (about ~1GB) with the helper script:
+Download the graph data (about ~1GB) with the helper script:
 
 ```bash
 bash scripts/get_data.sh
 ```
 
-This will place `graph.json`, `my_precomputed_embeddings.pkl` and other files
-under `tot/data/`.
+This will place `graph.json` and other files under `tot/data/`.
+The embeddings will be generated automatically on first run.
 
 Then run the example program. Using the OpenAI API:
 
