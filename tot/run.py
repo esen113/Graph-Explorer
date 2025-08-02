@@ -75,9 +75,18 @@ def _trace_single_chain(root_node):
 
 def main():
     ap = argparse.ArgumentParser("Run Single-line TOT with Reflection (GraphAgent)")
-    ap.add_argument("--dataset", default="biomedical")
-    ap.add_argument("--path", required=True,
-                    help="Dataset folder containing graph.json & data.json")
+    ap.add_argument(
+        "--dataset",
+        "--data",
+        dest="dataset",
+        default="biomedical",
+        help="选择使用的数据集名称（对应 tot/data 下子目录）",
+    )
+    ap.add_argument(
+        "--path",
+        default=None,
+        help="数据集文件夹路径（包含 graph.json 和 data.json，默认为 tot/data/<dataset>）",
+    )
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--openai_api_key", help="OpenAI API Key")
     group.add_argument("--model_path", help="Path to local HF model")
@@ -116,6 +125,11 @@ def main():
     )
 
     args = ap.parse_args()
+
+    if args.path is None:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        default_data_root = os.path.join(base_dir, "data")
+        args.path = os.path.join(default_data_root, args.dataset)
 
     if args.llm_backend == "openai" and not args.openai_api_key:
         ap.error("--openai requires --openai_api_key")
