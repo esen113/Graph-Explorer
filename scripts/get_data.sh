@@ -18,25 +18,31 @@ fi
 DATA_DIR="tot/data/$DATASET"
 mkdir -p "$DATA_DIR"
 
+# 如已存在 graph.json 则跳过下载
+if [ -f "$DATA_DIR/graph.json" ]; then
+    echo "[✓] $DATASET 的 graph.json 已存在，跳过下载"
+    exit 0
+fi
+
 # ---- 选择对应的 Google Drive 文件 ID --------------------------------------
 case "$DATASET" in
   amazon)
-    FILE_ID="REPLACE_WITH_AMAZON_FILE_ID"    # TODO: 替换为真实文件 ID
+    FILE_ID="wUqyNo1hLydhnREn3USPG94Dswf7k6EFp"
     ;;
   biomedical)
-    FILE_ID="REPLACE_WITH_BIOMEDICAL_FILE_ID"    # TODO: 替换为真实文件 ID
+    FILE_ID="S4BDT7SO2s9yKzpJEuYX9zQPxHAfCNxBK"
     ;;
   goodreads)
-    FILE_ID="REPLACE_WITH_GOODREADS_FILE_ID"    # TODO: 替换为真实文件 ID
+    FILE_ID="3COBmbVxOmHE3A2miP0tSj4DZ4EzdIF0B"
     ;;
   legal)
-    FILE_ID="REPLACE_WITH_LEGAL_FILE_ID"    # TODO: 替换为真实文件 ID
+    FILE_ID="gcxwnuasaByQBkCxwZPtrZMlG72Ic8NUF"
     ;;
   maple)
-    FILE_ID="REPLACE_WITH_MAPLE_FILE_ID"    # TODO: 替换为真实文件 ID
+    FILE_ID="ZklsbF8PgB5bitYTaRNjss1kk81ixEDre"
     ;;
   dblp)
-    FILE_ID="REPLACE_WITH_DBLP_FILE_ID"    # TODO: 替换为真实文件 ID
+    FILE_ID="4zVm3ZVQawvRSzu9xdmRT9EX1f8hsGZsY"
     ;;
   *)
     echo "未知的数据集: $DATASET" >&2
@@ -52,5 +58,5 @@ if importlib.util.find_spec("gdown") is None:
 PY
 
 echo "[↓] 正在下载 $DATASET 的 graph.json ..."
-gdown --id "$FILE_ID" --output "$DATA_DIR/graph.json" --quiet --no-cookies
+gdown --id "$FILE_ID" --output "$DATA_DIR/graph.json" --no-cookies --fuzzy --quiet
 echo "[✓] $DATASET 的 graph.json 已保存至 $DATA_DIR/graph.json"
