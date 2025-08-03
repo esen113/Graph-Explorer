@@ -15,4 +15,4 @@ def ensure_data():
         subprocess.check_call(["bash", str(script)])
         print("\u2705 数据已就绪！\n")
 
-ensure_data()
+#ensure_data()
