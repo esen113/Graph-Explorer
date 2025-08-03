@@ -30,7 +30,7 @@ case "$DATASET" in
     FILE_ID="wUqyNo1hLydhnREn3USPG94Dswf7k6EFp"
     ;;
   biomedical)
-    FILE_ID="S4BDT7SO2s9yKzpJEuYX9zQPxHAfCNxBK"
+    FILE_ID="19cD-rw2JD92wteQy3XkAFl-TTDO7GJB5"
     ;;
   goodreads)
     FILE_ID="3COBmbVxOmHE3A2miP0tSj4DZ4EzdIF0B"
