@@ -17,14 +17,16 @@ def extract_relations_simple(
     """
     # ---------- 1. 构造 Prompt ----------
     system_prompt = (
-        "You are an extraction agent.\n"
-        "Only use the *exact* entity names given below (case–insensitive match is OK).\n"
-        "Return ONE JSON object with a key \"relations\".\n"
-        "Each relation = [Subject, Predicate, ObjectOrList].\n"
-        "Predicate = main verb or preposition **as it appears in the query** "
-        "(use underscore to join multi‑word phrases).\n"
-        "Do NOT invent extra entities. Do NOT output any text outside the JSON."
+    "You are an extraction agent.\n"
+    "Only use the EXACT entity names below (case-insensitive ok).\n"
+    "Return ONE JSON with key \"relations\" and nothing else.\n"
+    "Each relation = [Subject, Predicate, ObjectOrList].\n"
+    "Predicate MUST be either:\n"
+    "  a) one of these verbs {treats, alleviates, causes}\n"
+    "  b) one of these prepositions {in, on, at, under, for}\n"
+    "Do NOT invent new entities."
     )
+
 
     node_lines = "\n".join(f"{name}: {etype}" for name, etype in entities.items())
     user_prompt = f"Query: {question}\nNodes:\n{node_lines}"
