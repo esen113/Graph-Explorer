@@ -11,7 +11,7 @@ logger = logging.getLogger("tot.planner")
 from .entity_resolver import resolve_entities
 from .keyword_extractor import extract_keywords
 from .path_finder import enumerate_type_paths, reverse_map
-from .type_classifier import NODE_TYPES, classify_keywords
+from .type_classifier import classify_keywords
 
 
 @dataclass

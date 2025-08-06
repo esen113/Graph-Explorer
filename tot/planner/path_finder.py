@@ -8,85 +8,33 @@ import logging
 
 logger = logging.getLogger("tot.planner")
 
-type_constraints: Dict[str, Set[str]] = {
-    "Anatomy": {
-        "Anatomy-downregulates-Gene",
-        "Anatomy-expresses-Gene",
-        "Anatomy-upregulates-Gene",
-    },
-    "Compound": {
-        "Compound-binds-Gene",
-        "Compound-causes-Side Effect",
-        "Compound-downregulates-Gene",
-        "Compound-palliates-Disease",
-        "Compound-resembles-Compound",
-        "Compound-treats-Disease",
-        "Compound-upregulates-Gene",
-    },
-    "Disease": {
-        "Disease-associates-Gene",
-        "Disease-downregulates-Gene",
-        "Disease-localizes-Anatomy",
-        "Disease-presents-Symptom",
-        "Disease-resembles-Disease",
-        "Disease-upregulates-Gene",
-    },
-    "Gene": {
-        "Gene-covaries-Gene",
-        "Gene-interacts-Gene",
-        "Gene-participates-Biological Process",
-        "Gene-participates-Cellular Component",
-        "Gene-participates-Molecular Function",
-        "Gene-participates-Pathway",
-        "Gene-regulates-Gene",
-    },
-    "Pharmacologic Class": {
-        "Pharmacologic Class-includes-Compound",
-    },
-}
-
-reverse_map: Dict[str, Tuple[str, str]] = {
-    # Anatomy →
-    "Anatomy-downregulates-Gene": ("Anatomy", "Gene"),
-    "Anatomy-expresses-Gene":     ("Anatomy", "Gene"),
-    "Anatomy-upregulates-Gene":   ("Anatomy", "Gene"),
-    # Compound →
-    "Compound-binds-Gene":         ("Compound", "Gene"),
-    "Compound-causes-Side Effect": ("Compound", "Side Effect"),
-    "Compound-downregulates-Gene": ("Compound", "Gene"),
-    "Compound-palliates-Disease":  ("Compound", "Disease"),
-    "Compound-resembles-Compound": ("Compound", "Compound"),
-    "Compound-treats-Disease":     ("Compound", "Disease"),
-    "Compound-upregulates-Gene":   ("Compound", "Gene"),
-    # Disease →
-    "Disease-associates-Gene":    ("Disease", "Gene"),
-    "Disease-downregulates-Gene": ("Disease", "Gene"),
-    "Disease-localizes-Anatomy":  ("Disease", "Anatomy"),
-    "Disease-presents-Symptom":   ("Disease", "Symptom"),
-    "Disease-resembles-Disease":  ("Disease", "Disease"),
-    "Disease-upregulates-Gene":   ("Disease", "Gene"),
-    # Gene →
-    "Gene-covaries-Gene":                     ("Gene", "Gene"),
-    "Gene-interacts-Gene":                   ("Gene", "Gene"),
-    "Gene-participates-Biological Process":  ("Gene", "Biological Process"),
-    "Gene-participates-Cellular Component":  ("Gene", "Cellular Component"),
-    "Gene-participates-Molecular Function":  ("Gene", "Molecular Function"),
-    "Gene-participates-Pathway":             ("Gene", "Pathway"),
-    "Gene-regulates-Gene":                   ("Gene", "Gene"),
-    # Pharmacologic Class →
-    "Pharmacologic Class-includes-Compound": ("Pharmacologic Class", "Compound"),
-}
-
-edge_idx: Dict[Tuple[str, str], Set[str]] = {}
-for predicate, (src, dst) in reverse_map.items():
-    edge_idx.setdefault((src, dst), []).append(predicate)
-    edge_idx.setdefault((dst, src), []).append(predicate)
-# Build adjacency list once
-
+# Reverse map and adjacency information are populated from dataset config
+reverse_map: Dict[str, Tuple[str, str]] = {}
+edge_idx: Dict[Tuple[str, str], List[str]] = {}
 adj: Dict[str, Set[str]] = {}
-for _, (src, dst) in reverse_map.items():
-    adj.setdefault(src, set()).add(dst)
-    adj.setdefault(dst, set()).add(src)
+
+
+def set_reverse_map(rmap: Dict[str, Tuple[str, str]]):
+    """Configure global reverse_map and derived indices."""
+    global reverse_map, edge_idx, adj
+    reverse_map = dict(rmap)
+    edge_idx = {}
+    for predicate, (src, dst) in reverse_map.items():
+        edge_idx.setdefault((src, dst), []).append(predicate)
+        edge_idx.setdefault((dst, src), []).append(predicate)
+    adj = {}
+    for _, (src, dst) in reverse_map.items():
+        adj.setdefault(src, set()).add(dst)
+        adj.setdefault(dst, set()).add(src)
+
+
+# Default to biomedical dataset for backwards compatibility in tests
+try:  # pragma: no cover
+    from tot.data.biomedical.graph_config import REVERSE_MAP as _DEFAULT_REVERSE_MAP
+
+    set_reverse_map(_DEFAULT_REVERSE_MAP)
+except Exception:  # pragma: no cover
+    set_reverse_map({})
 
 
 def enumerate_type_paths(

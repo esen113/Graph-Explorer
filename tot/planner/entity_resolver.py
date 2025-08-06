@@ -17,13 +17,6 @@ import logging
 
 logger = logging.getLogger("tot.planner")
 
-
-NODE_TYPES = [
-    "Anatomy", "Biological Process", "Cellular Component", "Compound",
-    "Disease", "Gene", "Molecular Function", "Pathway",
-    "Pharmacologic Class", "Side Effect", "Symptom",
-]
-
 # 最低相似度阈值（可按需要微调）
 MIN_SCORE = 0.70
 # ★ 新增：高置信度直接命中的阈值

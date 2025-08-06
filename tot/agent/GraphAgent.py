@@ -222,10 +222,21 @@ class GraphAgent:
                 k: set(v) for k, v in getattr(cfg, "TYPE_CONSTRAINTS", {}).items()
             }
             self.reverse_map = dict(getattr(cfg, "REVERSE_MAP", {}))
+
+            # Sync planner modules with dataset-specific configuration
+            from tot.planner import path_finder as _pf, type_classifier as _tc
+
+            _tc.set_node_types(list(getattr(cfg, "NODE_TYPES", [])))
+            _pf.set_reverse_map(self.reverse_map)
         else:
             self._nodetype_keywords = set()
             self.type_constraints = {}
             self.reverse_map = {}
+
+            from tot.planner import path_finder as _pf, type_classifier as _tc
+
+            _tc.set_node_types([])
+            _pf.set_reverse_map({})
 
         # -------- NEW ★ build a global whitelist of relations --------
         self.allowed_relations: Set[str] = set()
