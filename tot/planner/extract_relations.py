@@ -4,7 +4,8 @@ from typing import Dict
 def extract_relations_simple(
         question: str,
         entities: Dict[str, str],
-        llm,                       # 你的 LLM 调用对象
+        llm,
+        temperature: float = 0.3,# 你的 LLM 调用对象
         max_retry: int = 2) -> Dict:
     """
     最小化的关系抽取函数：
