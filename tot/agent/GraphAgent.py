@@ -29,6 +29,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 """
 
 import os, re, json, copy, logging, random, datetime, uuid, string
+import importlib.util
 from typing import List, Dict, Any, Set
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
@@ -188,19 +189,7 @@ class GraphAgent:
         self.detector = None
 
         # \u3010NEW\u3011keywords representing node types
-        self._nodetype_keywords = {
-            "anatomy",
-            "biological process",
-            "cellular component",
-            "compound",
-            "disease",
-            "gene",
-            "molecular function",
-            "pathway",
-            "pharmacologic class",
-            "side effect",
-            "symptom",
-        }
+        self._nodetype_keywords: Set[str] = set()
 
         # root_state_tpl 初始化：加上 allow_multi_src=False
         self.root_state_tpl = {
@@ -222,79 +211,21 @@ class GraphAgent:
         # 实例化阶段管理器（传入 self 便于内部访问 LLM 等）
         self.stage_mgr = StageManager(self)
 
-        # type constraints(正向)
-        self.type_constraints: Dict[str, Set[str]] = {
-            "Anatomy": {
-                "Anatomy-downregulates-Gene",
-                "Anatomy-expresses-Gene",
-                "Anatomy-upregulates-Gene",
-            },
-            "Compound": {
-                "Compound-binds-Gene",
-                "Compound-causes-Side Effect",
-                "Compound-downregulates-Gene",
-                "Compound-palliates-Disease",
-                "Compound-resembles-Compound",
-                "Compound-treats-Disease",
-                "Compound-upregulates-Gene",
-            },
-            "Disease": {
-                "Disease-associates-Gene",
-                "Disease-downregulates-Gene",
-                "Disease-localizes-Anatomy",
-                "Disease-presents-Symptom",
-                "Disease-resembles-Disease",
-                "Disease-upregulates-Gene",
-            },
-            "Gene": {
-                "Gene-covaries-Gene",
-                "Gene-interacts-Gene",
-                "Gene-participates-Biological Process",
-                "Gene-participates-Cellular Component",
-                "Gene-participates-Molecular Function",
-                "Gene-participates-Pathway",
-                "Gene-regulates-Gene",
-            },
-            "Pharmacologic Class": {
-                "Pharmacologic Class-includes-Compound",
-            },
-        }
-
-        # 反向映射: e.g. "Disease-presents-Symptom": ("Disease","Symptom") => means forward=Disease->Symptom
-        self.reverse_map: Dict[str, Tuple[str, str]] = {
-            # Anatomy →
-            "Anatomy-downregulates-Gene": ("Anatomy", "Gene"),
-            "Anatomy-expresses-Gene": ("Anatomy", "Gene"),
-            "Anatomy-upregulates-Gene": ("Anatomy", "Gene"),
-            # Compound →
-            "Compound-binds-Gene": ("Compound", "Gene"),
-            "Compound-causes-Side Effect": ("Compound", "Side Effect"),
-            "Compound-downregulates-Gene": ("Compound", "Gene"),
-            "Compound-palliates-Disease": ("Compound", "Disease"),
-            "Compound-resembles-Compound": ("Compound", "Compound"),
-            "Compound-treats-Disease": ("Compound", "Disease"),
-            "Compound-upregulates-Gene": ("Compound", "Gene"),
-            # Disease →
-            "Disease-associates-Gene": ("Disease", "Gene"),
-            "Disease-downregulates-Gene": ("Disease", "Gene"),
-            "Disease-localizes-Anatomy": ("Disease", "Anatomy"),
-            "Disease-presents-Symptom": ("Disease", "Symptom"),
-            "Disease-resembles-Disease": ("Disease", "Disease"),
-            "Disease-upregulates-Gene": ("Disease", "Gene"),
-            # Gene →
-            "Gene-covaries-Gene": ("Gene", "Gene"),
-            "Gene-interacts-Gene": ("Gene", "Gene"),
-            "Gene-participates-Biological Process": ("Gene", "Biological Process"),
-            "Gene-participates-Cellular Component": ("Gene", "Cellular Component"),
-            "Gene-participates-Molecular Function": ("Gene", "Molecular Function"),
-            "Gene-participates-Pathway": ("Gene", "Pathway"),
-            "Gene-regulates-Gene": ("Gene", "Gene"),
-            # Pharmacologic Class →
-            "Pharmacologic Class-includes-Compound": (
-                "Pharmacologic Class",
-                "Compound",
-            ),
-        }
+        # 加载数据集特定的图配置
+        cfg_path = os.path.join(args.path, "graph_config.py")
+        if os.path.isfile(cfg_path):
+            spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
+            cfg = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cfg)  # type: ignore[attr-defined]
+            self._nodetype_keywords = set(getattr(cfg, "NODETYPE_KEYWORDS", set()))
+            self.type_constraints = {
+                k: set(v) for k, v in getattr(cfg, "TYPE_CONSTRAINTS", {}).items()
+            }
+            self.reverse_map = dict(getattr(cfg, "REVERSE_MAP", {}))
+        else:
+            self._nodetype_keywords = set()
+            self.type_constraints = {}
+            self.reverse_map = {}
 
         # -------- NEW ★ build a global whitelist of relations --------
         self.allowed_relations: Set[str] = set()
