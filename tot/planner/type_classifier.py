@@ -17,12 +17,35 @@ logger = logging.getLogger("tot.planner")
 import inflect
 p = inflect.engine()
 
+# ``NODE_TYPES`` is populated from dataset-specific ``graph_config``.
+# GraphAgent will call ``set_node_types`` during initialization.
+NODE_TYPES: List[str] = []
 
-NODE_TYPES = [
-    "Anatomy", "Biological Process", "Cellular Component", "Compound",
-    "Disease", "Gene", "Molecular Function", "Pathway",
-    "Pharmacologic Class", "Side Effect", "Symptom",
-]
+# Mapping from normalized form to canonical node type
+CANONICAL_NORM: Dict[str, str] = {}
+
+
+def set_node_types(node_types: List[str]):
+    """Configure the global node-type list from dataset config."""
+    global NODE_TYPES, CANONICAL_NORM
+    NODE_TYPES = list(node_types)
+    CANONICAL_NORM = {
+        re.sub(r"\s+", " ", p.singular_noun(t.lower()) or t.lower()).strip(): t
+        for t in NODE_TYPES
+    }
+    try:  # _load_sim_model may not be defined yet during import
+        _load_sim_model.cache_clear()
+    except NameError:  # pragma: no cover - harmless during early import
+        pass
+
+
+# Default to biomedical dataset for backward compatibility in tests
+try:  # pragma: no cover - best effort import
+    from tot.data.biomedical.graph_config import NODE_TYPES as _DEFAULT_NODE_TYPES
+
+    set_node_types(_DEFAULT_NODE_TYPES)
+except Exception:  # pragma: no cover
+    set_node_types([])
 
 # ---- similarity-based type classifier (global model) ---------------------
 _SIM_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
@@ -54,11 +77,6 @@ def _normalize(token: str) -> str:
 
 
 # ------ canonical normalization ------
-CANONICAL_NORM = {
-    re.sub(r"\s+", " ", p.singular_noun(t.lower()) or t.lower()).strip(): t
-    for t in NODE_TYPES
-}
-
 
 def as_canonical(word: str) -> str | None:
     """大小写、复数统一后，若是合法 node-type 则返回其规范写法，否则 None"""

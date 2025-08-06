@@ -1,16 +1,22 @@
-NODETYPE_KEYWORDS = {
-    "anatomy",
-    "biological process",
-    "cellular component",
-    "compound",
-    "disease",
-    "gene",
-    "molecular function",
-    "pathway",
-    "pharmacologic class",
-    "side effect",
-    "symptom",
-}
+"""Graph configuration for the biomedical dataset."""
+
+# Canonical node types in the biomedical knowledge graph
+NODE_TYPES = [
+    "Anatomy",
+    "Biological Process",
+    "Cellular Component",
+    "Compound",
+    "Disease",
+    "Gene",
+    "Molecular Function",
+    "Pathway",
+    "Pharmacologic Class",
+    "Side Effect",
+    "Symptom",
+]
+
+# Lower-cased variants used for quick keyword checks
+NODETYPE_KEYWORDS = {t.lower() for t in NODE_TYPES}
 
 TYPE_CONSTRAINTS = {
     "Anatomy": {
