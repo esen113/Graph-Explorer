@@ -1,24 +1,34 @@
-# subgraph_builder.py  (v2.1: predicate‑agnostic, robust type token check, skip illegal edges)
+# subgraph_builder.py  (v2.3: predicate‑agnostic + multi-type disambiguation)
 # ===========================================================================================
 """
-Turn extracted relations into a minimal subgraph JSON (predicate-agnostic).
+Turn extracted relations into a minimal, schema-valid subgraph JSON (predicate-agnostic).
 
-Key behaviors
--------------
-* Ignore the predicate string during validation.
-  Accept an edge iff the (src_type, dst_type) pair exists in graph_cfg.TYPE_CONSTRAINTS
-  (treated as undirected: either direction qualifies).
-* Every constant becomes an anchor. Every node-type token becomes a variable ('*').
-* If a type token's case differs (e.g. 'compound'), we normalize it via NODETYPE_KEYWORDS.
+Enhancements in this version
+----------------------------
+1) Robust type-token detection:
+   - Use graph_cfg.NODETYPE_KEYWORDS (case-insensitive) to recognize type tokens
+     and normalize to canonical spelling in graph_cfg.NODE_TYPES.
+2) Predicate-agnostic validation:
+   - We ignore the predicate string entirely when validating edges.
+   - An edge is accepted iff (src_type, dst_type) is a legal type pair
+     induced from graph_cfg.TYPE_CONSTRAINTS. Direction is treated as undirected.
+3) Multi-type entity disambiguation:
+   - entity_resolver(token) may return multiple candidate node types for the same constant.
+   - We try all type-combinations up to 'max_combo' (configurable), score each by
+     how many relations become valid, pick the best. If combinations explode, fall back
+     to a greedy local scoring that still prefers legal pairs with already-decided neighbors.
+4) Illegal edges never crash the batch:
+   - We log warnings and skip the specific edges.
 
 Inputs (caller must provide)
 ----------------------------
-relations        : List[List[str]]   # e.g. [["Compound","treats","malaria"], ...]
+relations        : List[List[str]]   # [["Compound","treats","malaria"], ...]
 graph_cfg        : module/dict exposing NODE_TYPES, TYPE_CONSTRAINTS, NODETYPE_KEYWORDS (optional)
 type_classifier  : callable(keywords:list[str]) -> {"types":[...], "entities":[...]}
 entity_resolver  : callable(entity_tokens:list[str], retriever, question:str) -> {token:[node_type,...]}
-retriever        : any (forwarded to entity_resolver)
-original_question: str  (optional, forwarded to entity_resolver)
+retriever        : any   (forwarded to entity_resolver)
+original_question: str   (optional, forwarded to entity_resolver)
+max_combo        : int   (optional, cap for exhaustive disambiguation; default 2048)
 
 Output
 ------
@@ -30,9 +40,12 @@ dict with keys:
   }
 """
 
+from __future__ import annotations
 import re
 import unicodedata
 import logging
+import itertools
+from typing import Dict, List, Tuple, Set
 
 logger = logging.getLogger("tot.planner.subgraph_builder")
 
@@ -51,14 +64,33 @@ def _abbr(tp: str) -> str:
     return (parts[0][:3] if len(parts) == 1 else "".join(p[0] for p in parts)).lower()
 
 
+def _build_legal_pairs(type_constraints) -> Set[Tuple[str, str]]:
+    """Induce an undirected set of legal type-pairs from TYPE_CONSTRAINTS (predicate-agnostic)."""
+    legal_pairs: Set[Tuple[str, str]] = set()
+    for _, triples in (type_constraints or {}).items():
+        for triple in triples:  # e.g. "Compound-treats-Disease"
+            try:
+                a, _, b = triple.split("-", 2)
+                legal_pairs.add((a, b))
+                legal_pairs.add((b, a))
+            except Exception:
+                logger.warning("[subgraph_builder] Malformed constraint triple: %r", triple)
+    return legal_pairs
+
+
 # ------------- main --------------------
-def build_subgraph(relations,
+def build_subgraph(relations: List[List[str]],
                    graph_cfg,
                    type_classifier,
                    entity_resolver,
                    *,
                    retriever=None,
-                   original_question=""):
+                   original_question: str = "",
+                   max_combo: int = 2048) -> Dict:
+    """
+    Build a subgraph with variable/anchor nodes and validated edges (predicate-agnostic),
+    disambiguating multi-typed constants by trying type combinations up to 'max_combo'.
+    """
 
     # -- load config facets (module or dict-like) --------------------------------
     node_types = getattr(graph_cfg, "NODE_TYPES", [])
@@ -68,17 +100,20 @@ def build_subgraph(relations,
     # lower -> canonical type name
     canon_by_lower = {t.lower(): t for t in node_types}
 
-    # 1) collect raw tokens (subjects & objects only; caller should have flattened any list objects)
-    tokens = {w for s, _, o in relations for w in (s, o)}
+    # Precompute legal undirected pairs, predicate-agnostic
+    legal_pairs = _build_legal_pairs(type_constraints)
 
-    # 2) split into type tokens vs entity tokens
-    #    (A) classifier gives us what types are present (canonical names)
-    kw_label = type_classifier(list(tokens))
+    # 1) collect raw tokens (subjects & objects only; caller should have flattened list objects)
+    tokens: Set[str] = {w for s, _, o in relations for w in (s, o)}
+
+    # 2) split into type tokens vs entity tokens (robust)
+    #    (A) classifier reports canonical type names present
+    kw_label = type_classifier(list(tokens)) or {}
     classifier_type_set = set(kw_label.get("types", []))
 
     #    (B) robust token->type mapping using NODETYPE_KEYWORDS (case-insensitive)
-    tok2var_type = {}      # token -> canonical type (for variable nodes)
-    entity_tokens = set()  # tokens that are not recognized as node-type names
+    tok2var_type: Dict[str, str] = {}   # token -> canonical type (for variable nodes)
+    entity_tokens: Set[str] = set()     # tokens not recognized as node-type names
 
     for tok in tokens:
         low = tok.lower().strip()
@@ -86,7 +121,6 @@ def build_subgraph(relations,
             # normalize to canonical spelling from NODE_TYPES
             tp = canon_by_lower.get(low)
             if not tp:
-                # extremely defensive: shouldn't happen if node_kw derived from node_types
                 logger.warning("[subgraph_builder] Type keyword '%s' not in canonical map; keeping raw token", tok)
                 tp = tok
             tok2var_type[tok] = tp
@@ -97,21 +131,106 @@ def build_subgraph(relations,
             entity_tokens.add(tok)
 
     # 3) resolve entities → candidate types (constants will become anchors)
-    ent2types = {}
+    ent2types_raw: Dict[str, List[str]] = {}
     if entity_tokens:
         try:
-            ent2types = entity_resolver(
+            ent2types_raw = entity_resolver(
                 list(entity_tokens),
                 retriever=retriever,
                 question=original_question,
             ) or {}
         except Exception as e:
             logger.warning("[subgraph_builder] entity_resolver failed: %s; falling back to Unknown", e)
-            ent2types = {}
+            ent2types_raw = {}
 
-    # 4) create nodes
-    nodes = {}
-    anchors = []
+    # Normalize resolver output; fallback to ["Unknown"] if empty/missing
+    ent2types_all: Dict[str, List[str]] = {}
+    for tok in entity_tokens:
+        cands = ent2types_raw.get(tok) or ["Unknown"]
+        # keep canonical casing when possible
+        ent2types_all[tok] = [canon_by_lower.get(t.lower(), t) for t in cands]
+
+    # ==== 3.5) multi-type disambiguation (constants) ============================
+    # Split constants into fixed vs ambiguous
+    fixed_types_map: Dict[str, str] = {}         # token -> chosen type (single)
+    ambiguous_map: Dict[str, List[str]] = {}     # token -> list of candidate types
+
+    for tok, cands in ent2types_all.items():
+        uniq = list(dict.fromkeys(cands))  # de-dup, keep order
+        if len(uniq) <= 1:
+            fixed_types_map[tok] = uniq[0]
+        else:
+            ambiguous_map[tok] = uniq
+
+    # Helper: score a full assignment (fixed + choices for ambiguous) by
+    #         number of relations whose type-pair becomes legal.
+    def _score_assignment(assign_const_type: Dict[str, str]) -> int:
+        score = 0
+        for subj, _pred, obj in relations:
+            # decide src/dst types in this assignment
+            if subj in tok2var_type:   # variable token
+                s_tp = tok2var_type[subj]
+            else:                      # constant token
+                s_tp = assign_const_type.get(subj, fixed_types_map.get(subj, "Unknown"))
+
+            if obj in tok2var_type:
+                o_tp = tok2var_type[obj]
+            else:
+                o_tp = assign_const_type.get(obj, fixed_types_map.get(obj, "Unknown"))
+
+            if (s_tp, o_tp) in legal_pairs:
+                score += 1
+        return score
+
+    # Exhaustive search if feasible
+    chosen_for_amb: Dict[str, str] = {}
+    if ambiguous_map:
+        amb_keys = list(ambiguous_map.keys())
+        # precompute number of combinations
+        total_combo = 1
+        for k in amb_keys:
+            total_combo *= max(1, len(ambiguous_map[k]))
+
+        if total_combo <= max_combo:
+            best_score = -1
+            best_choice = None
+            for combo in itertools.product(*[ambiguous_map[k] for k in amb_keys]):
+                assign = dict(zip(amb_keys, combo))
+                sc = _score_assignment(assign)
+                if sc > best_score:
+                    best_score, best_choice = sc, assign
+            chosen_for_amb = best_choice or {}
+            logger.debug("[subgraph_builder] exhaustive disambiguation: combos=%d best_score=%d",
+                         total_combo, best_score)
+        else:
+            # Greedy fallback: decide one token at a time using local gain
+            logger.warning("[subgraph_builder] combos=%d exceed max_combo=%d; using greedy fallback",
+                           total_combo, max_combo)
+            chosen_for_amb = {}
+            decided = set()
+            # simple order: by degree in relations (how many times token appears)
+            deg = {tok: 0 for tok in ambiguous_map}
+            for s, _, o in relations:
+                if s in deg: deg[s] += 1
+                if o in deg: deg[o] += 1
+            for tok in sorted(ambiguous_map, key=lambda x: -deg[x]):
+                best_c, best_c_score = None, -1
+                for c in ambiguous_map[tok]:
+                    # temporary assignment with what we have decided so far
+                    tmp = dict(chosen_for_amb)
+                    tmp[tok] = c
+                    sc = _score_assignment(tmp)
+                    if sc > best_c_score:
+                        best_c, best_c_score = c, sc
+                chosen_for_amb[tok] = best_c
+
+    # Merge fixed + chosen ambiguous
+    const_type_choice: Dict[str, str] = dict(fixed_types_map)
+    const_type_choice.update(chosen_for_amb)
+
+    # 4) create nodes (variables + constants-as-anchors with chosen types)
+    nodes: Dict[str, Dict] = {}
+    anchors: List[str] = []
     for tok in tokens:
         if tok in tok2var_type:  # variable (node-type token)
             tp = tok2var_type[tok]           # canonical type name
@@ -119,27 +238,16 @@ def build_subgraph(relations,
             nodes[tok] = dict(
                 id=nid, name=tok, type=f"{tp}*", is_variable=True
             )
-        else:                    # constant → anchor
-            tp = (ent2types.get(tok) or ["Unknown"])[0]
+        else:                     # constant → anchor (using chosen type)
+            tp = const_type_choice.get(tok, "Unknown")
             nid = f"{_abbr(tp)}:{_slug(tok)}"
             nodes[tok] = dict(
                 id=nid, name=tok, type=tp, alias_type=tp, is_anchor=True
             )
             anchors.append(nid)
 
-    # 5) build an undirected lookup of legal type pairs (predicate-agnostic)
-    legal_pairs = set()
-    for _, triples in type_constraints.items():
-        for triple in triples:  # e.g. "Compound-treats-Disease"
-            try:
-                a, _, b = triple.split("-", 2)
-                legal_pairs.add((a, b))
-                legal_pairs.add((b, a))  # treat as undirected for validation
-            except Exception:
-                logger.warning("[subgraph_builder] Malformed constraint triple: %r", triple)
-
-    # 6) validate edges ignoring predicate string; warn & skip if illegal
-    edges = []
+    # 5) validate edges ignoring predicate string; warn & skip if illegal
+    edges: List[List[str]] = []
     for subj, pred, obj in relations:
         s_node, o_node = nodes.get(subj), nodes.get(obj)
         if s_node is None or o_node is None:
@@ -157,9 +265,10 @@ def build_subgraph(relations,
         # keep raw predicate as-is; later components may normalize/flip it
         edges.append([s_node["id"], o_node["id"], pred])
 
-    # 7) assemble output
+    # 6) assemble output
     return {
         "nodes":   list(nodes.values()),
         "edges":   edges,
         "anchors": anchors
     }
+
