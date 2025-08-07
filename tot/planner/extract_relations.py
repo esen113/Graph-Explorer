@@ -36,7 +36,26 @@ def extract_relations_ultra_simple(
         "Tokens:\n" + "\n".join(f"- {t}" for t in node_names)
     )
 
-    prompt = system_prompt + "\n\n" + user_prompt
+    few_shots = """
+    Example 1 >>
+    Query: Which compound can treat both psoriasis and rheumatoid arthritis?
+    Tokens:
+    - Compound
+    - psoriasis
+    - rheumatoid arthritis
+    assistant: {"relations": [["Compound","treats",["psoriasis","rheumatoid arthritis"]]]}
+
+    Example 2 >>
+    Query: What disease located in the hippocampus can be alleviated by Ibuprofen?
+    Tokens:
+    - Disease
+    - Ibuprofen
+    - hippocampus
+    assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
+    """.strip()
+
+        
+    prompt = system_prompt + "\n\n" + few_shots + "\n\n" + user_prompt
 
     for attempt in range(max_retry + 1):
         resp = llm.invoke(prompt, temperature=temperature)
