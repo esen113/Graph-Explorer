@@ -1,4 +1,5 @@
 import sys, json
+from collections import defaultdict
 
 # 定义辅助函数将关系三元组转换为子图JSON表示
 def relations_to_subgraph(relations_json):
@@ -14,20 +15,43 @@ def relations_to_subgraph(relations_json):
         for ent in [subj, obj]:
             if ent in node_map:
                 continue  # 已经添加过节点则跳过
-            # 根据实体内容判定节点类型和id
-            if ent.lower() == "items":
+            ent_lower = ent.lower()
+            if ent_lower == "items":
                 node_map[ent] = {"id": "items", "name": "items", "type": "Product*"}
-            elif ent.lower() == "brand":
+            elif ent_lower == "brand":
                 node_map[ent] = {"id": "brand", "name": "brand", "type": "Brand"}
-            elif ent.lower() == "category":
+            elif ent_lower == "category":
                 node_map[ent] = {"id": "category", "name": "category", "type": "Category"}
+            elif ent_lower == "compound":
+                # Compound 默认视为锚点，稍后根据主体统计可能改为变量
+                node_map[ent] = {"id": "anchor", "name": ent, "type": "Product"}
             else:
-                # 将其他实体视为查询中的锚定实体(如具体商品)
-                # 第一个出现的非预定义实体作为anchor。如果已有anchor，则可命名为anchor_2等（当前场景通常只有一个）。
                 anchor_id = "anchor"
                 if "anchor" in [node["id"] for node in node_map.values()]:
                     anchor_id = f"anchor_{len(node_map)+1}"  # 若已有anchor则生成唯一id
                 node_map[ent] = {"id": anchor_id, "name": ent, "type": "Product"}
+
+    # ------- 找 anchor / variable -------------------------------
+    subj_cnt = defaultdict(int)
+    for triple in relations:
+        if not triple or len(triple) < 3:
+            continue
+        subj_cnt[triple[0]] += 1
+
+    anchor = max(subj_cnt, key=subj_cnt.get) if subj_cnt else None
+    variable = next((s for s, c in subj_cnt.items() if c == 1 and s != anchor), None)
+
+    # ✱ 允许只有 Compound 占位变量的场景
+    if not variable and anchor and anchor.lower() == "compound":
+        variable = "compoundVar"
+        if "Compound" in node_map:
+            node_map["Compound"]["id"] = variable
+            node_map["Compound"]["type"] = "Compound*"
+        anchor = None
+        # 其他节点视为疾病
+        for ent, node in node_map.items():
+            if ent != "Compound" and not node["type"].endswith("*"):
+                node["type"] = "Disease"
 
     # 按预期顺序组织节点列表（anchor, items, brand, category）
     node_order = {"anchor": 0, "items": 1, "brand": 2, "category": 3}

@@ -4,7 +4,8 @@ def execute_plan_from_subgraph(subgraph):
     # 从子图中找到anchor节点的信息
     anchor_node = next((node for node in subgraph.get("nodes", []) if node.get("id") == "anchor"), None)
     if not anchor_node:
-        raise ValueError("Anchor node not found in subgraph input.")
+        # 没有anchor则进入多疾病交集分支
+        return run_multi_disease(subgraph)
     anchor_name = anchor_node.get("name", "")
     anchor_type = anchor_node.get("type", "Product")
 
@@ -61,6 +62,35 @@ def execute_plan_from_subgraph(subgraph):
         result_items = sorted(result_set)
 
     return plan, result_items
+
+
+def run_multi_disease(subgraph):
+    """处理 Compound→DiseaseA / Compound→DiseaseB 子图，返回交集化合物"""
+    nodes = subgraph.get("nodes", [])
+    var_node = next((n for n in nodes if n.get("type", "").startswith("Compound*")), None)
+    disease_nodes = [n for n in nodes if n.get("type") == "Disease"]
+
+    # 构建模拟查询计划
+    plan = {
+        "anchor": None,
+        "steps": [
+            {"type_chain": ["Compound", "Disease"]}
+        ],
+        "postprocess": {
+            "operation": "INTERSECT",
+            "sets": [d.get("name") for d in disease_nodes]
+        }
+    }
+
+    # 简单模拟：每个疾病返回一个包含公共化合物的集合
+    result_sets = []
+    for dis in disease_nodes:
+        name = dis.get("name", "").lower()
+        compounds = {"cmpd:common_dummy", f"cmpd:{name}"}
+        result_sets.append(compounds)
+
+    final = set.intersection(*result_sets) if result_sets else set()
+    return plan, sorted(final)
 
 # 主执行逻辑：读取子图JSON输入，执行计划并输出结果
 if __name__ == "__main__":
