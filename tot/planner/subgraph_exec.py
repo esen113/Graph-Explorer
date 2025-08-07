@@ -4,8 +4,8 @@ def execute_plan_from_subgraph(subgraph):
     # 从子图中找到anchor节点的信息
     anchor_node = next((node for node in subgraph.get("nodes", []) if node.get("id") == "anchor"), None)
     if not anchor_node:
-        # 没有anchor则进入多疾病交集分支
-        return run_multi_disease(subgraph)
+        # 没有anchor则进入多约束交集分支
+        return run_multi_constraints(subgraph)
     anchor_name = anchor_node.get("name", "")
     anchor_type = anchor_node.get("type", "Product")
 
@@ -64,30 +64,36 @@ def execute_plan_from_subgraph(subgraph):
     return plan, result_items
 
 
-def run_multi_disease(subgraph):
-    """处理 Compound→DiseaseA / Compound→DiseaseB 子图，返回交集化合物"""
+def run_multi_constraints(subgraph):
+    """处理 var→obj1 / var→obj2 子图，返回满足所有约束的变量集合"""
     nodes = subgraph.get("nodes", [])
-    var_node = next((n for n in nodes if n.get("type", "").startswith("Compound*")), None)
-    disease_nodes = [n for n in nodes if n.get("type") == "Disease"]
+    edges = subgraph.get("edges", [])
 
-    # 构建模拟查询计划
+    var_node = next((n for n in nodes if n.get("type", "").endswith("*")), None)
+    if not var_node:
+        return {}, []
+    var_type = var_node["type"].rstrip("*")
+
+    neighbor_ids = {v for u, v, _ in edges if u == var_node["id"]}
+    obj_nodes = [n for n in nodes if n["id"] in neighbor_ids]
+    obj_type = obj_nodes[0]["type"] if obj_nodes else "Entity"
+
     plan = {
         "anchor": None,
-        "steps": [
-            {"type_chain": ["Compound", "Disease"]}
-        ],
+        "steps": [{"type_chain": [var_type, obj_type]}],
         "postprocess": {
             "operation": "INTERSECT",
-            "sets": [d.get("name") for d in disease_nodes]
-        }
+            "sets": [o.get("name") for o in obj_nodes],
+        },
     }
 
-    # 简单模拟：每个疾病返回一个包含公共化合物的集合
+    base_map = {"Compound": "cmpd", "Gene": "gene", "Drug": "drug"}
+    base = base_map.get(var_type, var_type.lower())
     result_sets = []
-    for dis in disease_nodes:
-        name = dis.get("name", "").lower()
-        compounds = {"cmpd:common_dummy", f"cmpd:{name}"}
-        result_sets.append(compounds)
+    for obj in obj_nodes:
+        name = obj.get("name", "").lower()
+        hits = {f"{base}:common_dummy", f"{base}:{name}"}
+        result_sets.append(hits)
 
     final = set.intersection(*result_sets) if result_sets else set()
     return plan, sorted(final)

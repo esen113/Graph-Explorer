@@ -1,6 +1,9 @@
 import sys, json
 from collections import defaultdict
 
+
+PLACEHOLDER_WORDS = {"compound", "gene", "drug"}  # 可扩展
+
 # 定义辅助函数将关系三元组转换为子图JSON表示
 def relations_to_subgraph(relations_json):
     relations = relations_json.get("relations", [])
@@ -41,17 +44,30 @@ def relations_to_subgraph(relations_json):
     anchor = max(subj_cnt, key=subj_cnt.get) if subj_cnt else None
     variable = next((s for s, c in subj_cnt.items() if c == 1 and s != anchor), None)
 
-    # ✱ 允许只有 Compound 占位变量的场景
-    if not variable and anchor and anchor.lower() == "compound":
-        variable = "compoundVar"
-        if "Compound" in node_map:
-            node_map["Compound"]["id"] = variable
-            node_map["Compound"]["type"] = "Compound*"
+    # ✱ 允许只有占位变量的场景（Compound/Gene/Drug 等）
+    if not variable and anchor and anchor.lower() in PLACEHOLDER_WORDS:
+        orig_anchor = anchor
+        variable = f"{anchor.lower()}Var"
+        if anchor in node_map:
+            node_map[anchor]["id"] = variable
+            node_map[anchor]["type"] = f"{anchor.title()}*"
         anchor = None
-        # 其他节点视为疾病
+
+        def _guess_type(name: str) -> str:
+            lower = name.lower()
+            if "disease" in lower:
+                return "Disease"
+            if "sideeffect" in lower or "side_effect" in lower:
+                return "Side_Effect"
+            if "gene" in lower:
+                return "Gene"
+            if "drug" in lower:
+                return "Drug"
+            return "Entity"
+
         for ent, node in node_map.items():
-            if ent != "Compound" and not node["type"].endswith("*"):
-                node["type"] = "Disease"
+            if ent != orig_anchor and not node["type"].endswith("*"):
+                node["type"] = _guess_type(ent)
 
     # 按预期顺序组织节点列表（anchor, items, brand, category）
     node_order = {"anchor": 0, "items": 1, "brand": 2, "category": 3}
