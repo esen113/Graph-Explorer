@@ -9,7 +9,7 @@ def extract_relations_ultra_simple(
         question: str,
         node_names: List[str],   # ← 仅词面字符串
         llm,
-        temperature: float = 0.2,
+        temperature: float = 0.0,
         max_retry: int = 2
 ) -> Dict:
     """
