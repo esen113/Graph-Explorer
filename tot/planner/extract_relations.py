@@ -36,7 +36,7 @@ def extract_relations_ultra_simple(
         "Tokens:\n" + "\n".join(f"- {t}" for t in node_names)
     )
 
-    prompt = sys_prompt + "\n\n" + user_prompt
+    prompt = system_prompt + "\n\n" + user_prompt
 
     for attempt in range(max_retry + 1):
         resp = llm.invoke(prompt, temperature=temperature)
