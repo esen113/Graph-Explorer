@@ -1,21 +1,25 @@
-import json, logging
-from typing import Dict
 
-def extract_relations_simple(
+
+# tot/planner/extract_relations.py
+# --------------------------------
+import json, logging
+from typing import List, Dict
+
+def extract_relations_ultra_simple(
         question: str,
-        entities: Dict[str, str],
+        node_names: List[str],   # ← 仅词面字符串
         llm,
-        temperature: float = 0.3,# 你的 LLM 调用对象
-        max_retry: int = 2) -> Dict:
+        temperature: float = 0.2,
+        max_retry: int = 2
+) -> Dict:
     """
-    最小化的关系抽取函数：
-      - question: 原始查询句
-      - entities: {实体名: 类型名}（已做完 Entity Resolve & 过滤）
-      - llm:    LLM 调用接口，须支持 llm.invoke(prompt, **kwargs) -> str
+    极简关系抽取：
+        question    : 原始查询句
+        node_names  : ['brand', 'category', 'Truper', ...] —— 不带类型
+        llm         : 支持 llm.invoke(prompt, **kw) -> str
     返回:
-      - {"relations": [[subj, pred, obj_or_list], ...]}  如果失败则返回 {}
+        {"relations": [[subj, pred, obj_or_list], ...]}
     """
-    # ---------- 1. 构造 Prompt ----------
     system_prompt = (
     "You are an extraction agent.\n"
     "Only use the EXACT entity names below (case-insensitive ok).\n"
@@ -27,28 +31,26 @@ def extract_relations_simple(
     "Do NOT invent new entities."
     )
 
+    user_prompt = (
+        f"Query: {question}\n"
+        "Tokens:\n" + "\n".join(f"- {t}" for t in node_names)
+    )
 
-    node_lines = "\n".join(f"{name}: {etype}" for name, etype in entities.items())
-    user_prompt = f"Query: {question}\nNodes:\n{node_lines}"
-    prompt = system_prompt + "\n\n" + user_prompt
+    prompt = sys_prompt + "\n\n" + user_prompt
 
-    # ---------- 2. 调用 LLM ----------
-    feedback = ""
     for attempt in range(max_retry + 1):
-        resp = llm.invoke(prompt + feedback, temperature=temperature)
+        resp = llm.invoke(prompt, temperature=temperature)
         try:
             data = json.loads(resp)
             if isinstance(data, dict) and "relations" in data:
                 return data
         except Exception as e:
-            logging.debug(f"[extract_relations_simple] JSON 解析失败: {e}")
+            logging.debug(f"[extract_relations_ultra_simple] JSON parse fail: {e}")
 
-        # 反馈让 LLM 再试（仅限 max_retry 次）
         if attempt < max_retry:
-            feedback = (
-                "\n\nThe output **must be only a valid JSON object** with a top‑level key "
-                "\"relations\". No extra commentary."
+            prompt += (
+                "\n\n⚠️ Output was invalid. Please respond with ONLY the JSON object required."
             )
 
-    logging.warning("[extract_relations_simple] LLM 多次未返回合法 JSON")
+    logging.warning("[extract_relations_ultra_simple] LLM failed after retries.")
     return {}
