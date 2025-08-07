@@ -26,11 +26,12 @@ def extract_relations_ultra_simple(
     "Return ONE JSON with key \"relations\" and nothing else.\n"
     "Each relation = [Subject, Predicate, ObjectOrList].\n"
     "Predicate must be a short verb or prepositional phrase copied from the question"
-    "(or normalized to a common form). Keep it simple and generic."
-    "If the same Subject+Predicate applies to multiple Objects (e.g., "both A and B"),"
-    "use a single relation with the Object as a JSON array in the mentioned order."
+    "(or normalized to a common form). Keep it simple and generic.\n"
+    "If the same Subject+Predicate applies to multiple Objects (e.g., \"both A and B\"),\n"
+    "use a single relation with the Object as a JSON array in the mentioned order.\n"
     "Do NOT invent new entities."
-    )
+     )
+
 
     user_prompt = (
         f"Query: {question}\n"
