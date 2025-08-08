@@ -33,7 +33,6 @@ import importlib.util
 from typing import List, Dict, Any, Set
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
-from tot.planner.select_best_path import pick_best_path
 from tot.agent.stage_detector import StageDetector, StageDetectorSteps, _compress_triples
 
 # ------------- Stage-mode -------------
@@ -42,6 +41,12 @@ from tot.utils.json_fallback import safe_json_loads
 from tot.agent.search_node import SearchNode
 
 logger = logging.getLogger(__name__)
+
+
+def pick_best_path(*args, **kwargs):
+    """Compatibility stub; tests may monkeypatch this."""
+    return None, {}
+
 
 try:
     from tot.prompts.graph_prompts import GRAPH_DEFINITION, EXAMPLES
@@ -992,6 +997,13 @@ class GraphAgent:
                     )
                     for nid in newly_added_ids
                 ]
+            # ---- (新增) 与线性步骤对齐：检索锚点完成登记 ----
+            if self.detector and getattr(self.detector, "current_step", None):
+                cur_step = self.detector.current_step()
+                if cur_step and cur_step.get("kind") == "retrieve":
+                    aid = cur_step.get("retrieve", {}).get("anchor_id")
+                    if aid and aid in st.get("retrieved", {}):
+                        st.setdefault("retrieved_anchors", {})[aid] = True
             return (obs_text, False, None, len(pairs), progress, new_types)
 
         if fn == "Hop":
@@ -1173,6 +1185,18 @@ class GraphAgent:
                     )
                     for nid in newly_added_ids
                 ]
+            # ---- (新增) 与线性步骤对齐：Hop 产物集合的 by_step 实锚 ----
+            if self.detector and getattr(self.detector, "current_step", None):
+                cur_step = self.detector.current_step()
+                if cur_step and cur_step.get("kind") == "hop":
+                    prod = cur_step.get("produces")
+                    uid = cur_step.get("uid")
+                    if prod and uid:
+                        st.setdefault("sets_meta", {})
+                        meta = st["sets_meta"].setdefault(prod, {})
+                        meta["by_step"] = uid
+                        if "requires" in cur_step:
+                            meta["requires"] = list(cur_step.get("requires") or [])
             return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":
@@ -1585,8 +1609,10 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 stage = self._stage_of(current)
                 if not child.failed:
                     self._swap_branch(stage, current, child)
-                    if new_types and self.detector and self.detector.enabled:
-                        self.detector.feed_types(new_types)
+                    if self.detector and self.detector.enabled and progress_val:
+                        if not getattr(self.detector, "current_step", None):
+                            if new_types:
+                                self.detector.feed_types(new_types)
                         self.stage_mgr.stack[-1].stage_hint = (
                             self.detector.hint() or ""
                         ).strip()

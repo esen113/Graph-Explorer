@@ -205,6 +205,24 @@ def make_linear(plan: Dict[str, Any],
         # 通用回退：取冒号后的部分，替换下划线为空格
         return (aid.split(":", 1)[-1] if ":" in aid else aid).replace("_", " ")
 
+    produced_types: Dict[str, Optional[str]] = {}
+
+    def _resolve_type(name: str) -> Optional[str]:
+        # ret:aid / anchor id / previous set name
+        if not isinstance(name, str):
+            return None
+        if name.startswith("ret:"):
+            aid = name[4:]
+            n = id2node.get(aid)
+            if n:
+                return _canon_type(n.get("type", ""))
+            return None
+        if name in id2node:
+            n = id2node.get(name)
+            if n:
+                return _canon_type(n.get("type", ""))
+        return produced_types.get(name)
+
     global_linear: List[Dict[str, Any]] = []
     seen_anchors: Set[str] = set()
 
@@ -240,6 +258,7 @@ def make_linear(plan: Dict[str, Any],
                                     },
                                     "component_id": cid
                                 })
+                                produced_types[f"ret:{frm}"] = _resolve_type(frm)
                                 ret_idx += 1
                                 seen_anchors.add(frm)
                             anchor_reqs.append(f"ret:{frm}")
@@ -250,29 +269,40 @@ def make_linear(plan: Dict[str, Any],
                     requires = anchor_reqs + non_anchor_reqs
                 else:
                     requires = [x for x in from_list if isinstance(x, str)]
-
+                requires_typed = [{"id": r, "type": _resolve_type(r)} for r in requires]
+                tc = _ensure_list(hf.get("type_chain"))
+                produces_name = hf.get("bind_to")
+                produces_type = _canon_type(tc[-1]) if tc else None
                 comp_linear.append({
                     "uid": f"c{cid}_s{step_idx}",
                     "kind": "hop",
                     "requires": requires,
-                    "produces": hf.get("bind_to"),
+                    "requires_typed": requires_typed,
+                    "produces": produces_name,
                     "hop": hf,
                     "component_id": cid
                 })
+                produced_types[produces_name] = produces_type
                 step_idx += 1
                 continue
 
             # ---------- postprocess ----------
             if "postprocess" in st:
                 pp = st["postprocess"]
+                reqs = list(pp.get("sets", []) or [])
+                requires_typed = [{"id": r, "type": _resolve_type(r)} for r in reqs]
+                produces_name = pp.get("bind_to")
+                produces_type = _resolve_type(reqs[0]) if reqs else None
                 comp_linear.append({
                     "uid": f"c{cid}_pp_{step_idx}",
                     "kind": "postprocess",
-                    "requires": list(pp.get("sets", []) or []),
-                    "produces": pp.get("bind_to"),
+                    "requires": reqs,
+                    "requires_typed": requires_typed,
+                    "produces": produces_name,
                     "postprocess": pp,
                     "component_id": cid
                 })
+                produced_types[produces_name] = produces_type
                 step_idx += 1
                 continue
 
@@ -282,6 +312,7 @@ def make_linear(plan: Dict[str, Any],
                 "uid": f"c{cid}_x_{step_idx}",
                 "kind": kind,
                 "requires": [],
+                "requires_typed": [],
                 "produces": None,
                 **st,
                 "component_id": cid
@@ -295,14 +326,20 @@ def make_linear(plan: Dict[str, Any],
     # 顶层 combine（若存在）：在全局 linear 末尾追加一个 postprocess
     if include_combine and plan.get("combine"):
         cb = plan["combine"]
+        reqs = list(cb.get("component_returns", []) or [])
+        requires_typed = [{"id": r, "type": _resolve_type(r)} for r in reqs]
+        produces_name = cb.get("bind_to")
+        produces_type = _resolve_type(reqs[0]) if reqs else None
         global_linear.append({
             "uid": "combine_0",
             "kind": "postprocess",
-            "requires": list(cb.get("component_returns", []) or []),
-            "produces": cb.get("bind_to"),
+            "requires": reqs,
+            "requires_typed": requires_typed,
+            "produces": produces_name,
             "postprocess": cb,
             "component_id": None
         })
+        produced_types[produces_name] = produces_type
 
     plan["linear"] = global_linear
     return plan

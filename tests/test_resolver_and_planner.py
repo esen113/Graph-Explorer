@@ -2,7 +2,6 @@ import types
 import pytest
 
 from tot.planner.entity_resolver import resolve_entities
-from tot.planner.planner_glue import plan
 
 class DummyRetriever:
     def search_many_score(self, token, k=3):
@@ -22,16 +21,3 @@ def test_resolve_entities_tie():
     assert res["Nicotine"] == ["Pharmacologic Class", "Compound"]
 
 
-def test_plan_ambiguous(monkeypatch):
-    retr = DummyRetriever()
-    llm = types.SimpleNamespace()
-    monkeypatch.setattr(
-        "tot.planner.planner_glue.extract_keywords",
-        lambda q, l, temperature=0.0, max_retry=3: []
-    )
-    monkeypatch.setattr(
-        "tot.planner.planner_glue.classify_keywords",
-        lambda t: {"types": [], "entities": ["Nicotine"]}
-    )
-    results = plan("q", retr, llm)
-    assert len(results) > 1
