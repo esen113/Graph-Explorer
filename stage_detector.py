@@ -1,4 +1,7 @@
-from typing import List, Tuple, Deque, Callable, Any
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+from typing import List, Tuple, Deque, Callable, Any, Dict, Optional
 from collections import defaultdict, deque
 import re
 
@@ -172,3 +175,186 @@ class StageDetector:
             if _normalize_type(tp) == target_type:
                 seen += 1
         return seen >= target_ord
+
+
+def _norm_step(s: Any) -> str:
+    if s is None:
+        return ""
+    if isinstance(s, (list, tuple)):
+        s = " ".join(map(str, s))
+    return " ".join(str(s).strip().split()).lower()
+
+
+class StageDetectorSteps:
+    """
+    基于『线性 step』的阶段检测器。
+    - self.idx 表示『已完成的最后一步』的索引（初始为 -1）。
+    - current_step() 返回下一步（idx+1）的 step 字典。
+    - reached_milestone(state) 判断当前 step 是否已完成。
+    - next_milestone()/feed_types(...) 与 StageManager 的自动切换流程兼容：
+        * reached_milestone(state) == True 时，StageManager 调 next_milestone();
+        * 紧接着调用 feed_types([...]) —— 在这里把 idx 推进 +1；
+        * 然后 StageManager 用 current() 取『新的阶段描述』并 start_stage(...)。
+    """
+
+    def __init__(self, linear_steps: List[Dict[str, Any]], log_fn: Optional[Callable[[str,str], None]] = None):
+        self.steps: List[Dict[str, Any]] = list(linear_steps or [])
+        self.step_count = len(self.steps)
+        self.idx = -1
+        self.enabled = self.step_count > 0
+        self._log = log_fn if callable(log_fn) else (lambda *_: None)
+        self.agent = None  # 与旧版保持接口一致（StageManager/GraphAgent可注入）
+
+    # ---------- 生命周期 ----------
+    def reset_runtime(self):
+        self.idx = -1
+
+    # ---------- 对 StageManager 的兼容 API ----------
+    def next_milestone(self):
+        """
+        返回一个“标记”，StageManager 并不会解析它，只是把它喂回 feed_types()。
+        我们返回当前 step 的 uid（若有），否则返回 idx+1 序号。
+        """
+        step = self.current_step()
+        if not step:
+            return None
+        return step.get("uid") or (self.idx + 1)
+
+    def feed_types(self, *_, **__):
+        """
+        与旧 StageDetector 的“喂入下一个里程碑类型”不同，这里直接把 idx+1 视为推进一步。
+        参数内容忽略（StageManager 会把 next_milestone() 的返回值传进来，我们不依赖它）。
+        """
+        if self.idx + 1 < self.step_count:
+            old = self.idx
+            self.idx += 1
+            self._log("stage", f"advance {old}→{self.idx}")
+        return
+
+    def reached_milestone(self, state: dict) -> bool:
+        """
+        当前 step 是否“已完成”。只有 True 时，StageManager 才会触发下一 stage。
+        规则（无硬编码，全部基于 plan.linear 和 state）：
+          - retrieve：state.retrieved_anchors 里含该 anchor_id；
+          - hop：state.sets_meta 里存在 produces，且 by_step == 本 step.uid；
+          - postprocess：其 requires 都已存在于 state.sets_meta；若 produces 不在 sets_meta，自动登记。
+        """
+        step = self.current_step()
+        if not step:
+            return False
+        return self._is_step_done(step, state)
+
+    def current(self) -> dict:
+        """
+        返回“当前阶段”的显示信息（与旧版 current() 形态兼容：含 idx/cur/nxt/rel/rels）。
+        注意：StageManager 在 start_stage(...) 时会把这个 dict 存入 StageInfo.milestone 供展示。
+        """
+        i = self.idx
+        nxt = self.current_step()
+        # 描述函数：把 step 压成简要说明
+        def _desc(stp: Optional[Dict[str, Any]]) -> str:
+            if not stp:
+                return ""
+            kd = stp.get("kind", "")
+            uid = stp.get("uid", "")
+            if kd == "hop":
+                tc = stp.get("hop", {}).get("type_chain", [])
+                tc_s = f"{tc[0]} → {tc[1]}" if len(tc) >= 2 else "type_chain"
+                return f"[{uid}] hop: {tc_s} ⇒ {stp.get('produces','')}"
+            if kd == "retrieve":
+                aid = stp.get("retrieve", {}).get("anchor_id", "")
+                return f"[{uid}] retrieve: {aid}"
+            if kd == "postprocess":
+                op = stp.get("postprocess", {}).get("operation", "")
+                sets = stp.get("postprocess", {}).get("sets", [])
+                return f"[{uid}] {op}({', '.join(sets)}) ⇒ {stp.get('produces','')}"
+            return f"[{uid}] {kd} ⇒ {stp.get('produces','')}"
+
+        if nxt is None:
+            # 所有步骤完成
+            cur_desc = _desc(self.steps[i]) if 0 <= i < self.step_count else "ENTRY"
+            return {"idx": self.step_count - 1, "cur": cur_desc, "nxt": "", "rel": "", "rels": []}
+
+        cur_desc = "ENTRY" if i < 0 else _desc(self.steps[i])
+        nxt_desc = _desc(nxt)
+        # 兼容旧字段命名
+        rel = ""
+        if nxt.get("kind") == "hop":
+            tc = nxt.get("hop", {}).get("type_chain", [])
+            if len(tc) >= 2:
+                rel = f"{tc[0]}→{tc[1]}"
+        rels = list(nxt.get("requires", []) or [])
+        return {"idx": i, "cur": cur_desc, "nxt": nxt_desc, "rel": rel, "rels": rels}
+
+    def hint(self) -> str:
+        """
+        生成对 LLM 的提示（在 GraphAgent._render_prompt 里直接拼进上下文）。
+        """
+        if not self.enabled:
+            return ""
+        step = self.current_step()
+        if not step:
+            return "Completed plan.\n[Plan complete]\n"
+
+        i = self.idx + 1  # 人类友好，从 1 开始
+        kd = step.get("kind", "")
+        requires = step.get("requires", [])
+        produces = step.get("produces", "")
+        uid = step.get("uid", "")
+        line = [f"You are on step {i}: Next **{kd}**"]
+        if requires:
+            line.append(f"requires: {', '.join(requires)}")
+        if produces:
+            line.append(f"produces: {produces}")
+        if kd == "hop":
+            tc = step.get("hop", {}).get("type_chain", [])
+            if len(tc) >= 2:
+                line.append(f"type_chain: {tc[0]} → {tc[1]}")
+        if uid:
+            line.append(f"uid={uid}")
+        return " | ".join(line) + "\n"
+
+    # ---------- 自用辅助 ----------
+    def current_step(self) -> Optional[Dict[str, Any]]:
+        j = self.idx + 1
+        if 0 <= j < self.step_count:
+            return self.steps[j]
+        return None
+
+    def _is_step_done(self, step: Dict[str, Any], state: dict) -> bool:
+        kind = step.get("kind")
+        produces = step.get("produces")
+        # 确保状态字典存在键（GraphAgent 会在 __init__ 模板里建好；这里仍兜底）
+        sets_meta: Dict[str, Any] = state.setdefault("sets_meta", {})
+        retrieved_anchors: Dict[str, Any] = state.setdefault("retrieved_anchors", {})
+
+        if kind == "retrieve":
+            aid = step.get("retrieve", {}).get("anchor_id")
+            return bool(aid) and (aid in retrieved_anchors)
+
+        if kind == "hop":
+            if not produces:
+                return False
+            meta = sets_meta.get(produces)
+            # by_step == 本 step.uid 实锚，防止“乱 hop”误推进
+            if meta and meta.get("by_step") == step.get("uid"):
+                return True
+            return False
+
+        if kind == "postprocess":
+            reqs = list(step.get("requires", []) or [])
+            ready = all(r in sets_meta for r in reqs)
+            if not ready:
+                return False
+            # 结果集合若尚未登记，则在此“物化”写回（无副作用、纯数据层）
+            if produces and produces not in sets_meta:
+                sets_meta[produces] = {
+                    "by_step": step.get("uid"),
+                    "derived_from": reqs,
+                }
+            return True
+
+        # 未知种类：退化为“只要 produces 已存在即视作完成”
+        if produces:
+            return produces in sets_meta
+        return False
