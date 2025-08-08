@@ -1,0 +1,393 @@
+# -*- coding: utf-8 -*-
+# tot/planner/plan_builder.py
+# -----------------------------------------------------------------------------
+"""
+Build an executable, predicate-agnostic plan from a schema‑validated subgraph.
+
+Input  (subgraph from subgraph_builder):
+  {
+    "nodes":   [ {id, name, type, is_variable?, is_anchor?, alias_type?}, ... ],
+    "edges":   [ [src_id, dst_id, pred_raw], ... ],
+    "anchors": [ node_id, ... ]
+  }
+
+Output (plan, per connected component + optional top-level combine):
+  {
+    "components": [
+      {
+        "component_id": 0,
+        "main_type": "Product",
+        "steps": [
+          {"hop": {"type_chain": ["Product","Brand"],    "bind_from": "itm:anchor_123", "bind_to": "set_b_1"}},
+          {"hop": {"type_chain": ["Brand","Product"],    "bind_from": "set_b_1",        "bind_to": "cand_Product_1"}},
+          {"hop": {"type_chain": ["Product","Category"], "bind_from": "itm:anchor_123", "bind_to": "set_c_1"}},
+          {"hop": {"type_chain": ["Category","Product"], "bind_from": "set_c_1",        "bind_to": "cand_Product_2"}},
+          {"postprocess": {"operation":"INTERSECT",
+                           "sets":["cand_Product_1","cand_Product_2"],
+                           "bind_to":"Product_final",
+                           "exclude":["itm:anchor_123"]}}
+        ],
+        "return": "Product_final",
+        "hints": {"stitch_keys":["Brand","Category"], "query_op":"INTERSECT"}
+      }
+    ],
+    "combine": null  # or {"operation":"INTERSECT","component_returns":[...],"bind_to":"global_final"}
+  }
+
+Design principles
+-----------------
+1) Predicate-agnostic. Only type pairs (from TYPE_CONSTRAINTS) are used.
+2) Stitch first: pair Anchor→Tmid and Var→Tmid (shared Tmid) to make a JOIN (two hops).
+3) Then intersect/union/diff candidate sets on the same variable type (default INTERSECT).
+4) Variable↔Variable edges provide pipelines (type-to-type hops) to move sets between types.
+5) Each connected component yields an independent plan.
+"""
+
+from __future__ import annotations
+from collections import defaultdict, deque
+from dataclasses import dataclass
+import logging
+import re
+from typing import Dict, List, Tuple, Set, Optional, Any
+
+logger = logging.getLogger("tot.planner.plan_builder")
+
+
+# ----------------------------- small utils ------------------------------------
+def _canon_type(tp: str) -> str:
+    """Strip trailing '*' if any."""
+    return tp[:-1] if tp.endswith("*") else tp
+
+def _is_var(node: Dict[str, Any]) -> bool:
+    return bool(node.get("is_variable")) or str(node.get("type","")).endswith("*")
+
+def _is_anchor(node: Dict[str, Any]) -> bool:
+    return bool(node.get("is_anchor"))
+
+def _node_type(node: Dict[str, Any]) -> str:
+    return _canon_type(str(node.get("type","")))
+
+def _infer_op_from_question(q: str) -> str:
+    """
+    Heuristic: decide INTERSECT / UNION / DIFF from question text.
+    Purely optional; default INTERSECT.
+    """
+    if not q:
+        return "INTERSECT"
+    ql = q.lower()
+    # OR / either
+    if re.search(r"\b(either|or|any of)\b", ql):
+        return "UNION"
+    # EXCEPT / without
+    if re.search(r"\b(except|without|other than|but not)\b", ql):
+        return "DIFF"
+    # both / all / each → intersect
+    if re.search(r"\b(both|all|each)\b", ql):
+        return "INTERSECT"
+    return "INTERSECT"
+
+def _pick_main_type(candidate_types: Set[str],
+                    type_degree: Dict[str,int],
+                    join_coverage: Dict[str,int],
+                    question: str = "") -> Optional[str]:
+    """
+    Choose a main variable type in a stable manner:
+      1) If the question explicitly names a type (exact match, case-insensitive), prefer it.
+      2) Max degree (most constraints).
+      3) Max join coverage (most stitched candidates).
+    """
+    if not candidate_types:
+        return None
+    ql = question.lower() if question else ""
+    # 1) textual hint (exact type name presence)
+    for t in candidate_types:
+        if t.lower() in ql:
+            return t
+    # 2) degree
+    if type_degree:
+        best = sorted(candidate_types, key=lambda t: (-type_degree.get(t,0), -join_coverage.get(t,0), t))
+        return best[0]
+    # 3) join coverage
+    best = sorted(candidate_types, key=lambda t: (-join_coverage.get(t,0), t))
+    return best[0] if best else None
+
+@dataclass
+class _Component:
+    id2node: Dict[str, Dict[str, Any]]
+    node_ids: List[str]
+    edges: List[Tuple[str, str, str]]  # (u, v, pred_raw)
+    anchors: List[str]
+
+
+# ----------------------- connected components (undirected) --------------------
+def _build_components(subgraph: Dict[str,Any]) -> List[_Component]:
+    id2node = {n["id"]: n for n in subgraph.get("nodes", [])}
+    edges_all = [(e[0], e[1], (e[2] if len(e) > 2 else "")) for e in subgraph.get("edges", [])]
+    # build undirected adjacency
+    adj = defaultdict(list)
+    for u, v, _ in edges_all:
+        adj[u].append(v)
+        adj[v].append(u)
+    seen = set()
+    comps: List[_Component] = []
+    for nid in id2node.keys():
+        if nid in seen: 
+            continue
+        # BFS a component
+        q = deque([nid]); seen.add(nid)
+        cc_nodes = []
+        while q:
+            x = q.popleft()
+            cc_nodes.append(x)
+            for y in adj.get(x, []):
+                if y not in seen:
+                    seen.add(y); q.append(y)
+        # collect edges within this component
+        cc_set = set(cc_nodes)
+        cc_edges = [(u,v,p) for (u,v,p) in edges_all if (u in cc_set and v in cc_set)]
+        cc_anchors = [n for n in subgraph.get("anchors", []) if n in cc_set]
+        id2node_cc = {i: id2node[i] for i in cc_nodes}
+        comps.append(_Component(id2node=id2node_cc, node_ids=cc_nodes, edges=cc_edges, anchors=cc_anchors))
+    return comps
+
+
+# ------------------------------ core planner ----------------------------------
+def build_plan(subgraph: Dict[str, Any],
+               graph_cfg,
+               *,
+               question: str = "",
+               max_hops: int = 8,
+               max_joins_per_mid: int = 512) -> Dict[str, Any]:
+    """
+    Turn a subgraph JSON (predicate-agnostic) into an executable Plan JSON.
+
+    Args:
+      subgraph: dict with nodes/edges/anchors from subgraph_builder
+      graph_cfg: module/dict exposing TYPE_CONSTRAINTS (used only for safety if needed)
+      question: raw question string (optional; only used to infer AND/OR/DIFF)
+      max_hops: safety valve for long pipelines across variable types
+      max_joins_per_mid: cap to avoid explosion when many anchors & variables share a Tmid
+
+    Returns:
+      plan: dict as documented in the module docstring.
+    """
+    components = _build_components(subgraph)
+    op_hint = _infer_op_from_question(question)
+
+    comp_plans: List[Dict[str, Any]] = []
+
+    for comp_idx, comp in enumerate(components):
+        plan_steps: List[Dict[str, Any]] = []
+        hints: Dict[str, Any] = {"query_op": op_hint}
+
+        # --- index by type / role ---
+        id2node = comp.id2node
+        var_ids: Set[str] = set(i for i in comp.node_ids if _is_var(id2node[i]))
+        anchor_ids: Set[str] = set(i for i in comp.node_ids if _is_anchor(id2node[i]))
+        anchors_of_type = defaultdict(list)
+        for aid in comp.anchors:
+            t = _node_type(id2node[aid]); anchors_of_type[t].append(aid)
+
+        # Variable types present in this component (set of canonical names)
+        var_types: Set[str] = set(_node_type(id2node[i]) for i in var_ids)
+
+        # Degree per variable type (count of incident edges to nodes of that type)
+        type_degree = defaultdict(int)
+        for u, v, _ in comp.edges:
+            if u in var_ids:
+                type_degree[_node_type(id2node[u])] += 1
+            if v in var_ids:
+                type_degree[_node_type(id2node[v])] += 1
+
+        # ---- classify edges into A / B / C (anchor→mid / var→mid / var↔var) ----
+        # Buckets for stitching
+        # A_by_mid[Tmid] -> list of (anchor_id, anchor_type)
+        # B_by_mid[Tmid] -> set of variable types {Tv}
+        A_by_mid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        B_by_mid: Dict[str, Set[str]] = defaultdict(set)
+
+        # Variable-type adjacency for pipelines (C edges)
+        var_adj: Dict[str, Set[str]] = defaultdict(set)
+
+        for u, v, _ in comp.edges:
+            nu, nv = id2node[u], id2node[v]
+            tu, tv = _node_type(nu), _node_type(nv)
+            u_is_var, v_is_var = _is_var(nu), _is_var(nv)
+            u_is_anc, v_is_anc = _is_anchor(nu), _is_anchor(nv)
+
+            # A: anchor <-> variable ⇒ mid = variable type
+            if u_is_anc and v_is_var:
+                A_by_mid[tv].append((u, tu))
+            if v_is_anc and u_is_var:
+                A_by_mid[tu].append((v, tv))
+
+            # B: variable <-> variable ⇒ each side can be Tv or Tmid for the other
+            if u_is_var and v_is_var:
+                B_by_mid[tv].add(tu)  # mid=v ⇒ Tv=u
+                B_by_mid[tu].add(tv)  # mid=u ⇒ Tv=v
+                var_adj[tu].add(tv); var_adj[tv].add(tu)
+
+        # ---- stitching: for each shared Tmid, produce 2-hop JOINs ---------------
+        set_counter = 0
+        def new_set(prefix: str) -> str:
+            nonlocal set_counter
+            set_counter += 1
+            return f"{prefix}_{comp_idx}_{set_counter}"
+
+        candidates_by_vartype: Dict[str, List[str]] = defaultdict(list)
+        stitch_keys: List[str] = []
+
+        shared_tmids = sorted(set(A_by_mid.keys()) & set(B_by_mid.keys()))
+        hints["stitch_keys"] = shared_tmids
+
+        for tmid in shared_tmids:
+            stitch_keys.append(tmid)
+            anchors_for_mid = A_by_mid[tmid]
+            tv_types = sorted(B_by_mid[tmid])
+            # Cap to avoid explosion
+            total_pairs = len(anchors_for_mid) * max(1, len(tv_types))
+            if total_pairs > max_joins_per_mid:
+                logger.warning("[plan_builder] shared Tmid='%s' combinations=%d > cap=%d; sampling anchors",
+                               tmid, total_pairs, max_joins_per_mid)
+                anchors_for_mid = anchors_for_mid[:max(1, max_joins_per_mid // max(1,len(tv_types)))]
+
+            for (anchor_id, ta) in anchors_for_mid:
+                # (1) Anchor(Ta) -> Tmid
+                mid_set = new_set(f"set_{tmid}")
+                plan_steps.append({
+                    "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}
+                })
+                # (2) Tmid -> Tv (each Tv on B side)
+                for tvt in tv_types:
+                    cand_set = new_set(f"cand_{tvt}")
+                    plan_steps.append({
+                        "hop": {"type_chain": [tmid, tvt], "bind_from": mid_set, "bind_to": cand_set}
+                    })
+                    candidates_by_vartype[tvt].append(cand_set)
+
+        # ---- dangling A-only constraints (record as candidates on that mid) -----
+        a_only_tmids = sorted(set(A_by_mid.keys()) - set(B_by_mid.keys()))
+        hints["dangling_tmids"] = a_only_tmids
+        for tmid in a_only_tmids:
+            for (anchor_id, ta) in A_by_mid[tmid]:
+                mid_set = new_set(f"set_{tmid}")
+                plan_steps.append({
+                    "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}
+                })
+                # Treat as a candidate set on that type (TmID behaves like Tv here)
+                candidates_by_vartype[tmid].append(mid_set)
+
+        # ---- pick main variable type -------------------------------------------
+        # join coverage = how many stitched candidate sets exist for that type
+        join_coverage = {t: len(candidates_by_vartype.get(t, [])) for t in var_types}
+        main_type = _pick_main_type(var_types, type_degree, join_coverage, question=question)
+        hints["main_type_candidates"] = sorted(var_types)
+        hints["main_type"] = main_type
+
+        # ---- if non-main candidates exist, pipeline them to main via var_adj ----
+        def _shortest_var_type_path(src_t: str, dst_t: str) -> Optional[List[str]]:
+            """BFS on variable-type graph. Returns list like [src, ..., dst]."""
+            if src_t == dst_t:
+                return [src_t]
+            q = deque([src_t])
+            prev = {src_t: None}
+            while q:
+                x = q.popleft()
+                for y in var_adj.get(x, []):
+                    if y not in prev:
+                        prev[y] = x; q.append(y)
+                        if y == dst_t:
+                            # reconstruct
+                            path = [y]
+                            while path[-1] is not None:
+                                p = prev[path[-1]]
+                                if p is None: break
+                                path.append(p)
+                            path.reverse()
+                            return [src_t] + [n for n in path if n != src_t]
+            return None
+
+        if main_type:
+            to_add_for_main: List[str] = []
+            for src_type, sets in list(candidates_by_vartype.items()):
+                if src_type == main_type:
+                    continue
+                # try to pipeline src_type → main_type
+                path = _shortest_var_type_path(src_type, main_type)
+                if not path:
+                    hints.setdefault("unmapped_candidates", {})[src_type] = len(sets)
+                    continue
+                # build hops along the path
+                for s in sets:
+                    curr = s
+                    for i in range(len(path)-1):
+                        t_from, t_to = path[i], path[i+1]
+                        out_set = new_set(f"pipe_{t_from}_to_{t_to}")
+                        plan_steps.append({
+                            "hop": {"type_chain": [t_from, t_to], "bind_from": curr, "bind_to": out_set}
+                        })
+                        curr = out_set
+                    to_add_for_main.append(curr)
+            # register piped sets
+            if to_add_for_main:
+                candidates_by_vartype.setdefault(main_type, []).extend(to_add_for_main)
+
+        # ---- aggregate on main type (default INTERSECT) ------------------------
+        component_return: Optional[str] = None
+        if main_type and candidates_by_vartype.get(main_type):
+            op = op_hint or "INTERSECT"
+            sets_main = candidates_by_vartype[main_type]
+            # Exclude anchors that share the same type as main_type
+            exclude_ids = anchors_of_type.get(main_type, [])
+            if len(sets_main) == 1 and not exclude_ids:
+                # single set, no exclusion → no postprocess needed
+                component_return = sets_main[0]
+            else:
+                bind_to = f"{main_type}_final"
+                pp = {"operation": op, "sets": sets_main, "bind_to": bind_to}
+                if exclude_ids:
+                    pp["exclude"] = exclude_ids
+                plan_steps.append({"postprocess": pp})
+                component_return = bind_to
+
+        # ---- if no variable present or nothing to return → evidence/path mode ---
+        if not component_return:
+            # Best-effort: turn each anchor→variable edge into a 1-hop evidence set
+            evidence_sets = []
+            for tmid in sorted(A_by_mid.keys()):
+                for (anchor_id, ta) in A_by_mid[tmid]:
+                    ev = new_set(f"evidence_{tmid}")
+                    plan_steps.append({
+                        "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": ev}
+                    })
+                    evidence_sets.append(ev)
+            # If nothing at all, just return empty
+            if evidence_sets:
+                component_return = evidence_sets[-1]  # last set as a placeholder
+            else:
+                component_return = None
+
+        comp_plans.append({
+            "component_id": comp_idx,
+            "main_type": main_type,
+            "steps": plan_steps,
+            "return": component_return,
+            "hints": hints
+        })
+
+    # ---------------- top-level combine across components -----------------------
+    plan: Dict[str, Any] = {"components": comp_plans, "combine": None}
+
+    if len(comp_plans) >= 2:
+        # If all components return same-type sets, we can combine (default INTERSECT).
+        returns = [(cp["return"], cp["main_type"]) for cp in comp_plans if cp.get("return")]
+        unique_types = set(t for (_, t) in returns if t)
+        if len(returns) == len(comp_plans) and len(unique_types) == 1:
+            top_bind = f"{list(unique_types)[0]}_global_final"
+            plan["combine"] = {
+                "operation": _infer_op_from_question(question) or "INTERSECT",
+                "component_returns": [r for (r, _) in returns],
+                "bind_to": top_bind
+            }
+
+    return plan
