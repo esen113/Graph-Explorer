@@ -1428,10 +1428,17 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
             if hint_segments is None:
                 hint_segments = _compress_triples(self.best_path_hint)
 
-        self.detector = StageDetector(hint_segments or [], log_fn=self._log)
-        self.detector.agent = self
-        if self.detector.enabled:
+        # 先尝试线性 plan（若外层已注入）
+        if getattr(self, "plan_linear", None):
+            self.detector = StageDetectorSteps(self.plan_linear, log_fn=self._log)
+            self.detector.agent = self
             self.detector.reset_runtime()
+        else:
+            # ← 保留旧逻辑（类型里程碑）
+            self.detector = StageDetector(hint_segments or [], log_fn=self._log)
+            self.detector.agent = self
+            if self.detector.enabled:
+                self.detector.reset_runtime()
 
         # root
         root_st = copy.deepcopy(self.root_state_tpl)
