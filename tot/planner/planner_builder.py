@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# tot/planner/plan_builder.py
+# tot/planner/planner_builder.py
 # -----------------------------------------------------------------------------
 """
 Build an executable, predicate-agnostic plan from a schema‑validated subgraph.
