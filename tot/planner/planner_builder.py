@@ -151,6 +151,163 @@ def _build_components(subgraph: Dict[str,Any]) -> List[_Component]:
     return comps
 
 
+# ---------------------------- plan linearization ------------------------------
+def make_linear(plan: Dict[str, Any],
+                subgraph: Optional[Dict[str, Any]] = None,
+                *,
+                insert_retrieve: bool = True,
+                flatten: bool = True,
+                include_combine: bool = True) -> Dict[str, Any]:
+    """
+    Convert plan.components[*].steps (hop/postprocess) into linear, executable steps.
+
+    - For every hop whose bind_from 是锚点（anchor id），在其前面显式插入一个 retrieve 步。
+    - 每个线性化后的 step 都带有:
+        {
+          "uid": "c{cid}_..._{idx}",     # 稳定可追踪
+          "kind": "retrieve|hop|postprocess",
+          "requires": [...],             # 依赖集合/检索产物
+          "produces": "<set or ret:anchor_id>",
+          "<payload>": { ... },          # 原始 hop/postprocess/retrieve 载荷
+          "component_id": cid
+        }
+    - 生成：
+        plan["components"][i]["linear"]  # 每组件线性序列
+        plan["linear"]                   # 可选：全局拼接序列（按 component_id 升序）
+        （若 plan["combine"] 存在，会在全局 linear 尾部追加一个顶层 postprocess）
+    """
+    id2node = {n["id"]: n for n in (subgraph or {}).get("nodes", [])}
+
+    def _ensure_list(x: Any) -> List[Any]:
+        if x is None:
+            return []
+        if isinstance(x, (list, tuple)):
+            return list(x)
+        return [x]
+
+    def _is_anchor_id(x: Any) -> bool:
+        """优先用 subgraph 的 is_anchor；fallback（尽量通用）: '...:*' 不是锚点，包含 ':' 的视作实体 id。"""
+        if not isinstance(x, str):
+            return False
+        n = id2node.get(x)
+        if n is not None:
+            return bool(n.get("is_anchor"))
+        if x.endswith(":*"):
+            return False
+        return (":" in x)  # 通用且与本项目 id 约定一致
+
+    def _anchor_keyword(aid: str) -> str:
+        """用于 RetrieveNode 的可读 keyword。优先用节点 name；无则退回 id 尾部。"""
+        n = id2node.get(aid) or {}
+        name = n.get("name")
+        if isinstance(name, str) and name.strip():
+            return name
+        # 通用回退：取冒号后的部分，替换下划线为空格
+        return (aid.split(":", 1)[-1] if ":" in aid else aid).replace("_", " ")
+
+    global_linear: List[Dict[str, Any]] = []
+    seen_anchors: Set[str] = set()
+
+    for comp in sorted(plan.get("components", []), key=lambda c: c.get("component_id", 0)):
+        cid = comp.get("component_id", 0)
+        comp_linear: List[Dict[str, Any]] = []
+        step_idx = 0
+        ret_idx = 0
+
+        for st in comp.get("steps", []) or []:
+            # ---------- hop ----------
+            if "hop" in st:
+                hf = st["hop"]
+                bind_from = hf.get("bind_from")
+                requires: List[str] = []
+                # 支持 list / str 两种 bind_from（通用）
+                from_list = _ensure_list(bind_from)
+
+                if insert_retrieve:
+                    anchor_reqs: List[str] = []
+                    non_anchor_reqs: List[str] = []
+                    for frm in from_list:
+                        if isinstance(frm, str) and _is_anchor_id(frm):
+                            if frm not in seen_anchors:
+                                comp_linear.append({
+                                    "uid": f"c{cid}_ret_{ret_idx}",
+                                    "kind": "retrieve",
+                                    "requires": [],
+                                    "produces": f"ret:{frm}",
+                                    "retrieve": {
+                                        "anchor_id": frm,
+                                        "keyword": _anchor_keyword(frm)
+                                    },
+                                    "component_id": cid
+                                })
+                                ret_idx += 1
+                                seen_anchors.add(frm)
+                            anchor_reqs.append(f"ret:{frm}")
+                        else:
+                            # 非锚点（通常是上一步产物集合名）
+                            if isinstance(frm, str):
+                                non_anchor_reqs.append(frm)
+                    requires = anchor_reqs + non_anchor_reqs
+                else:
+                    requires = [x for x in from_list if isinstance(x, str)]
+
+                comp_linear.append({
+                    "uid": f"c{cid}_s{step_idx}",
+                    "kind": "hop",
+                    "requires": requires,
+                    "produces": hf.get("bind_to"),
+                    "hop": hf,
+                    "component_id": cid
+                })
+                step_idx += 1
+                continue
+
+            # ---------- postprocess ----------
+            if "postprocess" in st:
+                pp = st["postprocess"]
+                comp_linear.append({
+                    "uid": f"c{cid}_pp_{step_idx}",
+                    "kind": "postprocess",
+                    "requires": list(pp.get("sets", []) or []),
+                    "produces": pp.get("bind_to"),
+                    "postprocess": pp,
+                    "component_id": cid
+                })
+                step_idx += 1
+                continue
+
+            # 其它类型（将来扩展）直接原样塞入，至少带上 kind/uid，保持线性不丢步
+            kind = next((k for k in ("retrieve","hop","postprocess") if k in st), "noop")
+            comp_linear.append({
+                "uid": f"c{cid}_x_{step_idx}",
+                "kind": kind,
+                "requires": [],
+                "produces": None,
+                **st,
+                "component_id": cid
+            })
+            step_idx += 1
+
+        comp["linear"] = comp_linear
+        if flatten:
+            global_linear.extend(comp_linear)
+
+    # 顶层 combine（若存在）：在全局 linear 末尾追加一个 postprocess
+    if include_combine and plan.get("combine"):
+        cb = plan["combine"]
+        global_linear.append({
+            "uid": "combine_0",
+            "kind": "postprocess",
+            "requires": list(cb.get("component_returns", []) or []),
+            "produces": cb.get("bind_to"),
+            "postprocess": cb,
+            "component_id": None
+        })
+
+    plan["linear"] = global_linear
+    return plan
+
+
 # ------------------------------ core planner ----------------------------------
 def build_plan(subgraph: Dict[str, Any],
                graph_cfg,
@@ -389,5 +546,8 @@ def build_plan(subgraph: Dict[str, Any],
                 "component_returns": [r for (r, _) in returns],
                 "bind_to": top_bind
             }
+
+    # === 新增：生成 linear（含显式 retrieve）===
+    plan = make_linear(plan, subgraph=subgraph)
 
     return plan
