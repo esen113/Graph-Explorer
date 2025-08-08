@@ -34,7 +34,7 @@ from typing import List, Dict, Any, Set
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
 from tot.planner.select_best_path import pick_best_path
-from stage_detector import StageDetector, _compress_triples
+from tot.agent.stage_detector import StageDetector, StageDetectorSteps, _compress_triples
 
 # ------------- Stage-mode -------------
 from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
@@ -203,6 +203,9 @@ class GraphAgent:
             "last_valid_obs": "",
             # ☆ 全局检索关键字集合：沿 SearchNode 状态复制，永不丢失
             "used_keywords_global": set(),
+            # ★ 新增：供 StageDetectorSteps 使用
+            "retrieved_anchors": {},  # {anchor_id: True}
+            "sets_meta": {},          # {set_name: {"by_step": step_uid, ...}
         }
 
         # ------- mutable runtime state -------
