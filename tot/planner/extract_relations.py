@@ -54,7 +54,17 @@ def extract_relations_ultra_simple(
     - Ibuprofen
     - hippocampus
     assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
+
+    Example 3 >>
+    Query: Which pathway is participated by most genes downregulated in disease with Vomiting?
+    Tokens:
+    - Disease
+    - Gene
+    - Pathway
+    - Vomiting
+    assistant: {"relations": [["Disease","with","Vomiting"], ["Gene","downregulated in","Disease"], ["Gene","participate in","Pathway"]]}
     """.strip()
+
 
         
     prompt = system_prompt + "\n\n" + few_shots + "\n\n" + user_prompt
