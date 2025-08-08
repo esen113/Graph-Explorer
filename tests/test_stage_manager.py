@@ -3,7 +3,7 @@ import pytest
 os.environ["TOT_SKIP_DOWNLOAD"] = "1"
 from tot.agent.search_node import SearchNode
 from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
-from stage_detector import StageDetector
+from tot.agent.stage_detector import StageDetector
 from tot.utils.utils_branch import apply_spec
 from types import SimpleNamespace
 
