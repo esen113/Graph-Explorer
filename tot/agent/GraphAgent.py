@@ -41,13 +41,6 @@ from tot.utils.json_fallback import safe_json_loads
 from tot.agent.search_node import SearchNode
 
 logger = logging.getLogger(__name__)
-
-
-def pick_best_path(*args, **kwargs):
-    """Compatibility stub; tests may monkeypatch this."""
-    return None, {}
-
-
 try:
     from tot.prompts.graph_prompts import GRAPH_DEFINITION, EXAMPLES
 except ImportError:
@@ -183,8 +176,6 @@ class GraphAgent:
             cache_dir=args.path,
         )
 
-        # optional planner hint
-        self.use_planner_hint = getattr(args, "use_planner_hint", True)
         self.no_fallback_resolve = getattr(args, "no_fallback_resolve", False)
         self.best_path_hint = None  # type: Any
         self.entity_hint: Dict[str, str] = {}
@@ -231,20 +222,16 @@ class GraphAgent:
             }
             self.reverse_map = dict(getattr(cfg, "REVERSE_MAP", {}))
 
-            # Sync planner modules with dataset-specific configuration
-            from tot.planner import path_finder as _pf, type_classifier as _tc
-
-            _tc.set_node_types(list(getattr(cfg, "NODE_TYPES", [])))
-            _pf.set_reverse_map(self.reverse_map)
+            # Sync node types for planner classifier (no path_finder anymore)
+            from tot.planner.type_classifier import set_node_types
+            set_node_types(list(getattr(cfg, "NODE_TYPES", [])))
         else:
             self._nodetype_keywords = set()
             self.type_constraints = {}
             self.reverse_map = {}
 
-            from tot.planner import path_finder as _pf, type_classifier as _tc
-
-            _tc.set_node_types([])
-            _pf.set_reverse_map({})
+            from tot.planner.type_classifier import set_node_types
+            set_node_types([])
 
         # -------- NEW ★ build a global whitelist of relations --------
         self.allowed_relations: Set[str] = set()
@@ -1390,30 +1377,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
         self.question = question
         self.key = answer
 
-        if self.use_planner_hint:
-            try:
-                self._log("planner", "call pick_best_path…")
-                best_pr, ents_map = pick_best_path(
-                    question,
-                    self.retriever,
-                    llm=self.llm,
-                    temperature=self.temperature,
-                    return_entities=True,
-                )
-                self.entity_hint = ents_map or {}
-                if (
-                    best_pr
-                    and getattr(best_pr, "triples", None)
-                    and bool(best_pr.triples)
-                ):
-                    self.best_path_hint = best_pr
-                if self.best_path_hint:
-                    self._log("planner", f"final triples={self.best_path_hint.triples}")
-                else:
-                    self._log("planner", "planner returned EMPTY path")
-            except Exception as e:
-                logger.warning("Planner hint failed: %s", e)
-
+        # (removed) no select_best_path / planner_glue hint anymore
         if not self.entity_hint and not getattr(self, "no_fallback_resolve", False):
             try:
                 from tot.planner.keyword_extractor import extract_keywords
