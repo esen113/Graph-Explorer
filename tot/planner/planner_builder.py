@@ -247,7 +247,7 @@ def make_linear(plan: Dict[str, Any],
                     for frm in from_list:
                         if isinstance(frm, str) and _is_anchor_id(frm):
                             if frm not in seen_anchors:
-                                comp_linear.append({
+                                step = {
                                     "uid": f"c{cid}_ret_{ret_idx}",
                                     "kind": "retrieve",
                                     "requires": [],
@@ -257,7 +257,13 @@ def make_linear(plan: Dict[str, Any],
                                         "keyword": _anchor_keyword(frm)
                                     },
                                     "component_id": cid
-                                })
+                                }
+                                node = id2node.get(frm) or {}
+                                real_id = node.get("id")
+                                if real_id:
+                                    step["retrieve"]["anchor_id"] = real_id
+                                    step["retrieve"]["keyword"] = real_id
+                                comp_linear.append(step)
                                 produced_types[f"ret:{frm}"] = _resolve_type(frm)
                                 ret_idx += 1
                                 seen_anchors.add(frm)

@@ -1377,7 +1377,6 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
         self.question = question
         self.key = answer
 
-        # (removed) no select_best_path / planner_glue hint anymore
         if not self.entity_hint and not getattr(self, "no_fallback_resolve", False):
             try:
                 from tot.planner.keyword_extractor import extract_keywords

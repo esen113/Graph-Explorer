@@ -13,12 +13,10 @@ import tot.agent.GraphAgent as GA
 
 
 def test_entity_hint_preserved(monkeypatch):
-    def fake_pick(
-        question, retriever, llm=None, temperature=0.0, return_entities=False
-    ):
-        return None, {"foo": "Gene"}
+    def fake_pick(*args, **kwargs):
+        raise AssertionError("pick_best_path should not be called")
 
-    monkeypatch.setattr(GA, "pick_best_path", fake_pick)
+    monkeypatch.setattr(GA, "pick_best_path", fake_pick, raising=False)
     monkeypatch.setattr(
         "tot.planner.keyword_extractor.extract_keywords",
         lambda q, l, temperature=0.0, max_retry=3: [],
@@ -57,4 +55,4 @@ def test_entity_hint_preserved(monkeypatch):
     agent.max_steps = 0
 
     agent.run("q", "a")
-    assert agent.entity_hint == {"foo": "Gene"}
+    assert agent.entity_hint == {}

@@ -11,6 +11,7 @@ import os
 import logging
 import pickle
 from typing import List, Dict, Tuple
+from tot.utils.json_fallback import safe_strip_quotes
 
 import faiss
 import numpy as np
@@ -68,15 +69,6 @@ NODE_TEXT_KEYS: Dict[str, Dict[str, List[str]]] = {
     },
 }
 
-def safe_strip_quotes(s: str) -> str:
-    """
-    辅助函数：对检索文本进行 strip + 去引号。
-    如果你的 ID/Gene 大小写敏感，就别加 lower()。
-    """
-    s = s.strip()
-    if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
-        s = s[1:-1]
-    return s.strip()
 
 class Retriever:
     """Vector search helper with optional on-the-fly embedding generation."""
@@ -231,7 +223,15 @@ class Retriever:
         """
         向量检索 + score 过滤，返回 [(score, node_dict), ...] 已按分数降序。
         """
-        pairs = self.search_many_score(query_text, k=k)
+        keyword = safe_strip_quotes(query_text)
+
+        gi = getattr(self, "graph_index", None)
+        if gi and keyword in gi:
+            node = gi[keyword]
+            ntype = node.get("features", {}).get("node_type", node.get("type", ""))
+            return [(1.0, {"id": keyword, "type": ntype, **node})]
+
+        pairs = self.search_many_score(keyword, k=k)
         return [(s, n) for s, n in pairs if s is not None and s >= min_score]
 
     # -------------------- old API wrappers ------------------
