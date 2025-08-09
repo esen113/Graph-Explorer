@@ -33,7 +33,7 @@ import importlib.util
 from typing import List, Dict, Any, Set
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
-from tot.agent.stage_detector import StageDetector, StageDetectorSteps, _compress_triples
+from tot.agent.stage_detector import StageDetectorSteps
 
 # ------------- Stage-mode -------------
 from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
@@ -1444,25 +1444,10 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 logger.debug("Fallback entity resolve failed: %s", e)
                 self.entity_hint = {}
 
-        hint_segments = None
-        if self.best_path_hint is not None:
-            hint_segments = getattr(self.best_path_hint, "segments", None)
-            if hint_segments is None and getattr(self.best_path_hint, "triples", None):
-                hint_segments = _compress_triples(self.best_path_hint.triples)
-            if hint_segments is None:
-                hint_segments = _compress_triples(self.best_path_hint)
-
-        # 先尝试线性 plan（若外层已注入）
-        if getattr(self, "plan_linear", None):
-            self.detector = StageDetectorSteps(self.plan_linear, log_fn=self._log)
-            self.detector.agent = self
-            self.detector.reset_runtime()
-        else:
-            # ← 保留旧逻辑（类型里程碑）
-            self.detector = StageDetector(hint_segments or [], log_fn=self._log)
-            self.detector.agent = self
-            if self.detector.enabled:
-                self.detector.reset_runtime()
+        # 统一使用 StageDetectorSteps（线性步骤探测器）
+        self.detector = StageDetectorSteps(getattr(self, "plan_linear", []), log_fn=self._log)
+        self.detector.agent = self
+        self.detector.reset_runtime()
 
         # root
         root_st = copy.deepcopy(self.root_state_tpl)
@@ -1609,13 +1594,6 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 stage = self._stage_of(current)
                 if not child.failed:
                     self._swap_branch(stage, current, child)
-                    if self.detector and self.detector.enabled and progress_val:
-                        if not getattr(self.detector, "current_step", None):
-                            if new_types:
-                                self.detector.feed_types(new_types)
-                        self.stage_mgr.stack[-1].stage_hint = (
-                            self.detector.hint() or ""
-                        ).strip()
                 # create child
             else:
                 done = False
