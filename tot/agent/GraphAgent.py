@@ -1191,12 +1191,15 @@ class GraphAgent:
                 if cur_step and cur_step.get("kind") == "hop":
                     prod = cur_step.get("produces")
                     uid = cur_step.get("uid")
-                    if prod and uid:
+                    # 只有当 hop 真正产出了节点集合时才登记溯源
+                    if prod and uid and union_results:
                         st.setdefault("sets_meta", {})
                         meta = st["sets_meta"].setdefault(prod, {})
                         meta["by_step"] = uid
                         if "requires" in cur_step:
                             meta["requires"] = list(cur_step.get("requires") or [])
+                        # 可选: 记录集合成员，便于调试
+                        meta["members"] = list(union_results)
             return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":

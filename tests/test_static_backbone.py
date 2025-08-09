@@ -67,6 +67,12 @@ class DummyDetector:
     def next_milestone(self):
         return "next"
 
+    def feed_types(self, *a, **k):
+        pass
+
+    def hint(self):
+        return ""
+
 
 def make_agent():
     replies = [
