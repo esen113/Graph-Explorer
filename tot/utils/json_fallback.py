@@ -2,7 +2,7 @@ import json
 import re
 from typing import Any
 
-__all__ = ["safe_json_loads"]
+__all__ = ["safe_json_loads", "safe_strip_quotes"]
 
 _BRACE = re.compile(r'\{[^{}]+\}')
 _BRACKET = re.compile(r'\[[^\[\]]+\]')
@@ -17,6 +17,14 @@ def _extract_block(txt: str) -> str | None:
         if m:
             return m.group(0)
     return None
+
+
+def safe_strip_quotes(s: str) -> str:
+    """Strip whitespace and enclosing quotes from a string."""
+    s = str(s).strip()
+    if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+        s = s[1:-1]
+    return s.strip()
 
 
 def safe_json_loads(raw: Any) -> Any:

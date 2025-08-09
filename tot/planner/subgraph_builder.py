@@ -153,22 +153,29 @@ def build_subgraph(relations: List[List[str]],
             entity_tokens.add(tok)
 
     # 3) resolve entities → candidate types (constants will become anchors)
-    ent2types_raw: Dict[str, List[str]] = {}
+    ent_meta = {}
     if entity_tokens:
         try:
-            ent2types_raw = entity_resolver(
+            ent_meta = entity_resolver(
                 list(entity_tokens),
                 retriever=retriever,
                 question=original_question,
             ) or {}
         except Exception as e:
             logger.warning("[subgraph_builder] entity_resolver failed: %s; falling back to Unknown", e)
-            ent2types_raw = {}
+            ent_meta = {}
+
+    def _pick_real_id(tok: str, chosen_type: str):
+        try:
+            cands = getattr(ent_meta, "by_type", {}).get(tok, {}).get(chosen_type, [])
+            return cands[0]["id"] if cands else None
+        except Exception:
+            return None
 
     # Normalize resolver output; fallback to ["Unknown"] if empty/missing
     ent2types_all: Dict[str, List[str]] = {}
     for tok in entity_tokens:
-        cands = ent2types_raw.get(tok) or ["Unknown"]
+        cands = ent_meta.get(tok) or ["Unknown"]
         # keep canonical casing when possible
         ent2types_all[tok] = [canon_by_lower.get(t.lower(), t) for t in cands]
 
@@ -250,6 +257,14 @@ def build_subgraph(relations: List[List[str]],
     const_type_choice: Dict[str, str] = dict(fixed_types_map)
     const_type_choice.update(chosen_for_amb)
 
+    chosen_ids: Dict[str, str] = {}
+    for tok in entity_tokens:
+        tp = const_type_choice.get(tok)
+        if tp:
+            rid = _pick_real_id(tok, tp)
+            if rid:
+                chosen_ids[tok] = rid
+
     # 4) create nodes (variables + constants-as-anchors with chosen types)
     nodes: Dict[str, Dict] = {}
     anchors: List[str] = []
@@ -260,13 +275,21 @@ def build_subgraph(relations: List[List[str]],
             nodes[tok] = dict(
                 id=nid, name=tok, type=f"{tp}*", is_variable=True
             )
-        else:                     # constant → anchor (using chosen type)
+        else:                     # constant
             tp = const_type_choice.get(tok, "Unknown")
-            nid = f"{_abbr(tp)}:{_slug(tok)}"
+            nid = chosen_ids.get(tok)
+            if not nid:
+                nid = f"{_abbr(tp)}:{_slug(tok)}"
+            name = tok
+            gi = getattr(retriever, "graph_index", None)
+            if gi and nid in gi:
+                feats = gi[nid].get("features", {})
+                name = feats.get("name") or gi[nid].get("name") or tok
             nodes[tok] = dict(
-                id=nid, name=tok, type=tp, alias_type=tp, is_anchor=True
+                id=nid, name=name, type=tp, alias_type=tp, is_anchor=tok in entity_tokens
             )
-            anchors.append(nid)
+            if nid in chosen_ids.values():
+                anchors.append(nid)
 
     # 5) validate edges ignoring predicate string; warn & skip if illegal
     edges: List[List[str]] = []
