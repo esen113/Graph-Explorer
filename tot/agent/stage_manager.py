@@ -65,7 +65,7 @@ class StageManager:
                 self.start_stage(node, milestone=nxt)
         # 无论是否切换，都刷新一次 hint 以便下一轮提示更准确
         if det and det.enabled:
-            stage.stage_hint = (self.agent.detector.hint() or "").strip()
+            stage.stage_hint = (det.hint() or "").strip()
 
     # ---------- 生命周期 ----------
     def start_stage(self, ventry: SearchNode, milestone: dict | None):

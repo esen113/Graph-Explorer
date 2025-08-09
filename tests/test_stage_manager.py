@@ -135,6 +135,16 @@ class DummyDetector:
     def hint(self):
         return self.value
 
+    # No-op implementations to satisfy StageManager calls
+    def reached_milestone(self, state):
+        return False
+
+    def next_milestone(self):
+        return None
+
+    def feed_types(self, *a, **k):
+        pass
+
 
 def test_branch_prompt_full_ctx_and_hint(dummy_agent):
     dummy_agent.llm = CaptureLLM()
@@ -173,6 +183,100 @@ def test_detector_auto_switch(dummy_agent):
     sm._refresh_backbone(sm.stack[-1])
     assert len(sm.stack) == 2
     assert "Gene" in sm.stack[-1].milestone.get("nxt", "")
+
+
+def test_detector_auto_switch_hop(dummy_agent):
+    plan = [
+        {"uid": "r1", "kind": "retrieve", "retrieve": {"anchor_id": "S1"}},
+        {
+            "uid": "h1",
+            "kind": "hop",
+            "hop": {"type_chain": ["Symptom", "Gene"]},
+            "requires": ["S1"],
+            "produces": "G1",
+        },
+    ]
+    det = StageDetectorSteps(plan, log_fn=lambda *a, **k: None)
+    dummy_agent.detector = det
+    det.reset_runtime()
+    sm = StageManager(dummy_agent)
+    root_state = {
+        "retrieved_anchors": {"S1": True},
+        "retrieved": {"S1": True},
+        "sets_meta": {},
+    }
+    root = SearchNode(state=root_state, delta="", depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    sm._refresh_backbone(sm.stack[-1])
+    assert len(sm.stack) == 2  # after retrieve -> hop stage
+    root_state["sets_meta"]["G1"] = {"by_step": "h1"}
+    sm._refresh_backbone(sm.stack[-1])
+    assert len(sm.stack) == 3  # after hop -> final stage
+
+
+def test_hop_no_results_no_advance(dummy_agent):
+    plan = [
+        {"uid": "r1", "kind": "retrieve", "retrieve": {"anchor_id": "S1"}},
+        {
+            "uid": "h1",
+            "kind": "hop",
+            "hop": {"type_chain": ["Symptom", "Gene"]},
+            "requires": ["S1"],
+            "produces": "G1",
+        },
+    ]
+    det = StageDetectorSteps(plan, log_fn=lambda *a, **k: None)
+    dummy_agent.detector = det
+    det.reset_runtime()
+    sm = StageManager(dummy_agent)
+    root_state = {
+        "retrieved_anchors": {"S1": True},
+        "retrieved": {"S1": True},
+        "sets_meta": {},
+    }
+    root = SearchNode(state=root_state, delta="", depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    sm._refresh_backbone(sm.stack[-1])
+    assert len(sm.stack) == 2  # retrieve done -> hop stage
+    sm._refresh_backbone(sm.stack[-1])  # hop yields no results
+    assert len(sm.stack) == 2  # no advance
+
+
+def test_postprocess_auto_materialization(dummy_agent):
+    plan = [
+        {"uid": "r1", "kind": "retrieve", "retrieve": {"anchor_id": "S1"}},
+        {
+            "uid": "h1",
+            "kind": "hop",
+            "hop": {"type_chain": ["Symptom", "Gene"]},
+            "requires": ["S1"],
+            "produces": "G1",
+        },
+        {
+            "uid": "p1",
+            "kind": "postprocess",
+            "postprocess": {"operation": "union", "sets": ["G1"]},
+            "requires": ["G1"],
+            "produces": "Z1",
+        },
+    ]
+    det = StageDetectorSteps(plan, log_fn=lambda *a, **k: None)
+    dummy_agent.detector = det
+    det.reset_runtime()
+    sm = StageManager(dummy_agent)
+    root_state = {
+        "retrieved_anchors": {"S1": True},
+        "retrieved": {"S1": True},
+        "sets_meta": {"G1": {"by_step": "h1"}},
+    }
+    root = SearchNode(state=root_state, delta="", depth=0, parent=None, backbone_log="")
+    sm.start_stage(root, milestone=None)
+    sm._refresh_backbone(sm.stack[-1])  # retrieve -> hop stage
+    sm._refresh_backbone(sm.stack[-1])  # hop -> postprocess stage
+    assert len(sm.stack) == 3
+    sm._refresh_backbone(sm.stack[-1])  # postprocess auto materialization
+    assert root_state["sets_meta"].get("Z1", {}).get("by_step") == "p1"
+    assert len(sm.stack) == 4  # final stage added
 
 
 @pytest.mark.parametrize(
