@@ -220,16 +220,41 @@ class StageDetectorSteps:
             return None
         return step.get("uid") or (self.idx + 1)
 
-    def feed_types(self, *_, **__):
+    def feed_types(self, finished_uid):
+        """Advance progress based on the UID of the finished step.
+
+        ``finished_uid`` may be a single UID string/int or a list/tuple containing
+        one element for backward compatibility with the old interface where
+        StageManager passed ``[uid]``.  If a step UID is found in ``self.steps`` and
+        lies ahead of or exactly at the current index, ``self.idx`` is updated to
+        that position (no change when the same UID is fed twice or when an older
+        UID is provided).
         """
-        与旧 StageDetector 的“喂入下一个里程碑类型”不同，这里直接把 idx+1 视为推进一步。
-        参数内容忽略（StageManager 会把 next_milestone() 的返回值传进来，我们不依赖它）。
-        """
-        if self.idx + 1 < self.step_count:
-            old = self.idx
-            self.idx += 1
-            self._log("stage", f"advance {old}→{self.idx}")
-        return
+
+        # ---- normalize input (support list/tuple for backward compatibility) ----
+        self._log("stage", f"feed_types called, finished_uid={finished_uid}")
+        if isinstance(finished_uid, (list, tuple)):
+            if not finished_uid:
+                nxt = self.current_step()
+                self._log("stage", f"advance {self.idx}→{self.idx}")
+                self._log("stage", f"next step: {nxt.get('uid') if nxt else None}")
+                return
+            finished_uid = finished_uid[0]
+
+        pos: Optional[int]
+        if isinstance(finished_uid, int):
+            pos = finished_uid
+        else:
+            pos = next((i for i, st in enumerate(self.steps) if st.get("uid") == finished_uid), None)
+
+        old_idx = self.idx
+        if pos is not None and pos >= self.idx:
+            if pos > self.idx:
+                self.idx = pos
+
+        nxt = self.current_step()
+        self._log("stage", f"advance {old_idx}→{self.idx}")
+        self._log("stage", f"next step: {nxt.get('uid') if nxt else None}")
 
     def reached_milestone(self, state: dict) -> bool:
         """
