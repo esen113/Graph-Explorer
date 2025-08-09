@@ -78,6 +78,14 @@ def _build_legal_pairs(type_constraints) -> Set[Tuple[str, str]]:
     return legal_pairs
 
 
+def _canon_token(x):
+    if x is None:
+        return ""
+    if isinstance(x, (list, tuple, set)):
+        return " ".join(map(str, x))
+    return str(x)
+
+
 # ------------- main --------------------
 def build_subgraph(relations: List[List[str]],
                    graph_cfg,
@@ -91,6 +99,20 @@ def build_subgraph(relations: List[List[str]],
     Build a subgraph with variable/anchor nodes and validated edges (predicate-agnostic),
     disambiguating multi-typed constants by trying type combinations up to 'max_combo'.
     """
+
+    # --- normalize relation triples to (str, str, str)
+    norm_relations = []
+    for t in relations:
+        if isinstance(t, dict):
+            s = t.get("s") or t.get("subj") or t.get("subject")
+            r = t.get("r") or t.get("rel") or t.get("predicate")
+            o = t.get("o") or t.get("obj") or t.get("object")
+        else:
+            if not isinstance(t, (list, tuple)) or len(t) != 3:
+                raise TypeError(f"Bad relation triple: {t!r}")
+            s, r, o = t
+        norm_relations.append((_canon_token(s), _canon_token(r), _canon_token(o)))
+    relations = norm_relations
 
     # -- load config facets (module or dict-like) --------------------------------
     node_types = getattr(graph_cfg, "NODE_TYPES", [])
