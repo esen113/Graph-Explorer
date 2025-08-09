@@ -3,7 +3,7 @@ import pytest
 os.environ["TOT_SKIP_DOWNLOAD"] = "1"
 from tot.agent.search_node import SearchNode
 from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
-from tot.agent.stage_detector import StageDetector
+from tot.agent.stage_detector import StageDetectorSteps
 from tot.utils.utils_branch import apply_spec
 from types import SimpleNamespace
 
@@ -153,21 +153,26 @@ def test_branch_prompt_full_ctx_and_hint(dummy_agent):
 
 
 def test_detector_auto_switch(dummy_agent):
-    segs = [("Symptom", "Gene", ["rel"])]
-    det = StageDetector(segs, log_fn=lambda *a, **k: None)
+    plan = [
+        {"uid": "r1", "kind": "retrieve", "retrieve": {"anchor_id": "S1"}},
+        {
+            "uid": "h1",
+            "kind": "hop",
+            "hop": {"type_chain": ["Symptom", "Gene"]},
+            "requires": ["S1"],
+            "produces": "G1",
+        },
+    ]
+    det = StageDetectorSteps(plan, log_fn=lambda *a, **k: None)
     dummy_agent.detector = det
-    det.agent = SimpleNamespace(
-        g_evidence={"S1": {"type": "Symptom"}},
-        gfunc=SimpleNamespace(graph_index={"S1": {"features": {"node_type": "Symptom"}}}),
-    )
     det.reset_runtime()
     sm = StageManager(dummy_agent)
-    root_state = {"retrieved": {"S1": {}}}
+    root_state = {"retrieved_anchors": {"S1": {}}, "retrieved": {"S1": {}}}
     root = SearchNode(state=root_state, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
     sm._refresh_backbone(sm.stack[-1])
     assert len(sm.stack) == 2
-    assert sm.stack[-1].milestone.get("nxt") == "Gene"
+    assert "Gene" in sm.stack[-1].milestone.get("nxt", "")
 
 
 @pytest.mark.parametrize(
