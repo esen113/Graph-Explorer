@@ -56,9 +56,9 @@ class StageManager:
         det = getattr(self.agent, "detector", None)
         if det and det.enabled and det.reached_milestone(node.state):
             # advance detector before starting the new stage
-            nxt_type = det.next_milestone()
-            if nxt_type:
-                det.feed_types([nxt_type])
+            finished_uid = det.next_milestone()
+            if finished_uid:
+                det.feed_types([finished_uid])
             nxt = det.current()
             if not self.stack or self.stack[-1].milestone.get("idx") != nxt["idx"]:
                 self.agent._log("stage", f"auto_switch \u2192 idx={nxt['idx']} {nxt['nxt']}")
