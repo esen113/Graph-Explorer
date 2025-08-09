@@ -21,6 +21,13 @@ from io import StringIO
 import jsonlines
 from tqdm import tqdm
 from openai import BadRequestError, APIStatusError as HTTPStatusError
+import importlib.util
+
+from tot.planner.planner_builder import build_plan
+from tot.planner.subgraph_builder import build_subgraph
+from tot.planner.extract_relations import extract_relations_ultra_simple
+from tot.planner.type_classifier import classify_keywords
+from tot.planner.entity_resolver import resolve_entities
 
 from tot.agent.GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
 from evaluator import gpt4_semantic_score, rouge_l_f1
@@ -197,6 +204,33 @@ def main():
 
         # reset agent state between questions
         agent._hard_reset()
+
+        # ---- Build linear plan (only using current planner modules) ----
+        cfg_path = os.path.join(args.path, "graph_config.py")
+        spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
+        graph_cfg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(graph_cfg)  # type: ignore[attr-defined]
+
+        node_tokens = list(getattr(graph_cfg, "NODE_TYPES", []))
+        rels_obj = extract_relations_ultra_simple(
+            question,
+            node_tokens,
+            agent.llm,
+            temperature=agent.temperature,
+        )
+        relations = rels_obj.get("relations", [])
+        subgraph = build_subgraph(
+            relations,
+            graph_cfg,
+            type_classifier=classify_keywords,
+            entity_resolver=lambda ents, retriever=None, question="": resolve_entities(
+                ents, agent.retriever, question, top_k=3
+            ),
+            retriever=agent.retriever,
+            original_question=question,
+        )
+        plan = build_plan(subgraph, graph_cfg, question=question)
+        agent.plan_linear = plan.get("linear", [])
 
         # === 把 planner 的 DEBUG log 接管到 agent.debug_log ===
         list_handler = ListHandler(agent.debug_log)
