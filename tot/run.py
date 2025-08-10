@@ -230,7 +230,11 @@ def main():
             original_question=question,
         )
         plan = build_plan(subgraph, graph_cfg, question=question)
-        agent.plan_linear = plan.get("linear", [])
+        linear = plan.get("linear") or []
+        if not linear:
+            for comp in plan.get("components", []) or []:
+                linear.extend(comp.get("linear", []) or [])
+        agent.plan_linear = linear
 
         # === 把 planner 的 DEBUG log 接管到 agent.debug_log ===
         list_handler = ListHandler(agent.debug_log)
