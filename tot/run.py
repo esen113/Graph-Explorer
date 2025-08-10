@@ -36,6 +36,23 @@ from tot.prompts.graph_prompts import (
     graph_agent_prompt_zeroshot,
 )
 
+
+def _flatten_relations(relations_obj):
+    out = []
+    if not isinstance(relations_obj, dict):
+        return out
+    for rel in relations_obj.get("relations", []):
+        if not isinstance(rel, list) or len(rel) != 3:
+            continue
+        s, p, o = rel
+        subj_list = s if isinstance(s, list) else [s]
+        obj_list = o if isinstance(o, list) else [o]
+        for ss in subj_list:
+            for oo in obj_list:
+                if isinstance(ss, str) and isinstance(p, str) and isinstance(oo, str):
+                    out.append([ss, p, oo])
+    return out
+
 class ListHandler(logging.Handler):
     """把 logging 记录塞进传入的 list。"""
 
@@ -130,6 +147,10 @@ def main():
         action="store_true",
         help="启用 bitsandbytes NF4 4-bit 量化加载模型",
     )
+    ap.add_argument("--max_combo", type=int, default=2048,
+                    help="子图消歧组合上限")
+    ap.add_argument("--max_hops", type=int, default=8,
+                    help="Plan 管道 hop 上限")
 
     args = ap.parse_args()
 
@@ -223,7 +244,8 @@ def main():
             agent.llm,
             temperature=agent.temperature,
         )
-        relations = rels_obj.get("relations", [])
+        relations_raw = rels_obj.get("relations", [])
+        relations = _flatten_relations(rels_obj)
         subgraph = build_subgraph(
             relations,
             graph_cfg,
@@ -233,8 +255,11 @@ def main():
             ),
             retriever=agent.retriever,
             original_question=question,
+            max_combo=args.max_combo,
         )
-        plan = build_plan(subgraph, graph_cfg, question=question)
+        plan = build_plan(
+            subgraph, graph_cfg, question=question, max_hops=args.max_hops
+        )
         linear = plan.get("linear") or []
         if not linear:
             for comp in plan.get("components", []) or []:
@@ -249,7 +274,6 @@ def main():
                 uid = s.get("uid")
                 if kind == "retrieve":
                     aid = (s.get("retrieve") or {}).get("anchor_id")
-                    name = None
                     try:
                         name = gfunc.get_feature(aid, "name")
                     except Exception:
@@ -277,12 +301,34 @@ def main():
         inject.append("=== [BOOT/INJECT] Planner & Subgraph Snapshot ===")
         inject.append(f"[INJECT] qid={qid}")
         inject.append(f"[INJECT] question={question}")
-        inject.append(f"[INJECT] relations_extracted={relations}")
+        inject.append(f"[INJECT] relations_raw={relations_raw}")
+        inject.append(f"[INJECT] relations_flat={relations}")
         inject.append(
             f"[INJECT] subgraph: anchors={anchors_show}  nodes={len(subgraph.get('nodes', []))}  edges={len(subgraph.get('edges', []))}"
         )
         uids = [s.get("uid") for s in linear]
         inject.append(f"[INJECT] plan_linear.len={len(linear)}  uids={uids}")
+        inject.append(f"[INJECT] args: max_combo={args.max_combo}, max_hops={args.max_hops}")
+        sub_errs = subgraph.get("errors", [])
+        if sub_errs:
+            inject.append(f"[INJECT][WARN] subgraph.errors={sub_errs}")
+
+        def _safe_name(gfunc, nid):
+            try:
+                return gfunc.get_feature(nid, "name")
+            except Exception:
+                return None
+
+        anchors_readable = [f"{a}({_safe_name(agent.gfunc, a)})" for a in (anchors_show or [])]
+        inject.append(f"[INJECT] anchors_readable={anchors_readable}")
+
+        expected_objs = len({o for (_, _, o) in relations})
+        kinds = [s.get("kind") for s in linear]
+        if expected_objs >= 2 and "postprocess" not in kinds:
+            inject.append("[INJECT][WARN] no postprocess (INTERSECT) despite multi-target relations")
+        if isinstance(anchors_show, list) and len(anchors_show) < expected_objs:
+            inject.append(f"[INJECT][WARN] fewer anchors ({len(anchors_show)}) than relation objects ({expected_objs})")
+
         for line in _brief_plan(linear, agent.gfunc):
             inject.append("[INJECT] " + line)
         agent.debug_log[:0] = inject
