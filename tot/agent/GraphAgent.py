@@ -1411,23 +1411,8 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 self.entity_hint = {}
 
         # 统一使用 StageDetectorSteps（线性步骤探测器）
-        plan = getattr(self, "plan", None)
-        def _flatten_components_linear(p: dict | None) -> list:
-            out: list = []
-            if not p:
-                return out
-            for comp in p.get("components") or []:
-                out.extend(comp.get("linear") or [])
-            return out
-
-        plin = []
-        if plan:
-            plin = plan.get("linear") or _flatten_components_linear(plan)
-        self.plan_linear = list(plin)
-        self._log("[INIT]", f"plan_linear.len={len(self.plan_linear)} uids={[s.get('uid') for s in self.plan_linear[:6]]}")
-
-        self.detector = StageDetectorSteps(self.plan_linear, log_fn=self._log)
-        self._log("[DET]", f"steps.len={len(self.detector.steps)}")
+        # ✅ 恢复原有数据流：不再从 self.plan 重建 / 覆盖 plan_linear
+        self.detector = StageDetectorSteps(getattr(self, "plan_linear", []), log_fn=self._log)
         self.detector.agent = self
         self.detector.reset_runtime()
 
