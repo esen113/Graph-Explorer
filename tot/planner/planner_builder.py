@@ -67,6 +67,21 @@ def _is_anchor(node: Dict[str, Any]) -> bool:
 def _node_type(node: Dict[str, Any]) -> str:
     return _canon_type(str(node.get("type","")))
 
+def _is_anchor_id(x: Any, id2node: Dict[str, Any]) -> bool:
+    """Return True iff *x* denotes an anchor entity id.
+
+    Prefer the subgraph's explicit `is_anchor` flag; fall back to a
+    structural heuristic (string with ':' but not ending with ':*').
+    """
+    if not isinstance(x, str):
+        return False
+    n = id2node.get(x)
+    if n is not None and bool(n.get("is_anchor")):
+        return True
+    if x.endswith(":*"):
+        return False
+    return ":" in x
+
 def _infer_op_from_question(q: str) -> str:
     """
     Heuristic: decide INTERSECT / UNION / DIFF from question text.
@@ -151,6 +166,66 @@ def _build_components(subgraph: Dict[str,Any]) -> List[_Component]:
     return comps
 
 
+# ------------------------- deduplication helpers ------------------------------
+def _dedup_key_retrieve(step: Dict[str, Any]) -> Optional[Tuple[str, Any]]:
+    prod = step.get("produces")
+    if prod:
+        return ("retrieve", prod)
+    ret = step.get("retrieve", {})
+    kw = ret.get("keyword")
+    return ("retrieve", ("kw", kw)) if kw else None
+
+
+def _hop_to_id_signature(hop: Dict[str, Any], id2node: Dict[str, Any]) -> Optional[Any]:
+    if "to_anchor_ids" in hop:
+        ids = hop.get("to_anchor_ids")
+    else:
+        bt = hop.get("bind_to")
+        ids = None
+        if isinstance(bt, str) and _is_anchor_id(bt, id2node):
+            ids = [bt]
+    if not ids:
+        return None
+    if isinstance(ids, (list, set, tuple)):
+        return tuple(sorted(ids))
+    return ids
+
+
+def _norm_id_sig(x: Any) -> Any:
+    if isinstance(x, (list, tuple, set)):
+        return tuple(sorted(x))
+    return x
+
+
+def _dedup_key_hop(step: Dict[str, Any], id2node: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
+    hop = step.get("hop", {})
+    src_sig = _norm_id_sig(hop.get("bind_from"))
+    if not src_sig:
+        return None
+    to_sig = _hop_to_id_signature(hop, id2node)
+    if to_sig is None:
+        return None
+    return ("hop", src_sig, to_sig)
+
+
+def _dedup_steps(steps: List[Dict[str, Any]], id2node: Dict[str, Any]) -> List[Dict[str, Any]]:
+    seen = set()
+    out: List[Dict[str, Any]] = []
+    for st in steps:
+        if "retrieve" in st:
+            k = _dedup_key_retrieve(st)
+        elif "hop" in st:
+            k = _dedup_key_hop(st, id2node)
+        else:
+            k = None
+        if k is not None and k in seen:
+            continue
+        if k is not None:
+            seen.add(k)
+        out.append(st)
+    return out
+
+
 # ---------------------------- plan linearization ------------------------------
 def make_linear(plan: Dict[str, Any],
                 subgraph: Optional[Dict[str, Any]] = None,
@@ -185,17 +260,6 @@ def make_linear(plan: Dict[str, Any],
             return list(x)
         return [x]
 
-    def _is_anchor_id(x: Any) -> bool:
-        """优先用 subgraph 的 is_anchor；fallback（尽量通用）: '...:*' 不是锚点，包含 ':' 的视作实体 id。"""
-        if not isinstance(x, str):
-            return False
-        n = id2node.get(x)
-        if n is not None:
-            return bool(n.get("is_anchor"))
-        if x.endswith(":*"):
-            return False
-        return (":" in x)  # 通用且与本项目 id 约定一致
-
     def _anchor_keyword(aid: str) -> str:
         """用于 RetrieveNode 的可读 keyword。优先用节点 name；无则退回 id 尾部。"""
         n = id2node.get(aid) or {}
@@ -224,7 +288,6 @@ def make_linear(plan: Dict[str, Any],
         return produced_types.get(name)
 
     global_linear: List[Dict[str, Any]] = []
-    seen_anchors: Set[str] = set()
 
     for comp in sorted(plan.get("components", []), key=lambda c: c.get("component_id", 0)):
         cid = comp.get("component_id", 0)
@@ -245,28 +308,26 @@ def make_linear(plan: Dict[str, Any],
                     anchor_reqs: List[str] = []
                     non_anchor_reqs: List[str] = []
                     for frm in from_list:
-                        if isinstance(frm, str) and _is_anchor_id(frm):
-                            if frm not in seen_anchors:
-                                step = {
-                                    "uid": f"c{cid}_ret_{ret_idx}",
-                                    "kind": "retrieve",
-                                    "requires": [],
-                                    "produces": f"ret:{frm}",
-                                    "retrieve": {
-                                        "anchor_id": frm,
-                                        "keyword": _anchor_keyword(frm)
-                                    },
-                                    "component_id": cid
-                                }
-                                node = id2node.get(frm) or {}
-                                real_id = node.get("id")
-                                if real_id:
-                                    step["retrieve"]["anchor_id"] = real_id
-                                    step["retrieve"]["keyword"] = real_id
-                                comp_linear.append(step)
-                                produced_types[f"ret:{frm}"] = _resolve_type(frm)
-                                ret_idx += 1
-                                seen_anchors.add(frm)
+                        if isinstance(frm, str) and _is_anchor_id(frm, id2node):
+                            step = {
+                                "uid": f"c{cid}_ret_{ret_idx}",
+                                "kind": "retrieve",
+                                "requires": [],
+                                "produces": f"ret:{frm}",
+                                "retrieve": {
+                                    "anchor_id": frm,
+                                    "keyword": _anchor_keyword(frm)
+                                },
+                                "component_id": cid
+                            }
+                            node = id2node.get(frm) or {}
+                            real_id = node.get("id")
+                            if real_id:
+                                step["retrieve"]["anchor_id"] = real_id
+                                step["retrieve"]["keyword"] = real_id
+                            comp_linear.append(step)
+                            produced_types[f"ret:{frm}"] = _resolve_type(frm)
+                            ret_idx += 1
                             anchor_reqs.append(f"ret:{frm}")
                         else:
                             # 非锚点（通常是上一步产物集合名）
@@ -325,6 +386,8 @@ def make_linear(plan: Dict[str, Any],
             })
             step_idx += 1
 
+        # 组件内先做一次本地去重，保持组件可独立执行
+        comp_linear = _dedup_steps(comp_linear, id2node)
         comp["linear"] = comp_linear
         if flatten:
             global_linear.extend(comp_linear)
@@ -347,7 +410,12 @@ def make_linear(plan: Dict[str, Any],
         })
         produced_types[produces_name] = produces_type
 
-    plan["linear"] = global_linear
+    if flatten:
+        # 全局线性序列再做一次去重（不回写组件，保持组件内依赖闭合）
+        global_linear = _dedup_steps(global_linear, id2node)
+        plan["linear"] = global_linear
+    else:
+        plan["linear"] = []
     return plan
 
 
