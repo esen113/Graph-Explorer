@@ -176,8 +176,9 @@ def main():
         logger.info("Test mode enabled: running on 1 sample with max_steps=%d", args.max_steps)
 
     # 输出目录
-    os.makedirs(os.path.dirname(args.save_file), exist_ok=True)
-    log_dir = os.path.join(os.path.dirname(args.save_file), "logs")
+    out_dir = os.path.dirname(args.save_file) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    log_dir = os.path.join(out_dir, "logs")
     os.makedirs(log_dir, exist_ok=True)
 
     # Prompt 模板
@@ -204,6 +205,10 @@ def main():
 
         # reset agent state between questions
         agent._hard_reset()
+
+        # === 把 planner 的 DEBUG log 接管到 agent.debug_log ===
+        list_handler = ListHandler(agent.debug_log)
+        planner_logger.addHandler(list_handler)
 
         # ---- Build linear plan (only using current planner modules) ----
         cfg_path = os.path.join(args.path, "graph_config.py")
@@ -236,9 +241,51 @@ def main():
                 linear.extend(comp.get("linear", []) or [])
         agent.plan_linear = linear
 
-        # === 把 planner 的 DEBUG log 接管到 agent.debug_log ===
-        list_handler = ListHandler(agent.debug_log)
-        planner_logger.addHandler(list_handler)
+        # ==== [BOOT/INJECT] planner & subgraph snapshot ====
+        def _brief_plan(linear_steps, gfunc):
+            lines = []
+            for s in linear_steps:
+                kind = s.get("kind")
+                uid = s.get("uid")
+                if kind == "retrieve":
+                    aid = (s.get("retrieve") or {}).get("anchor_id")
+                    name = None
+                    try:
+                        name = gfunc.get_feature(aid, "name")
+                    except Exception:
+                        name = None
+                    lines.append(f"{uid}: retrieve anchor={aid} ({name})")
+                elif kind == "hop":
+                    tc = "→".join((s.get("hop") or {}).get("type_chain", []))
+                    bf = (s.get("hop") or {}).get("bind_from")
+                    bt = (s.get("hop") or {}).get("bind_to")
+                    lines.append(f"{uid}: hop {tc} from={bf} -> {bt}")
+                elif kind == "postprocess":
+                    pp = s.get("postprocess") or {}
+                    op = pp.get("operation")
+                    sets = ", ".join(pp.get("sets", []))
+                    lines.append(f"{uid}: postprocess {op}({sets})")
+            return lines
+
+        anchors = subgraph.get("anchors", [])
+        try:
+            anchors_show = list(anchors) if isinstance(anchors, (list, tuple, set)) else anchors
+        except Exception:
+            anchors_show = anchors
+
+        inject = []
+        inject.append("=== [BOOT/INJECT] Planner & Subgraph Snapshot ===")
+        inject.append(f"[INJECT] qid={qid}")
+        inject.append(f"[INJECT] question={question}")
+        inject.append(f"[INJECT] relations_extracted={relations}")
+        inject.append(
+            f"[INJECT] subgraph: anchors={anchors_show}  nodes={len(subgraph.get('nodes', []))}  edges={len(subgraph.get('edges', []))}"
+        )
+        uids = [s.get("uid") for s in linear]
+        inject.append(f"[INJECT] plan_linear.len={len(linear)}  uids={uids}")
+        for line in _brief_plan(linear, agent.gfunc):
+            inject.append("[INJECT] " + line)
+        agent.debug_log[:0] = inject
 
         # —— 调用 TOT，捕获 400 ↘︎
         try:
@@ -259,10 +306,8 @@ def main():
                     "gpt4_score": 0.0,
                 })
                 stats["score_sum"] += 0.0
-                planner_logger.removeHandler(list_handler)
                 continue
             else:
-                planner_logger.removeHandler(list_handler)
                 raise
 
         except BadRequestError as e:        # 兼容旧 SDK
@@ -279,10 +324,8 @@ def main():
                     "gpt4_score": 0.0,
                 })
                 stats["score_sum"] += 0.0
-                planner_logger.removeHandler(list_handler)
                 continue
             else:
-                planner_logger.removeHandler(list_handler)
                 raise
         except RuntimeError as e:
             if "prompt too long" in str(e):
@@ -298,13 +341,15 @@ def main():
                     "gpt4_score": 0.0,
                 })
                 stats["score_sum"] += 0.0
-                planner_logger.removeHandler(list_handler)
                 continue
             else:
-                planner_logger.removeHandler(list_handler)
                 raise
-        # -------- 解除挂钩 ----------
-        planner_logger.removeHandler(list_handler)
+        finally:
+            # 无论成功/异常都解除挂钩，防止下一样本重复日志
+            try:
+                planner_logger.removeHandler(list_handler)
+            except Exception:
+                pass
 
         # =========== 保存日志 ===============
         # 1) TOT chain: 从 agent.root 提取走过的节点
