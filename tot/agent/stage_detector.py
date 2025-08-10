@@ -310,34 +310,55 @@ class StageDetectorSteps:
                 rel = f"{tc[0]}→{tc[1]}"
         rels = list(nxt.get("requires", []) or [])
         return {"idx": i, "cur": cur_desc, "nxt": nxt_desc, "rel": rel, "rels": rels}
+    def _format_step_line(self, i: int, st: Dict[str, Any]) -> str:
+        """把单步 step 压成简洁、人读友好的中文一行，不做硬编码，完全按字段拼。"""
+        k = st.get("kind")
+        uid = st.get("uid", f"step{i}")
+        out = ""
+        if k == "retrieve":
+            rv = st.get("retrieve", {}) or {}
+            kw = rv.get("keyword") or rv.get("anchor_id") or ""
+            out = f"{i}. 检索 {kw}  →  {st.get('produces')}"
+        elif k == "hop":
+            hp = st.get("hop", {}) or {}
+            tc = " → ".join(hp.get("type_chain", []) or [])
+            frm = hp.get("bind_from")
+            out = f"{i}. Hop: {tc or '?'}  from {frm}  →  {st.get('produces')}"
+        elif k == "postprocess":
+            pp = st.get("postprocess", {}) or {}
+            op = pp.get("operation") or "POST"
+            sets = ", ".join(pp.get("sets", []) or [])
+            bind = pp.get("bind_to") or st.get("produces") or ""
+            out = f"{i}. {op}({sets})  →  {bind}"
+        else:
+            out = f"{i}. {k or 'step'} → {st.get('produces')}"
+        if uid:
+            out += f"  | uid={uid}"
+        return out
 
     def hint(self) -> str:
-        """
-        生成对 LLM 的提示（在 GraphAgent._render_prompt 里直接拼进上下文）。
-        """
+        """把完整 Plan + 当前下一步合在一起，先全局后局部，避免模型误以为已完成。"""
         if not self.enabled:
             return ""
-        step = self.current_step()
-        if not step:
-            return "Completed plan.\n[Plan complete]\n"
+        plan_lines = ["[Plan]"]
+        for i, st in enumerate(self.steps):
+            plan_lines.append(self._format_step_line(i, st))
 
-        i = self.idx + 1  # 人类友好，从 1 开始
-        kd = step.get("kind", "")
-        requires = step.get("requires", [])
-        produces = step.get("produces", "")
-        uid = step.get("uid", "")
-        line = [f"You are on step {i}: Next **{kd}**"]
-        if requires:
-            line.append(f"requires: {', '.join(requires)}")
-        if produces:
-            line.append(f"produces: {produces}")
-        if kd == "hop":
-            tc = step.get("hop", {}).get("type_chain", [])
-            if len(tc) >= 2:
-                line.append(f"type_chain: {tc[0]} → {tc[1]}")
-        if uid:
-            line.append(f"uid={uid}")
-        return " | ".join(line) + "\n"
+        nxt = self.current_step()
+        if nxt is None:
+            return "\n".join(plan_lines + ["", "Completed plan.", "[Plan complete]"])
+
+        next_idx = self.idx + 1
+        kind = nxt.get("kind", "")
+        requires = nxt.get("requires") or []
+        produces = nxt.get("produces") or ""
+        uid = nxt.get("uid")
+        now_line = (
+            f"你现在处于第{next_idx}步：Next **{kind}**"
+            f" | requires: {requires} | produces: {produces}"
+            f" | uid={uid}"
+        )
+        return "\n".join(plan_lines + ["", now_line])
 
     # ---------- 自用辅助 ----------
     def current_step(self) -> Optional[Dict[str, Any]]:
