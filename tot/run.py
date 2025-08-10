@@ -23,12 +23,6 @@ from tqdm import tqdm
 from openai import BadRequestError, APIStatusError as HTTPStatusError
 import importlib.util
 
-from tot.planner.planner_builder import build_plan
-from tot.planner.subgraph_builder import build_subgraph
-from tot.planner.extract_relations import extract_relations_ultra_simple
-from tot.planner.type_classifier import classify_keywords
-from tot.planner.entity_resolver import resolve_entities
-
 from tot.agent.GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
 from evaluator import gpt4_semantic_score, rouge_l_f1
 from tot.prompts.graph_prompts import (
@@ -36,22 +30,6 @@ from tot.prompts.graph_prompts import (
     graph_agent_prompt_zeroshot,
 )
 
-
-def _flatten_relations(relations_obj):
-    out = []
-    if not isinstance(relations_obj, dict):
-        return out
-    for rel in relations_obj.get("relations", []):
-        if not isinstance(rel, list) or len(rel) != 3:
-            continue
-        s, p, o = rel
-        subj_list = s if isinstance(s, list) else [s]
-        obj_list = o if isinstance(o, list) else [o]
-        for ss in subj_list:
-            for oo in obj_list:
-                if isinstance(ss, str) and isinstance(p, str) and isinstance(oo, str):
-                    out.append([ss, p, oo])
-    return out
 
 class ListHandler(logging.Handler):
     """把 logging 记录塞进传入的 list。"""
@@ -231,107 +209,33 @@ def main():
         list_handler = ListHandler(agent.debug_log)
         planner_logger.addHandler(list_handler)
 
-        # ---- Build linear plan (only using current planner modules) ----
+        # ---- Build linear plan (STRONG driver: keyword -> types -> entities -> relations(hints) -> subgraph -> plan) ----
         cfg_path = os.path.join(args.path, "graph_config.py")
         spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
         graph_cfg = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(graph_cfg)  # type: ignore[attr-defined]
 
-        node_tokens = list(getattr(graph_cfg, "NODE_TYPES", []))
-        rels_obj = extract_relations_ultra_simple(
-            question,
-            node_tokens,
-            agent.llm,
-            temperature=agent.temperature,
+        # ⭐ 改为强提示驱动
+        from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
+
+        bundle = plan_strong_for_question(
+            question    = question,
+            agent       = agent,        # 用它的 llm / retriever
+            graph_cfg   = graph_cfg,
+            max_combo   = args.max_combo,
+            max_hops    = args.max_hops,
+            temperature = agent.temperature,
         )
-        relations_raw = rels_obj.get("relations", [])
-        relations = _flatten_relations(rels_obj)
-        subgraph = build_subgraph(
-            relations,
-            graph_cfg,
-            type_classifier=classify_keywords,
-            entity_resolver=lambda ents, retriever=None, question="": resolve_entities(
-                ents, agent.retriever, question, top_k=3
-            ),
-            retriever=agent.retriever,
-            original_question=question,
-            max_combo=args.max_combo,
+
+        # 把 linear 注入给 Agent；把解析到的实体映射也一起塞进去，便于 Prompt 展示
+        agent.plan_linear   = bundle["linear"]
+        agent.entity_hint   = bundle.get("resolved_entities", {}) or {}
+
+        # 统一注入强提示快照（keywords/types/entities/hints/relations/subgraph/plan）
+        inject_boot_log(
+            agent=agent, qid=qid, question=question,
+            bundle=bundle, extra={"max_combo": args.max_combo, "max_hops": args.max_hops}
         )
-        plan = build_plan(
-            subgraph, graph_cfg, question=question, max_hops=args.max_hops
-        )
-        linear = plan.get("linear") or []
-        if not linear:
-            for comp in plan.get("components", []) or []:
-                linear.extend(comp.get("linear", []) or [])
-        agent.plan_linear = linear
-
-        # ==== [BOOT/INJECT] planner & subgraph snapshot ====
-        def _brief_plan(linear_steps, gfunc):
-            lines = []
-            for s in linear_steps:
-                kind = s.get("kind")
-                uid = s.get("uid")
-                if kind == "retrieve":
-                    aid = (s.get("retrieve") or {}).get("anchor_id")
-                    try:
-                        name = gfunc.get_feature(aid, "name")
-                    except Exception:
-                        name = None
-                    lines.append(f"{uid}: retrieve anchor={aid} ({name})")
-                elif kind == "hop":
-                    tc = "→".join((s.get("hop") or {}).get("type_chain", []))
-                    bf = (s.get("hop") or {}).get("bind_from")
-                    bt = (s.get("hop") or {}).get("bind_to")
-                    lines.append(f"{uid}: hop {tc} from={bf} -> {bt}")
-                elif kind == "postprocess":
-                    pp = s.get("postprocess") or {}
-                    op = pp.get("operation")
-                    sets = ", ".join(pp.get("sets", []))
-                    lines.append(f"{uid}: postprocess {op}({sets})")
-            return lines
-
-        anchors = subgraph.get("anchors", [])
-        try:
-            anchors_show = list(anchors) if isinstance(anchors, (list, tuple, set)) else anchors
-        except Exception:
-            anchors_show = anchors
-
-        inject = []
-        inject.append("=== [BOOT/INJECT] Planner & Subgraph Snapshot ===")
-        inject.append(f"[INJECT] qid={qid}")
-        inject.append(f"[INJECT] question={question}")
-        inject.append(f"[INJECT] relations_raw={relations_raw}")
-        inject.append(f"[INJECT] relations_flat={relations}")
-        inject.append(
-            f"[INJECT] subgraph: anchors={anchors_show}  nodes={len(subgraph.get('nodes', []))}  edges={len(subgraph.get('edges', []))}"
-        )
-        uids = [s.get("uid") for s in linear]
-        inject.append(f"[INJECT] plan_linear.len={len(linear)}  uids={uids}")
-        inject.append(f"[INJECT] args: max_combo={args.max_combo}, max_hops={args.max_hops}")
-        sub_errs = subgraph.get("errors", [])
-        if sub_errs:
-            inject.append(f"[INJECT][WARN] subgraph.errors={sub_errs}")
-
-        def _safe_name(gfunc, nid):
-            try:
-                return gfunc.get_feature(nid, "name")
-            except Exception:
-                return None
-
-        anchors_readable = [f"{a}({_safe_name(agent.gfunc, a)})" for a in (anchors_show or [])]
-        inject.append(f"[INJECT] anchors_readable={anchors_readable}")
-
-        expected_objs = len({o for (_, _, o) in relations})
-        kinds = [s.get("kind") for s in linear]
-        if expected_objs >= 2 and "postprocess" not in kinds:
-            inject.append("[INJECT][WARN] no postprocess (INTERSECT) despite multi-target relations")
-        if isinstance(anchors_show, list) and len(anchors_show) < expected_objs:
-            inject.append(f"[INJECT][WARN] fewer anchors ({len(anchors_show)}) than relation objects ({expected_objs})")
-
-        for line in _brief_plan(linear, agent.gfunc):
-            inject.append("[INJECT] " + line)
-        agent.debug_log[:0] = inject
 
         # —— 调用 TOT，捕获 400 ↘︎
         try:
