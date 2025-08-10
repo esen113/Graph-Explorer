@@ -7,6 +7,7 @@ plan_driver_strong.py —— 强提示版 planner 驱动（严格）
 
 from __future__ import annotations
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 from tot.planner.planner_builder import build_plan
@@ -47,6 +48,71 @@ def _uniq(xs: List[str]) -> List[str]:
         seen.add(x)
         out.append(x)
     return out
+
+
+# --- 最小化“紧贴消除”函数：输入(原问题、实体识别结果、type classifier的types) → 输出清理后的types ---
+def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[str]) -> List[str]:
+    """
+    ents: resolve_entities 的返回（dict）。值可以是 list[str] 或 list[dict] 或 dict，函数会尽量抽取候选类型。
+    规则：若某 type 关键词与某实体在原句中“紧贴”（中间仅 \W*），
+         且该实体的候选类型集合里包含此 type（忽略大小写），则删除该 type。
+    不做硬编码；大小写不敏感；支持标点/破折号等作为间隔。
+    """
+    if not types or not ents:
+        return types
+
+    def _norm(s: str) -> str:
+        return s.casefold().strip() if isinstance(s, str) else ""
+
+    # 抽取：实体 -> 候选类型（规一化为 set）
+    ent2types_norm: Dict[str, set] = {}
+    try:
+        items = ents.items()
+    except Exception:
+        items = []
+    for k, v in items:
+        et = _norm(k)
+        cand: List[str] = []
+        if isinstance(v, list):
+            for r in v:
+                if isinstance(r, str):
+                    cand.append(r)
+                elif isinstance(r, dict):
+                    if r.get("candidate_types"):
+                        cand += list(r["candidate_types"])
+                    elif r.get("types"):
+                        cand += list(r["types"])
+                    elif r.get("type"):
+                        cand.append(r["type"])
+        elif isinstance(v, dict):
+            if v.get("candidate_types"):
+                cand += list(v["candidate_types"])
+            if v.get("types"):
+                cand += list(v["types"])
+            if v.get("type"):
+                cand.append(v["type"])
+        ent2types_norm[et] = { _norm(t) for t in cand if isinstance(t, str) }
+
+    q = question
+    # \bTYPE\b\W*\bENTITY\b 或 \bENTITY\b\W*\bTYPE\b 视为“紧贴”
+    def _adjacent(type_txt: str, ent_txt: str) -> bool:
+        pat1 = re.compile(rf"\b{re.escape(type_txt)}\b\W*\b{re.escape(ent_txt)}\b", re.IGNORECASE)
+        pat2 = re.compile(rf"\b{re.escape(ent_txt)}\b\W*\b{re.escape(type_txt)}\b", re.IGNORECASE)
+        return bool(pat1.search(q) or pat2.search(q))
+
+    keep: List[str] = []
+    for t in types:
+        tn = _norm(t)
+        remove = False
+        for e, cset in ent2types_norm.items():
+            if not cset:  # 没有候选类型信息就不删（保守）
+                continue
+            if _adjacent(t, e) and (tn in cset):
+                remove = True
+                break
+        if not remove:
+            keep.append(t)
+    return keep
 
 
 def plan_strong_for_question(
@@ -92,8 +158,15 @@ def plan_strong_for_question(
         log.warning("resolve_entities failed: %s", e)
         ents = {}
 
-    # 1) 关系抽取提示：严格只用【类型+实体名】（不拼接 schema NODE_TYPES）
-    hints = _uniq((label.get("types", []) or []) + list(ents.keys()))
+    # —— 在形成 hints 之前：对 node type 做“紧贴消除”，并用原变量名承载
+    types = list(label.get("types", []) or [])
+    types_raw = types[:]  # 备份原始
+    types = _clean_types_by_adjacent(question, ents, types)
+    label["types_raw"] = types_raw
+    label["types"] = types  # 对外统一就是清理后的
+
+    # 1) 关系抽取提示：严格只用【清理后类型 + 实体名】（不拼 schema NODE_TYPES）
+    hints = _uniq((types or []) + list(ents.keys()))
 
     # 2) 关系抽取（强提示）
     try:
