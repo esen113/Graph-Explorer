@@ -120,7 +120,7 @@ def plan_strong_for_question(
     question: str,
     agent,                 # GraphAgent（用到 llm / retriever / gfunc / temperature）
     graph_cfg,             # 数据集 graph_config 模块（仅传给 build_subgraph / build_plan）
-    max_combo: int = 2048,
+    max_combo: int = 4048,
     max_hops: int = 8,
     temperature: Optional[float] = None,
 ) -> Dict[str, Any]:
