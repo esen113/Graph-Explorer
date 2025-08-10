@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from typing import List, Tuple, Deque, Callable, Any, Dict, Optional
+from typing import List, Tuple, Deque, Callable, Any, Dict, Optional, Set
 from collections import defaultdict, deque
 import re
+import os
 
 Milestone = Tuple[str, int]      # ('Disease', 1) / ('Disease', 2)
 HaveType = Deque[Milestone]
@@ -185,6 +186,57 @@ def _norm_step(s: Any) -> str:
     return " ".join(str(s).strip().split()).lower()
 
 
+# -------- Stage-key helpers ---------
+
+def _norm_id_sig(x: Any) -> Any:
+    """Normalize identifier into a hashable, order-insensitive signature."""
+    if isinstance(x, (list, tuple, set)):
+        return tuple(sorted(x))
+    return x
+
+
+def _stage_key_retrieve(step: Dict[str, Any]) -> Optional[Tuple[str, Any]]:
+    prod = step.get("produces")
+    return ("retrieve", prod) if prod else None
+
+
+def _stage_key_hop(step: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
+    hop = step.get("hop") or {}
+    src_sig = _norm_id_sig(hop.get("bind_from"))
+    if not src_sig:
+        return None
+    to_sig = None
+    if "to_anchor_ids" in hop:
+        ids = hop.get("to_anchor_ids")
+        if isinstance(ids, (list, tuple, set)):
+            to_sig = tuple(sorted(ids))
+        elif isinstance(ids, str):
+            to_sig = ids
+    if to_sig is None:
+        return None
+    return ("hop", src_sig, to_sig)
+
+
+def _stage_key_postprocess(step: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
+    prod = step.get("produces")
+    op = (step.get("postprocess") or {}).get("operation")
+    return ("postprocess", op, prod) if prod else None
+
+
+def _make_stage_key(step: Dict[str, Any]) -> Optional[Tuple]:
+    kind = step.get("kind")
+    if kind == "retrieve":
+        return _stage_key_retrieve(step)
+    if kind == "hop":
+        return _stage_key_hop(step)
+    if kind == "postprocess":
+        return _stage_key_postprocess(step)
+    return None
+
+
+STAGE_DEDUP_ON = os.getenv("TOT_STAGE_DEDUP", "1") != "0"
+
+
 class StageDetectorSteps:
     """
     基于『线性 step』的阶段检测器。
@@ -205,9 +257,47 @@ class StageDetectorSteps:
         self._log = log_fn if callable(log_fn) else (lambda *_: None)
         self.agent = None  # 与旧版保持接口一致（StageManager/GraphAgent可注入）
 
+        # ---- build stage buckets ----
+        self._uid2key: Dict[Any, Tuple] = {}
+        for st in self.steps:
+            uid = st.get("uid")
+            k = _make_stage_key(st) if STAGE_DEDUP_ON else None
+            if k is None:
+                k = ("uid", uid)
+            self._uid2key[uid] = k
+
+        self._bucket_all: Dict[Tuple, List[Any]] = defaultdict(list)
+        for uid, k in self._uid2key.items():
+            self._bucket_all[k].append(uid)
+
+        # runtime containers
+        self._bucket: Dict[Tuple, List[Any]] = {}
+        self._done_uids: Set[Any] = set()
+        self._done_keys: Set[Tuple] = set()
+        self.reset_runtime()
+
     # ---------- 生命周期 ----------
     def reset_runtime(self):
         self.idx = -1
+        self._done_uids.clear()
+        self._done_keys.clear()
+        self._bucket = {k: v[:] for k, v in self._bucket_all.items()}
+
+    def mark_finished(self, uid: Any):
+        if uid in self._done_uids:
+            return
+        self._done_uids.add(uid)
+        k = self._uid2key.get(uid)
+        if not k:
+            return
+        lst = self._bucket.get(k)
+        if lst and uid in lst:
+            try:
+                lst.remove(uid)
+            except ValueError:
+                pass
+            if not lst:
+                self._done_keys.add(k)
 
     # ---------- 对 StageManager 的兼容 API ----------
     def next_milestone(self):
@@ -246,6 +336,8 @@ class StageDetectorSteps:
             pos = finished_uid
         else:
             pos = next((i for i, st in enumerate(self.steps) if st.get("uid") == finished_uid), None)
+
+        self.mark_finished(finished_uid)
 
         old_idx = self.idx
         if pos is not None and pos >= self.idx:
@@ -363,8 +455,12 @@ class StageDetectorSteps:
     # ---------- 自用辅助 ----------
     def current_step(self) -> Optional[Dict[str, Any]]:
         j = self.idx + 1
-        if 0 <= j < self.step_count:
-            return self.steps[j]
+        while j < self.step_count:
+            st = self.steps[j]
+            uid = st.get("uid")
+            if uid not in self._done_uids:
+                return st
+            j += 1
         return None
 
     def _is_step_done(self, step: Dict[str, Any], state: dict) -> bool:
@@ -390,15 +486,14 @@ class StageDetectorSteps:
         if kind == "postprocess":
             reqs = list(step.get("requires", []) or [])
             ready = all(r in sets_meta for r in reqs)
-            if not ready:
-                return False
-            # 结果集合若尚未登记，则在此“物化”写回（无副作用、纯数据层）
-            if produces and produces not in sets_meta:
-                sets_meta[produces] = {
-                    "by_step": step.get("uid"),
-                    "derived_from": reqs,
-                }
-            return True
+            if ready:
+                if produces and produces not in sets_meta:
+                    sets_meta[produces] = {
+                        "by_step": step.get("uid"),
+                        "op": (step.get("postprocess") or {}).get("operation"),
+                    }
+                return True
+            return False
 
         # 未知种类：退化为“只要 produces 已存在即视作完成”
         if produces:
