@@ -1377,7 +1377,14 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
         self.question = question
         self.key = answer
 
-        if not self.entity_hint and not getattr(self, "no_fallback_resolve", False):
+        # ===== NEW: 记录注入的 plan 概况 =====
+        pl = list(getattr(self, "plan_linear", []))
+        uids = [s.get("uid") for s in pl]
+        self._log("boot", f"received plan_linear.len={len(pl)} uids={uids}")
+
+        # ===== NEW: 只有当 plan 不存在时，才启用 fallback 实体解析 =====
+        have_plan = bool(pl)
+        if (not self.entity_hint) and (not getattr(self, "no_fallback_resolve", False)) and (not have_plan):
             try:
                 from tot.planner.keyword_extractor import extract_keywords
                 from tot.planner.type_classifier import classify_keywords
@@ -1392,9 +1399,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 if isinstance(toks, dict):
                     toks = toks.get("biomedical_keywords", [])
                 toks = sorted(set(toks))
-                if not toks:
-                    self.entity_hint = {}
-                else:
+                if toks:
                     label = classify_keywords(toks)
                     ents = label.get("entities", [])
                     if ents:
@@ -1406,15 +1411,32 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                         )
                     else:
                         self.entity_hint = {}
+                else:
+                    self.entity_hint = {}
             except Exception as e:
                 logger.debug("Fallback entity resolve failed: %s", e)
                 self.entity_hint = {}
+        else:
+            self._log(
+                "boot",
+                f"skip fallback resolver: have_plan={have_plan} no_fallback_resolve={getattr(self,'no_fallback_resolve', False)} entity_hint={bool(self.entity_hint)}",
+            )
 
         # 统一使用 StageDetectorSteps（线性步骤探测器）
         # ✅ 恢复原有数据流：不再从 self.plan 重建 / 覆盖 plan_linear
         self.detector = StageDetectorSteps(getattr(self, "plan_linear", []), log_fn=self._log)
         self.detector.agent = self
         self.detector.reset_runtime()
+
+        # ===== NEW: 记录 StageDetector 看到的步数、首步 UID =====
+        try:
+            det_steps = list(getattr(self.detector, "steps", []))
+            det_uids = [s.get("uid") for s in det_steps]
+            cur = self.detector.current() if self.detector and self.detector.enabled else None
+            cur_uid = cur.get("uid") if isinstance(cur, dict) else None
+            self._log("boot", f"detector.steps={len(det_steps)} uids={det_uids} first_uid={cur_uid}")
+        except Exception as e:
+            self._log("boot", f"detector.inspect.error={e}")
 
         # root
         root_st = copy.deepcopy(self.root_state_tpl)
