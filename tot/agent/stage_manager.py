@@ -1,12 +1,14 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
 from copy import deepcopy
 import json, random
 from tot.utils.json_fallback import safe_json_loads
 
-from tot.agent.search_node import SearchNode
 from tot.utils.utils_branch import build_branch_gen_prompt, apply_spec
+
+if TYPE_CHECKING:
+    from .search_node import SearchNode
 
 MAX_BACKBONE_CHARS = 4096  # 裁剪长度，可自由调大/调小
 
@@ -16,8 +18,8 @@ class StageInfo:
     milestone: Optional[dict]
     static_backbone: str
     dynamic_log: str
-    ventry_node: SearchNode
-    active_branches: List[SearchNode]
+    ventry_node: 'SearchNode'
+    active_branches: List['SearchNode']
     branch_budget: dict = field(default_factory=dict)
     branch_idx: int = 0
     past_fail_specs: set = field(default_factory=set)
@@ -66,6 +68,82 @@ class StageManager:
         # 无论是否切换，都刷新一次 hint 以便下一轮提示更准确
         if det and det.enabled:
             stage.stage_hint = (det.hint() or "").strip()
+
+    def build_prompt(
+        self,
+        phase: str,
+        branch_point: Optional['SearchNode'] = None,
+        *,
+        add_sys_hint: bool = True,
+    ) -> str:
+        from .GraphAgent import _TIPS_EN
+        if branch_point is not None:
+            try:
+                stage = self.agent._stage_of(branch_point)
+            except Exception:
+                stage = self.stack[-1]
+            cur_node = branch_point
+        else:
+            stage = self.stack[-1]
+            cur_node = stage.active_branches[stage.branch_idx]
+        st = getattr(cur_node, "state", None)
+        base_ctx = self._cat_unique(
+            stage.static_backbone,
+            cur_node.scratchpad if branch_point is not None else stage.dynamic_log,
+        )
+        prefix = stage.static_backbone
+        delta = base_ctx[len(prefix):] if base_ctx.startswith(prefix) else base_ctx
+        text = self.agent._render_prompt(prefix, delta, phase, st)
+        history_actions = set()
+        for s in self.stack:
+            history_actions |= getattr(s, "executed_actions", set())
+        if history_actions:
+            actions_list = []
+            for sig in sorted(history_actions):
+                try:
+                    name, args_json = sig.split(":", 1)
+                    actions_list.append(f'{{"name":"{name}","args":{args_json}}}')
+                except Exception:
+                    continue
+            if actions_list:
+                do_not_repeat = ("Do not repeat any of the following actions:\n- "
+                                 + "\n- ".join(actions_list))
+                text += "\n\n" + do_not_repeat
+                short = do_not_repeat if len(do_not_repeat) < 200 else do_not_repeat[:200] + "…"
+                self.agent._log("prompt", f"Past-actions injected: {short}")
+        if phase == "thought":
+            history_thoughts = set()
+            for s in self.stack:
+                history_thoughts |= getattr(s, "executed_thoughts", set())
+            if history_thoughts:
+                thoughts_list = [f"Thought: {t}" for t in sorted(history_thoughts)]
+                do_not_repeat_th = ("Do not repeat any of the following thoughts:\n- "
+                                    + "\n- ".join(thoughts_list))
+                text += "\n\n" + do_not_repeat_th
+                short = do_not_repeat_th if len(do_not_repeat_th) < 200 else do_not_repeat_th[:200] + "…"
+                self.agent._log("prompt", f"Past-thoughts injected: {short}")
+        if phase == "thought" and st:
+            err_code = st.get("last_err_code")
+            if err_code:
+                tip = _TIPS_EN.get(err_code)
+                if tip:
+                    hop_hint = "Hop"
+                    last_act = st.get("last_action", {})
+                    if last_act.get("name") == "Hop":
+                        src = last_act.get("args", {}).get("src", [])
+                        rel = last_act.get("args", {}).get("rel", "")
+                        if src:
+                            hop_hint += f" from {src[0]}"
+                        if rel:
+                            hop_hint += f" via {rel}"
+                    text += (f"\n\n{tip}\nStart next Thought like: Thought: I should {hop_hint} …")
+        if add_sys_hint:
+            if phase == "thought":
+                text += "\n\nSystem: Respond with 'Thought: <your thought>' only."
+            elif phase == "action":
+                text += ("\n\nSystem: If the previous Thought already output a valid Action JSON, "
+                         "copy **exactly** that JSON here. Otherwise output ONE Action JSON.")
+        return text
 
     # ---------- 生命周期 ----------
     def start_stage(self, ventry: SearchNode, milestone: dict | None):
@@ -157,8 +235,8 @@ class StageManager:
 
 
     # ---------- 分支生成 ----------
-    def _spawn_branches(self, stage: StageInfo, n=4) -> List[SearchNode]:
-        # --- merge the accumulated dynamic log into static_backbone ---
+    def _spawn_branches(self, stage: StageInfo, n=4) -> List['SearchNode']:
+        # --- merge accumulated dynamic_log into static_backbone ---
         stage.static_backbone = self._cat_unique(stage.static_backbone, stage.dynamic_log)
         stage.dynamic_log = ""
 
@@ -214,6 +292,7 @@ class StageManager:
                     f'Action: {json.dumps(spec,ensure_ascii=False)}\n'
                     f'Observation: {ob_text}'
                 )
+                from .search_node import SearchNode
                 node = SearchNode(
                     new_state,
                     delta=delta,
@@ -232,6 +311,7 @@ class StageManager:
                     continue
                 stage.past_fail_specs.add(tri)
                 apply_spec(new_state, spec)
+                from .search_node import SearchNode
                 node = SearchNode(
                     new_state,
                     delta="",

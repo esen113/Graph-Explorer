@@ -23,7 +23,8 @@ spec = importlib.util.spec_from_file_location(
 graph_funcs_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(graph_funcs_module)
 
-import tot.agent.GraphAgent as GA
+from tot.agent.GraphAgent import GraphAgent
+from tot.agent.search_node import SearchNode
 
 
 def build_graph():
@@ -50,7 +51,7 @@ class DummyRetriever:
 
 @pytest.fixture
 def agent():
-    ag = GA.GraphAgent.__new__(GA.GraphAgent)
+    ag = GraphAgent.__new__(GraphAgent)
     ag.gfunc = build_graph()
     ag.retriever = DummyRetriever(
         {
@@ -87,7 +88,7 @@ def agent():
         "side effect",
         "symptom",
     }
-    GA.GraphAgent._init_state(ag)
+    GraphAgent._init_state(ag)
     return ag
 
 
@@ -108,7 +109,7 @@ def test_cache_and_reflection_prompt(agent):
         {"name": "RetrieveNode", "args": {"keyword": "none"}}, st
     )
     assert st["last_valid_obs"].startswith("Hop results")
-    node = GA.SearchNode(st, "", 1, None, backbone_log="")
+    node = SearchNode(st, "", 1, None, backbone_log="")
     agent.stage_mgr.stack = [types.SimpleNamespace(static_backbone="", dynamic_log="")]
     agent.agent_prompt = types.SimpleNamespace(
         format_prompt=lambda **kw: types.SimpleNamespace(

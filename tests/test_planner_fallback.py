@@ -9,14 +9,14 @@ if "inflect" not in sys.modules:
     mod = types.ModuleType("inflect")
     mod.engine = lambda: types.SimpleNamespace(singular_noun=lambda x: None)
     sys.modules["inflect"] = mod
-import tot.agent.GraphAgent as GA
+from tot.agent.GraphAgent import GraphAgent
 
 
 def test_entity_hint_preserved(monkeypatch):
     def fake_pick(*args, **kwargs):
         raise AssertionError("pick_best_path should not be called")
 
-    monkeypatch.setattr(GA, "pick_best_path", fake_pick, raising=False)
+    monkeypatch.setattr(GraphAgent, "pick_best_path", fake_pick, raising=False)
     monkeypatch.setattr(
         "tot.planner.keyword_extractor.extract_keywords",
         lambda q, l, temperature=0.0, max_retry=3: [],
@@ -29,7 +29,7 @@ def test_entity_hint_preserved(monkeypatch):
         "tot.planner.entity_resolver.resolve_entities", lambda e, r, q, top_k=3: {}
     )
 
-    agent = GA.GraphAgent.__new__(GA.GraphAgent)
+    agent = GraphAgent.__new__(GraphAgent)
     agent.use_planner_hint = True
     agent.no_fallback_resolve = False
     agent.union_window = 3
@@ -51,7 +51,7 @@ def test_entity_hint_preserved(monkeypatch):
     agent.reverse_map = {}
     agent.type_constraints = {}
     agent.undirected_relations = set()
-    GA.GraphAgent._init_state(agent)
+    GraphAgent._init_state(agent)
     agent.max_steps = 0
 
     agent.run("q", "a")

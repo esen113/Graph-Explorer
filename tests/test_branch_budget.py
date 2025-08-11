@@ -2,7 +2,6 @@ import os
 import sys
 import types
 import pytest
-from types import SimpleNamespace
 os.environ["TOT_SKIP_DOWNLOAD"] = "1"
 for name in ["networkx", "numpy", "pandas", "sentence_transformers"]:
     if name not in sys.modules:
@@ -14,7 +13,10 @@ if "inflect" not in sys.modules:
 
 from tot.agent.stage_manager import StageManager
 from tot.agent.search_node import SearchNode
-from tot.agent.GraphAgent import GraphAgent
+try:
+    from tot.agent.graph_agent import GraphAgent
+except ModuleNotFoundError:  # pragma: no cover - for backward compatibility
+    from tot.agent.GraphAgent import GraphAgent
 
 class StubAgent:
     stage_budget = 6
@@ -48,7 +50,7 @@ def test_reflection_child_inherit_remaining():
     ga = GraphAgent.__new__(GraphAgent)
     ga.debug_log = []
     ga.stage_budget = agent.stage_budget
-    ga.stage_mgr = SimpleNamespace(_refresh_backbone=lambda st: None)
+    ga.stage_mgr = sm
     ga.examples = ""
     ga.question = ""
     ga.graph_def = ""

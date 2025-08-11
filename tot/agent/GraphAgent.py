@@ -67,6 +67,7 @@ _ERROR_MESSAGES = {
     "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
+    "repeated_keyword": "repeated_keyword: The keyword was already used.",
     "duplicate_action": "ERROR: duplicate_action: This action was executed before. Please rethink the next step.",
     "duplicate_thought": "ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.",
 }
@@ -374,12 +375,7 @@ class GraphAgent:
         # 主链切换完，追加并裁剪 dynamic_log
         cur_node = stage.active_branches[stage.branch_idx]
         sm = getattr(self, "stage_mgr", None)
-        if sm and hasattr(sm, "_cat_unique"):
-            stage.dynamic_log = sm._cat_unique(stage.dynamic_log, cur_node.scratchpad)
-        else:
-            stage.dynamic_log = (
-                stage.dynamic_log + cur_node.scratchpad[-MAX_BACKBONE_CHARS:]
-            )[-MAX_BACKBONE_CHARS:]
+        stage.dynamic_log = sm._cat_unique(stage.dynamic_log, cur_node.scratchpad)
 
         # 只在“继承了正预算”时才做断言
         if stage.branch_budget[new] > 0:
@@ -477,96 +473,12 @@ class GraphAgent:
     def _prompt(
         self, scratch: str, phase: str, st=None, *, append_sys_hint: bool = True
     ) -> str:
-        stage = self.stage_mgr.stack[-1]
-        bk_static = stage.static_backbone
-        bk_dyn = stage.dynamic_log
-        prefix = bk_static + bk_dyn
-        if scratch.startswith(prefix):
-            delta = scratch[len(prefix) :]
-        elif len(scratch) <= len(prefix):
-            delta = ""
-        else:
-            # 兜底：如果意外错位，仍退化为整串（极少发生）
-            delta = scratch
-        text = self._render_prompt(bk_static + bk_dyn, delta, phase, st)
-
-        history_actions = set()
-        if getattr(self, "stage_mgr", None):
-            for s in self.stage_mgr.stack:
-                history_actions |= getattr(s, "executed_actions", set())
-
-        if history_actions:
-            actions_list = []
-            for sig in sorted(history_actions):
-                try:
-                    name, args_json = sig.split(":", 1)
-                    actions_list.append(f'{{"name":"{name}","args":{args_json}}}')
-                except Exception:
-                    continue
-            if actions_list:
-                do_not_repeat = (
-                    "Do not repeat any of the following actions:\n- "
-                    + "\n- ".join(actions_list)
-                )
-                text += "\n\n" + do_not_repeat
-                short = (
-                    do_not_repeat
-                    if len(do_not_repeat) < 200
-                    else do_not_repeat[:200] + "\u2026"
-                )
-                self._log("prompt", f"Past-actions injected: {short}")
-
-        if phase == "thought":
-            history_thoughts = set()
-            if getattr(self, "stage_mgr", None):
-                for s in self.stage_mgr.stack:
-                    history_thoughts |= getattr(s, "executed_thoughts", set())
-            if history_thoughts:
-                thoughts_list = [f"Thought: {txt}" for txt in sorted(history_thoughts)]
-                do_not_repeat_th = (
-                    "Do not repeat any of the following thoughts:\n- "
-                    + "\n- ".join(thoughts_list)
-                )
-                text += "\n\n" + do_not_repeat_th
-                short = (
-                    do_not_repeat_th
-                    if len(do_not_repeat_th) < 200
-                    else do_not_repeat_th[:200] + "\u2026"
-                )
-                self._log("prompt", f"Past-thoughts injected: {short}")
-
-        if phase == "thought" and st:
-            err = st.get("last_err_code")
-            if err in _TIPS_EN:
-                hop_hint = "Hop"
-                last = st.get("last_action", {})
-                if last.get("name") == "Hop":
-                    aid = last.get("args", {}).get("src", [])
-                    rel = last.get("args", {}).get("rel", "")
-                    if aid:
-                        hop_hint += f" from {aid[0]}"
-                    if rel:
-                        hop_hint += f" via {rel}"
-                text += (
-                    "\n\n"
-                    + _TIPS_EN[err]
-                    + f"\nStart next Thought like: Thought: I should {hop_hint} \u2026"
-                )
-
-
-
-        sys_hint = ""
-        if append_sys_hint:
-            if phase == "thought":
-                sys_hint = "\n\nSystem: Respond with 'Thought: <your thought>' only."
-            elif phase == "action":
-                sys_hint = (
-                    "\n\nSystem: If the previous Thought already output a valid "
-                    "Action JSON, copy **exactly the same JSON** here. "
-                    "Otherwise output ONE Action JSON."
-                )
-
-        return text + sys_hint
+        # 统一通过 StageManager.build_prompt 构造 Prompt
+        temp_node = SearchNode(st or {}, scratch, 0, None, backbone_log="")
+        text = self.stage_mgr.build_prompt(
+            phase, branch_point=temp_node, add_sys_hint=append_sys_hint
+        )
+        return text
 
     # ---------------- 统一获取上下文上限 ----------------
     def _max_ctx_len(self) -> int:
@@ -915,7 +827,7 @@ class GraphAgent:
                 return (obs_text, False, None, 0, False, [])
             # ----------------------------------------------------------------------
             if kw in st["used_keywords_global"]:
-                obs_text = "ERROR: repeated keyword"
+                obs_text = self._error("repeated_keyword")
                 st["last_err_code"] = "repeated_keyword"
                 return (obs_text, False, None, 0, False, [])
             st["used_keywords_global"].add(kw)
@@ -964,8 +876,7 @@ class GraphAgent:
                 st["retr_after_hop"] = True
                 st["retr_phase"] = "DONE"
             st.pop("last_err_code", None)
-            # ⑴ 只要本轮 Observation 不是错误，就保存为最近一次合法 Observation
-            if not obs_text.startswith("ERROR"):
+            if st.get("last_err_code") is None:
                 st["last_valid_obs"] = obs_text
             new_total = len(st.get("retrieved", {}))
             progress = new_total > old_total
@@ -1152,8 +1063,7 @@ class GraphAgent:
             )
             # ---------- NEW END ----------
             st.pop("last_err_code", None)
-            # ⑴ 只要本轮 Observation 不是错误，就保存为最近一次合法 Observation
-            if not obs_text.startswith("ERROR"):
+            if st.get("last_err_code") is None:
                 st["last_valid_obs"] = obs_text
             new_total = len(st.get("retrieved", {}))
             progress = new_total > old_total
@@ -1207,7 +1117,7 @@ class GraphAgent:
             st["last_action"] = action
             return (obs_text, True, args_local.get("final answer", ""), 0, False, [])
 
-        obs_text = "ERROR: unknown_fn"
+        obs_text = self._error("unknown_fn")
         st["last_err_code"] = "unknown_fn"
         return (obs_text, False, None, 0, False, [])
 
@@ -1220,7 +1130,7 @@ class GraphAgent:
     ) -> str:
         # ⑵ 取出最近一次合法 Observation（若有）
         last_choices = node.state.get("last_valid_obs", "")
-        if last_choices:
+        if last_choices and last_choices not in node.scratchpad:
             last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}"
         else:
             last_choices_block = ""
@@ -1359,7 +1269,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
 
             node.children.append(child)
 
-            if not ob2.startswith("ERROR"):
+            if not child.state.get("last_err_code"):
                 self._log("reflect", f"attempt#{i+1} SUCCESS")
                 return child
             else:
@@ -1577,7 +1487,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 child.finished = done
                 child.answer = an
                 # --- NEW: 提前标记是否失败，防止提前换分支 ---
-                child.failed = ob.startswith("ERROR")
+                child.failed = bool(child.state.get("last_err_code"))
                 progress_val = progress
                 # ----- active_branches 维护 -----
                 stage = self._stage_of(current)
@@ -1625,7 +1535,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 self.best_path = child.scratchpad
                 break
 
-            if ob.startswith("ERROR"):
+            if child.state.get("last_err_code"):
                 refc = self._reflection_and_retry(
                     current, aobj, ob, max_ref=self.max_steps
                 )
@@ -1639,7 +1549,8 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                         break
                     else:
                         continue
-                child.failed = True
+                else:
+                    child.failed = True
 
             # ---- ① 预算计数 ----
             if self.stage_mgr.tick() <= 0:

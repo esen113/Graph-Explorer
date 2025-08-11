@@ -2,12 +2,12 @@ import os
 import pytest
 os.environ["TOT_SKIP_DOWNLOAD"] = "1"
 
-from tot.agent.GraphAgent import GraphAgent
+try:
+    from tot.agent.graph_agent import GraphAgent
+except ModuleNotFoundError:  # pragma: no cover - for backward compatibility
+    from tot.agent.GraphAgent import GraphAgent
 from tot.agent.search_node import SearchNode
 from tot.agent.stage_manager import StageInfo, StageManager
-
-class DummyGA:
-    pass
 
 
 def test_swap_branch_exhausted_ventry():
@@ -15,6 +15,8 @@ def test_swap_branch_exhausted_ventry():
     ga.debug_log = []
     ga._log = lambda *a, **k: None
     ga.stage_budget = 6
+    sm = StageManager(ga)
+    ga.stage_mgr = sm
 
     ventry = SearchNode(state={}, delta="", depth=0, parent=None, backbone_log="")
     stage = StageInfo(k=0, milestone=None, static_backbone="", dynamic_log="", ventry_node=ventry, active_branches=[ventry])

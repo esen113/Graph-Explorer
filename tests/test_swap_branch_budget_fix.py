@@ -23,6 +23,7 @@ def build_stage(agent):
     st.active_branches.append(child)
     st.branch_budget[child] = agent.stage_budget
     st.branch_idx = st.active_branches.index(child)
+    agent.stage_mgr = mgr
     return mgr, st, child
 
 # --- 1. reproduce old behaviour ---

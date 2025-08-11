@@ -21,7 +21,7 @@ spec = importlib.util.spec_from_file_location(
 graph_funcs_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(graph_funcs_module)
 
-import tot.agent.GraphAgent as GA
+from tot.agent.GraphAgent import GraphAgent
 from tot.agent.stage_manager import StageManager
 from tot.agent.search_node import SearchNode
 from tests.dummy_llm import FakeLLM
@@ -34,7 +34,7 @@ class DummyRetriever:
         return []
 
 def make_agent():
-    ag = GA.GraphAgent.__new__(GA.GraphAgent)
+    ag = GraphAgent.__new__(GraphAgent)
     graph = {
         "M1": {"neighbors": {}, "features": {"name": "mid", "node_type": "Anatomy"}}
     }
@@ -74,7 +74,7 @@ def make_agent():
     ag.examples = ""
     ag.question = ""
     ag.graph_def = ""
-    GA.GraphAgent._init_state(ag)
+    GraphAgent._init_state(ag)
     return ag
 
 
@@ -147,7 +147,7 @@ def test_duplicate_thought_triggers_reflection():
         )
     )
     ag.llm = FakeLLM(['{"name": "Finish", "args": {"final answer": "mid"}}'])
-    GA.GraphAgent._init_state(ag)
+    GraphAgent._init_state(ag)
 
     root = SearchNode(copy.deepcopy(ag.root_state_tpl), "", 0, None, backbone_log="")
     ag.stage_mgr.start_stage(root, milestone=None)
