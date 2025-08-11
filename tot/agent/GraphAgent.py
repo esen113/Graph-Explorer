@@ -56,16 +56,16 @@ _ERROR_MESSAGES = {
     "not_found": "not_found: The keyword you used returned no node.",
     "parse": "parse error: Could not parse your JSON.",
     "unknown_fn": "unknown_fn: The action name is not recognized.",
-    "value_missing": "value_missing: The requested feature is missing.",
+    "value_missing": "ERROR: value_missing: The requested feature is missing.",
     "invalid_node_type": "invalid node type for that relation.",
     "no_such_neighbor": "no neighbor found for that relation from the node",
     "rel_unknown": "rel_unknown: The relation is undefined in the whole graph.",
     # 自定义
     "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed": "You must pick exactly ONE source node (the most relevant) for Hop.",
-    "maybe_you_need_reverse": "Forward direction is invalid, but reverse might work. Try reverse=true.",
+    "maybe_you_need_reverse": "ERROR: maybe_you_need_reverse: Forward direction is invalid, but reverse might work. Try reverse=true.",
     "MIXED_TYPE_SRC_HOP": "multi-source hop requires all src nodes to share the same node_type",
-    "need_hop_after_retrieve": "You must Hop right after a RetrieveNode.",
-    "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
+    "need_hop_after_retrieve": "ERROR: need_hop_after_retrieve: You must Hop or NodeFeature right after a RetrieveNode.",
+    "need_hop_chain": "ERROR: need_hop_chain: After a Hop, you may only Hop, NodeFeature, or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
     "repeated_keyword": "repeated_keyword: The keyword was already used.",
@@ -75,8 +75,8 @@ _ERROR_MESSAGES = {
 
 # ---- Validation helper copy (English) ----
 _TIPS_EN = {
-    "need_hop_after_retrieve": "Next step must be Hop: pick one ID from last Observation.",
-    "need_hop_chain": "After Hop you may only Hop again or Finish. One extra Retrieve is allowed right after the first successful Hop.",
+    "need_hop_after_retrieve": "Next step must be Hop or NodeFeature: pick one ID from the last Observation.",
+    "need_hop_chain": "After Hop you may only Hop, NodeFeature, or Finish. One extra Retrieve is allowed right after the first successful Hop.",
     "repeated_retrieve": "Consecutive Retrieve calls are forbidden.",
     "retr_budget_exhausted": "Extra Retrieve already used for this Hop-chain.",
 }
@@ -835,7 +835,16 @@ class GraphAgent:
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args", {}))
         if fn == "NodeFeature":
+            args_local["id"] = str(args_local.get("id", ""))
             args_local["attr"] = self._clean_key(str(args_local.get("attr", "")))
+
+        if fn == "Hop":
+            src_raw = args_local.get("src", [])
+            if not isinstance(src_raw, (list, tuple)):
+                src_raw = [src_raw]
+            args_local["src"] = [str(x) for x in src_raw]
+            args_local["k"] = int(args_local.get("k", 1))
+            args_local["reverse"] = bool(args_local.get("reverse", False))
 
         # -------- ① 生成唯一签名 --------
         action_signature = (
@@ -1114,6 +1123,7 @@ class GraphAgent:
             st["last_features_raw_map"] = {}
             union_lines = []
             for uid in union_results:
+                st["retrieved"][uid] = True
                 udata = self.gfunc.graph_index.get(uid, {}) or {}
                 feats = udata.get("features", {}) or {}
                 urels = ", ".join(sorted(self.gfunc.list_relations(uid)))

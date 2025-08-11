@@ -263,7 +263,7 @@ EXAMPLES = {
 }
 
 # ---------------- Prompt 模板对象 ----------------
-from langchain.prompts import ChatPromptTemplate
+from langchain.prompts import ChatPromptTemplate  # prompt template builder
 
 graph_agent_prompt = ChatPromptTemplate.from_messages(
     [
