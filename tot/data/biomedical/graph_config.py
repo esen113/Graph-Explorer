@@ -1,5 +1,36 @@
 """Graph configuration for the biomedical dataset."""
 
+# 关系抽取 few-shots（可按需改/增删）
+RELATION_FEWSHOTS = """
+Example 1 >>
+Query: Which compound can treat both psoriasis and rheumatoid arthritis?
+Tokens:
+- Compound
+- psoriasis
+- rheumatoid arthritis
+assistant: {"relations": [["Compound","treats",["psoriasis","rheumatoid arthritis"]]]}
+
+Example 2 >>
+Query: What disease located in the hippocampus can be alleviated by Ibuprofen?
+Tokens:
+- Disease
+- Ibuprofen
+- hippocampus
+assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
+
+Example 3 >>
+Query: Which pathway is participated by most genes downregulated in disease with Vomiting?
+Tokens:
+- Disease
+- Gene
+- Pathway
+- Vomiting
+assistant: {"relations": [["Disease","with","Vomiting"], ["Gene","downregulated in","Disease"], ["Gene","participate in","Pathway"]]}
+""".strip()
+
+# 关键词抽取 few-shots（可选）
+KEYWORD_FEWSHOTS = 'Q: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "TCTE1", "strand of hair"]'
+
 # Canonical node types in the biomedical knowledge graph
 NODE_TYPES = [
     "Anatomy",
@@ -89,3 +120,9 @@ REVERSE_MAP = {
         "Compound",
     ),
 }
+
+# 若没有 FEATURE_NODE_TYPES，补一个空集合，便于统一处理
+try:
+    FEATURE_NODE_TYPES
+except NameError:
+    FEATURE_NODE_TYPES = set()

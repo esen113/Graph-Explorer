@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 from tot.planner.planner_builder import build_plan
 from tot.planner.subgraph_builder import build_subgraph
 from tot.planner.extract_relations import extract_relations_ultra_simple
-from tot.planner.type_classifier import classify_keywords, set_node_types
+from tot.planner.type_classifier import set_node_types, classify_keywords
 from tot.planner.entity_resolver import resolve_entities
 
 log = logging.getLogger("tot.planner.driver.strong")
@@ -140,6 +140,7 @@ def plan_strong_for_question(
         kws = extract_keywords(
             question,
             agent.llm,
+            graph_cfg=graph_cfg,
             temperature=agent.temperature if temperature is None else temperature,
             max_retry=3,
         )
@@ -182,6 +183,7 @@ def plan_strong_for_question(
             question,
             hints,
             agent.llm,
+            graph_cfg=graph_cfg,
             temperature=agent.temperature if temperature is None else temperature,
         )
         relations_raw  = rels_obj.get("relations", [])
