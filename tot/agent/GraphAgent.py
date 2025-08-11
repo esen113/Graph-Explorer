@@ -232,6 +232,7 @@ class GraphAgent:
 
             # Sync node types for planner classifier (no path_finder anymore)
             from tot.planner.type_classifier import set_node_types
+            # 让 driver 负责最终并入，这里只同步真实类型，避免职责耦合
             set_node_types(list(getattr(cfg, "NODE_TYPES", [])))
         else:
             self._nodetype_keywords = set()

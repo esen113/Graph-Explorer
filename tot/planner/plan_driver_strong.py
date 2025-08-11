@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 from tot.planner.planner_builder import build_plan
 from tot.planner.subgraph_builder import build_subgraph
 from tot.planner.extract_relations import extract_relations_ultra_simple
-from tot.planner.type_classifier import classify_keywords
+from tot.planner.type_classifier import classify_keywords, set_node_types
 from tot.planner.entity_resolver import resolve_entities
 
 log = logging.getLogger("tot.planner.driver.strong")
@@ -127,6 +127,14 @@ def plan_strong_for_question(
     """严格强提示：只用『类型+实体』做关系抽取 hints，返回中间产物 bundle。"""
     # 0) 关键词 → 类型 → 实体
     from tot.planner.keyword_extractor import extract_keywords
+
+    # Sync node types (real + feature/pseudo) for the classifier — do this per-question
+    try:
+        _real = list(getattr(graph_cfg, "NODE_TYPES", []))
+        _feat = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()))
+        set_node_types(sorted(set(_real + _feat)))
+    except Exception as e:
+        log.warning("set_node_types failed: %s", e)
 
     try:
         kws = extract_keywords(
@@ -266,6 +274,12 @@ def inject_boot_log(
                 op = pp.get("operation")
                 sets = ", ".join(pp.get("sets", []))
                 lines.append(f"{uid}: postprocess {op}({sets})")
+            elif kind == "node_feature":
+                nf = s.get("node_feature") or {}
+                lines.append(f"{uid}: node_feature id={nf.get('id')} attr={nf.get('attr')}")
+            elif kind == "node_feature_scan":
+                nfs = s.get("node_feature_scan") or {}
+                lines.append(f"{uid}: node_feature_scan from={nfs.get('from_set')} attr={nfs.get('attr')} topk={nfs.get('topk')}")
         return lines
 
     anchors = subgraph.get("anchors", [])

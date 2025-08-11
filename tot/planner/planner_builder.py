@@ -52,6 +52,33 @@ from typing import Dict, List, Tuple, Set, Optional, Any
 
 logger = logging.getLogger("tot.planner.plan_builder")
 
+# ---------------------- feature-edge helpers (NEW) ---------------------------
+def _is_feature_type(graph_cfg, t: str) -> bool:
+    try:
+        fset = getattr(graph_cfg, "FEATURE_NODE_TYPES", set()) or set()
+        return _canon_type(t) in fset
+    except Exception:
+        return False
+
+
+def _feature_edge_info(graph_cfg, t_from: str, t_to: str):
+    """
+    返回 {'attr': ..., 'rel': ..., 'direction': 'forward'|'reverse'} 或 None
+    - forward: (t_from, t_to) 在 FEATURE_EDGE_MAP 中
+    - reverse: (t_to, t_from) 在 FEATURE_EDGE_MAP 中
+    """
+    try:
+        fmap = getattr(graph_cfg, "FEATURE_EDGE_MAP", {}) or {}
+    except Exception:
+        fmap = {}
+    info = fmap.get((_canon_type(t_from), _canon_type(t_to)))
+    if info:
+        return {"attr": info.get("attr"), "rel": info.get("rel"), "direction": "forward"}
+    info_r = fmap.get((_canon_type(t_to), _canon_type(t_from)))
+    if info_r:
+        return {"attr": info_r.get("attr"), "rel": info_r.get("rel"), "direction": "reverse"}
+    return None
+
 
 # ----------------------------- small utils ------------------------------------
 def _canon_type(tp: str) -> str:
@@ -208,6 +235,15 @@ def _dedup_key_hop(step: Dict[str, Any], id2node: Dict[str, Any]) -> Optional[Tu
     return ("hop", src_sig, to_sig)
 
 
+def _dedup_key_node_feature(step: Dict[str, Any]):
+    nf = step.get("node_feature", {})
+    i = nf.get("id")
+    a = nf.get("attr")
+    if i and a:
+        return ("node_feature", i, a)
+    return None
+
+
 def _dedup_steps(steps: List[Dict[str, Any]], id2node: Dict[str, Any]) -> List[Dict[str, Any]]:
     seen = set()
     out: List[Dict[str, Any]] = []
@@ -216,6 +252,8 @@ def _dedup_steps(steps: List[Dict[str, Any]], id2node: Dict[str, Any]) -> List[D
             k = _dedup_key_retrieve(st)
         elif "hop" in st:
             k = _dedup_key_hop(st, id2node)
+        elif "node_feature" in st:
+            k = _dedup_key_node_feature(st)
         else:
             k = None
         if k is not None and k in seen:
@@ -232,7 +270,9 @@ def make_linear(plan: Dict[str, Any],
                 *,
                 insert_retrieve: bool = True,
                 flatten: bool = True,
-                include_combine: bool = True) -> Dict[str, Any]:
+                include_combine: bool = True,
+                graph_cfg=None,
+                feature_nf_limit: int = 5) -> Dict[str, Any]:
     """
     Convert plan.components[*].steps (hop/postprocess) into linear, executable steps.
 
@@ -340,6 +380,63 @@ def make_linear(plan: Dict[str, Any],
                 tc = _ensure_list(hf.get("type_chain"))
                 produces_name = hf.get("bind_to")
                 produces_type = _canon_type(tc[-1]) if tc else None
+
+                # ===== (NEW) 特征边改写：把 Hop(实→伪) 改写为 NodeFeature / Scan =====
+                is_feat_edge = False
+                feat_attr = None
+                if graph_cfg and len(tc) == 2:
+                    finfo = _feature_edge_info(graph_cfg, tc[0], tc[1])
+                    if finfo and finfo.get("attr"):
+                        is_feat_edge = True
+                        feat_attr = finfo["attr"]
+
+                if is_feat_edge:
+                    # 找到“已绑定的锚点 ID”（ret:<aid>）优先改写为 node_feature
+                    anchor_ids = []
+                    for r in requires:
+                        if isinstance(r, str) and r.startswith("ret:"):
+                            anchor_ids.append(r[4:])
+                        elif isinstance(r, str) and r in id2node and _is_anchor_id(r, id2node):
+                            anchor_ids.append(r)
+
+                    if anchor_ids:
+                        for aid in anchor_ids:
+                            real_id = (id2node.get(aid) or {}).get("id", aid)
+                            comp_linear.append({
+                                "uid": f"c{cid}_nf_{step_idx}",
+                                "kind": "node_feature",
+                                "requires": [f"ret:{aid}"],
+                                "requires_typed": [{"id": f"ret:{aid}", "type": _resolve_type(aid)}],
+                                "produces": f"feat:{feat_attr}@{real_id}",
+                                "node_feature": {"id": real_id, "attr": feat_attr, "owner_type": _canon_type(tc[0])},
+                                "component_id": cid
+                            })
+                            produced_types[f"feat:{feat_attr}@{real_id}"] = _canon_type(tc[-1])
+                            step_idx += 1
+                        # 特征边不再发 Hop
+                        continue
+                    else:
+                        # 源是集合：不发无效 Hop，产出扫描提示步，运行期对前 K 个做 NodeFeature 以便过滤
+                        scan_from = hf.get("bind_from")
+                        comp_linear.append({
+                            "uid": f"c{cid}_nfs_{step_idx}",
+                            "kind": "node_feature_scan",
+                            "requires": _ensure_list(scan_from),
+                            "requires_typed": [{"id": r, "type": _resolve_type(r)} for r in _ensure_list(scan_from)],
+                            "produces": f"scan:{feat_attr}@{hf.get('bind_to') or _ensure_list(scan_from)[0]}",
+                            "node_feature_scan": {
+                                "from_set": scan_from,
+                                "attr": feat_attr,
+                                "owner_type": _canon_type(tc[0]),
+                                "topk": feature_nf_limit
+                            },
+                            "component_id": cid
+                        })
+                        produced_types[f"scan:{feat_attr}@{hf.get('bind_to') or _ensure_list(scan_from)[0]}"] = _canon_type(tc[-1])
+                        step_idx += 1
+                        continue
+                # ===== (END NEW) =====
+
                 comp_linear.append({
                     "uid": f"c{cid}_s{step_idx}",
                     "kind": "hop",
@@ -444,6 +541,9 @@ def build_plan(subgraph: Dict[str, Any],
 
     comp_plans: List[Dict[str, Any]] = []
 
+    # feature 类型集合（没有则为空集）
+    feature_types: Set[str] = set(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()) or set())
+
     for comp_idx, comp in enumerate(components):
         plan_steps: List[Dict[str, Any]] = []
         hints: Dict[str, Any] = {"query_op": op_hint}
@@ -458,6 +558,8 @@ def build_plan(subgraph: Dict[str, Any],
 
         # Variable types present in this component (set of canonical names)
         var_types: Set[str] = set(_node_type(id2node[i]) for i in var_ids)
+        # 伪类型不参与“主变量类型”竞争
+        var_types = {t for t in var_types if t not in feature_types}
 
         # Degree per variable type (count of incident edges to nodes of that type)
         type_degree = defaultdict(int)
@@ -512,6 +614,15 @@ def build_plan(subgraph: Dict[str, Any],
             stitch_keys.append(tmid)
             anchors_for_mid = A_by_mid[tmid]
             tv_types = sorted(B_by_mid[tmid])
+            # ★ 若 Tmid 是“伪类型”（feature），只保留 Anchor→Tmid 这跳（稍后线性化改写为 NodeFeature），
+            #   不通过该 Tmid 向其它变量类型扩张
+            if tmid in feature_types:
+                for (anchor_id, ta) in anchors_for_mid:
+                    mid_set = new_set(f"feat_{tmid}")
+                    plan_steps.append({
+                        "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}
+                    })
+                continue
             # Cap to avoid explosion
             total_pairs = len(anchors_for_mid) * max(1, len(tv_types))
             if total_pairs > max_joins_per_mid:
@@ -542,7 +653,10 @@ def build_plan(subgraph: Dict[str, Any],
                 plan_steps.append({
                     "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}
                 })
-                # Treat as a candidate set on that type (TmID behaves like Tv here)
+                # 伪类型不作为候选集合
+                if tmid in feature_types:
+                    continue
+                # 否则：Treat as a candidate set on that type (Tmid behaves like Tv here)
                 candidates_by_vartype[tmid].append(mid_set)
 
         # ---- pick main variable type -------------------------------------------
@@ -658,7 +772,7 @@ def build_plan(subgraph: Dict[str, Any],
                 "bind_to": top_bind
             }
 
-    # === 新增：生成 linear（含显式 retrieve）===
-    plan = make_linear(plan, subgraph=subgraph)
+    # === 新增：生成 linear（含显式 retrieve + 特征边改写）===
+    plan = make_linear(plan, subgraph=subgraph, graph_cfg=graph_cfg)
 
     return plan
