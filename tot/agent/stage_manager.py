@@ -2,7 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, TYPE_CHECKING
 from copy import deepcopy
-import json, random
+import json, random, logging
 from tot.utils.json_fallback import safe_json_loads
 
 from tot.utils.utils_branch import build_branch_gen_prompt, apply_spec
@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from .search_node import SearchNode
 
 MAX_BACKBONE_CHARS = 4096  # 裁剪长度，可自由调大/调小
+logger = logging.getLogger(__name__)
 
 @dataclass
 class StageInfo:
@@ -31,6 +32,21 @@ class StageInfo:
 class StageManager:
     """维护阶段栈、预算、扰动分支。"""
 
+    def _trim_to_token_limit(self, text: str, token_limit: int) -> str:
+        """
+        基于 tokenizer 的严格截断：保留末尾 token_limit 个 token。
+        若没有 tokenizer 或 limit 非法，则原样返回。
+        """
+        enc = getattr(getattr(self.agent, "llm", None), "enc", None)
+        if not enc or token_limit is None or token_limit <= 0:
+            return text
+        ids = enc.encode(text)
+        if len(ids) <= token_limit:
+            return text
+        trimmed = enc.decode(ids[-token_limit:])
+        # 保险：再核对一次，必要时二次收紧
+        return trimmed if len(enc.encode(trimmed)) <= token_limit else enc.decode(enc.encode(trimmed)[-token_limit:])
+
     EXHAUSTED = -999
 
     def __init__(self, agent):
@@ -40,19 +56,59 @@ class StageManager:
     def _cat_unique(self, base: str, tail: str, limit: int = MAX_BACKBONE_CHARS) -> str:
         """拼接两段文本并去重重叠部分，最后截断到 ``limit`` 长度。"""
         limit = max(limit, 1)
+        token_limit = getattr(self, "_ctx_limit", None)
+        cpt = float(getattr(self, "_avg_chars_per_tok", 3.5))
+        char_budget = int(max((token_limit or limit) * cpt, limit))
         if not tail:
-            return base[-limit:]
+            result = base[-char_budget:]
+            if token_limit:
+                result = self._trim_to_token_limit(result, token_limit)
+            logger.debug(
+                "STAGE/AFTER_CAT",
+                extra={"result_len": len(result), "overlap_chars": 0, "overlap_lines": 0},
+            )
+            return result
+
         overlap = min(len(base), len(tail))
         head = tail[:overlap]
+        overlap_count = 0
         for k in range(overlap, 0, -1):
             if base.endswith(head[:k]):
-                return (base + tail[k:])[-limit:]
-        return (base + tail)[-limit:]
+                overlap_count = k
+                break
+
+        merged = base + (tail[overlap_count:] if overlap_count else tail)
+        # ① 按字符预算裁剪，避免字符串无限增长
+        result = merged[-char_budget:]
+        # ② 再做一次 token 级截断，确保满足 tokenizer 上限
+        if token_limit:
+            try:
+                _ = len(self.agent.llm.enc.encode(result))
+            except Exception:
+                pass
+            result = self._trim_to_token_limit(result, token_limit)
+
+        overlap_text = head[:overlap_count] if overlap_count else ""
+        overlap_lines = overlap_text.count("\n") if overlap_text else 0
+        logger.debug(
+            "STAGE/AFTER_CAT",
+            extra={
+                "merged_len": len(merged),
+                "result_len": len(result),
+                "overlap_chars": overlap_count,
+                "overlap_lines": overlap_lines,
+            },
+        )
+        return result
 
     def _refresh_backbone(self, stage: StageInfo):
         """Refresh dynamic log and auto switch stage via StageDetector."""
         node = stage.active_branches[stage.branch_idx]
-        stage.dynamic_log = self._cat_unique(stage.dynamic_log, node.scratchpad)
+        stage.dynamic_log = self._cat_unique(
+            stage.dynamic_log,
+            node.scratchpad,
+            limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
+        )
 
         # ----- NEW: auto stage switch, fully driven by StageDetector -----
         det = getattr(self.agent, "detector", None)
@@ -90,10 +146,32 @@ class StageManager:
         base_ctx = self._cat_unique(
             stage.static_backbone,
             cur_node.scratchpad if branch_point is not None else stage.dynamic_log,
+            limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
         )
-        prefix = stage.static_backbone
-        delta = base_ctx[len(prefix):] if base_ctx.startswith(prefix) else base_ctx
+        prefix_full = stage.static_backbone
+        max_overlap = min(len(prefix_full), len(base_ctx))
+        overlap = 0
+        for k in range(max_overlap, 0, -1):
+            if base_ctx.startswith(prefix_full[-k:]):
+                overlap = k
+                break
+        prefix = base_ctx[:overlap]
+        delta = base_ctx[overlap:]
         text = self.agent._render_prompt(prefix, delta, phase, st)
+        # PROMPT/BUILD 统计
+        try:
+            logger.debug(
+                "PROMPT/BUILD",
+                extra={
+                    "static_backbone_len": len(stage.static_backbone),
+                    "dynamic_log_len": len(stage.dynamic_log),
+                    "stage_entry_len": len(cur_node.scratchpad if branch_point is not None else stage.dynamic_log),
+                    "final_prompt_len": len(text),
+                    "sample_head": text[:400],
+                },
+            )
+        except Exception:
+            pass
         history_actions = set()
         for s in self.stack:
             history_actions |= getattr(s, "executed_actions", set())
@@ -149,11 +227,47 @@ class StageManager:
     def start_stage(self, ventry: SearchNode, milestone: dict | None):
         milestone = milestone or {"idx": -1, "cur": "ENT"}
         k = len(self.stack)
+        if k == 0 and hasattr(self.agent, "llm") and hasattr(self.agent, "agent_prompt"):
+            try:
+                base_head_prompt = self.agent._render_prompt("", "", phase="thought")
+                base_tokens = len(self.agent.llm.enc.encode(base_head_prompt))
+            except Exception:
+                base_head_prompt = ""
+                base_tokens = 0
+            max_ctx = (
+                self.agent._max_ctx_len()
+                if hasattr(self.agent, "_max_ctx_len")
+                else getattr(self.agent.llm, "max_len", MAX_BACKBONE_CHARS)
+            )
+            self._prompt_head_tokens = base_tokens
+            self._ctx_limit = max(max_ctx - base_tokens, 1)
+            self._avg_chars_per_tok = (
+                len(base_head_prompt) / base_tokens if base_tokens > 0 else 3.5
+            )
+
         if self.stack:
             prev_ctx = self.stack[-1].static_backbone
         else:
             prev_ctx = ""
-        merged_ctx = self._cat_unique(prev_ctx, ventry.scratchpad)
+        merged_ctx = self._cat_unique(
+            prev_ctx,
+            ventry.scratchpad,
+            limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
+        )
+        # 合并后再打印一次完整的 STAGE/START 统计
+        logger.debug(
+            "STAGE/START",
+            extra={
+                "stage_index": k,
+                "milestone": milestone,
+                "prev_ctx_len": len(prev_ctx),
+                "new_ctx_len": len(merged_ctx),
+                "prev_tail_300": prev_ctx[-300:] if prev_ctx else "",
+                "new_head_300": ventry.scratchpad[:300] if ventry.scratchpad else "",
+                "token_limit": getattr(self, "_ctx_limit", None),
+                "base_prompt_tokens": getattr(self, "_prompt_head_tokens", None),
+            },
+        )
 
         hint = ""
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
@@ -237,15 +351,20 @@ class StageManager:
     # ---------- 分支生成 ----------
     def _spawn_branches(self, stage: StageInfo, n=4) -> List['SearchNode']:
         # --- merge accumulated dynamic_log into static_backbone ---
-        stage.static_backbone = self._cat_unique(stage.static_backbone, stage.dynamic_log)
+        stage.static_backbone = self._cat_unique(
+            stage.static_backbone,
+            stage.dynamic_log,
+            limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
+        )
         stage.dynamic_log = ""
 
         # ---- 实时刷新 Stage-hint ----
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
             stage.stage_hint = (self.agent.detector.hint() or "").strip()
 
-        prompt = build_branch_gen_prompt(self.agent, stage,
-                                         ctx_chars=MAX_BACKBONE_CHARS)
+        prompt = build_branch_gen_prompt(
+            self.agent, stage, ctx_chars=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS)
+        )
 
         # ==== DEBUG: 记录分支生成 prompt ====
         # 避免过长占日志，这里截到 1200 字符，可自行调
