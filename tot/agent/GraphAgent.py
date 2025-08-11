@@ -49,22 +49,23 @@ except ImportError:
 
 _ERROR_MESSAGES = {
     "rel_banned": "rel_banned: The relation is banned by ban_edges.",
-    "attr_invalid": "attr_invalid: The attribute is not in last_features.",
+    "attr_invalid": "ERROR: attr_invalid: The feature is not available for that node.",
+    "features_unknown": "ERROR: features_unknown: No features are known for this node in the latest observation.",
     "k_too_large": "k_too_large: 'k' must be ≤ 3.",
     "id_not_retrieved": "id_not_retrieved: You used an ID not yet retrieved.",
     "not_found": "not_found: The keyword you used returned no node.",
     "parse": "parse error: Could not parse your JSON.",
     "unknown_fn": "unknown_fn: The action name is not recognized.",
-    "value_missing": "value_missing: The requested feature is missing.",
+    "value_missing": "ERROR: value_missing: The requested feature is missing.",
     "invalid_node_type": "invalid node type for that relation.",
     "no_such_neighbor": "no neighbor found for that relation from the node",
     "rel_unknown": "rel_unknown: The relation is undefined in the whole graph.",
     # 自定义
     "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed": "You must pick exactly ONE source node (the most relevant) for Hop.",
-    "maybe_you_need_reverse": "Forward direction is invalid, but reverse might work. Try reverse=true.",
+    "maybe_you_need_reverse": "ERROR: maybe_you_need_reverse: Forward direction is invalid, but reverse might work. Try reverse=true.",
     "MIXED_TYPE_SRC_HOP": "multi-source hop requires all src nodes to share the same node_type",
-    "need_hop_after_retrieve": "You must Hop right after a RetrieveNode.",
-    "need_hop_chain": "After a Hop, you may only Hop again or Finish.",
+    "need_hop_after_retrieve": "ERROR: need_hop_after_retrieve: You must Hop or NodeFeature right after a RetrieveNode.",
+    "need_hop_chain": "ERROR: need_hop_chain: After a Hop, you may only Hop, NodeFeature, or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
     "repeated_keyword": "repeated_keyword: The keyword was already used.",
@@ -74,8 +75,8 @@ _ERROR_MESSAGES = {
 
 # ---- Validation helper copy (English) ----
 _TIPS_EN = {
-    "need_hop_after_retrieve": "Next step must be Hop: pick one ID from last Observation.",
-    "need_hop_chain": "After Hop you may only Hop again or Finish. One extra Retrieve is allowed right after the first successful Hop.",
+    "need_hop_after_retrieve": "Next step must be Hop or NodeFeature: pick one ID from the last Observation.",
+    "need_hop_chain": "After Hop you may only Hop, NodeFeature, or Finish. One extra Retrieve is allowed right after the first successful Hop.",
     "repeated_retrieve": "Consecutive Retrieve calls are forbidden.",
     "retr_budget_exhausted": "Extra Retrieve already used for this Hop-chain.",
 }
@@ -193,6 +194,8 @@ class GraphAgent:
             "retrieved": {},
             "last_relations": [],
             "last_features": [],
+            "last_features_map": {},
+            "last_features_raw_map": {},
             "allow_multi_src": False,
             "retrieved_nodes": [],
             "retr_phase": "INIT",  # INIT | POSTHOP | DONE
@@ -291,36 +294,92 @@ class GraphAgent:
         self.executed_thoughts.clear()
         self._init_state()
 
+    # -------- feature helpers --------
+
+    def _q(self, v) -> str:
+        """安全地把值包上双引号，处理 None/特殊字符。"""
+        return json.dumps("" if v is None else str(v), ensure_ascii=False)
+
+    def _clean_key(self, k: str) -> str:
+        """清洗 feature 键名，避免逗号/换行干扰分隔；不改动语义。"""
+        if not isinstance(k, str):
+            k = str(k)
+        k = k.replace(",", "·").replace("\n", " ").replace("\r", " ")
+        return k.strip()
+
+    def _feature_keys_from_any(self, keys_or_dict) -> List[str]:
+        """从 Node.features(list/tuple) 或 graph_index[node]['features'](dict) 中提取键名。"""
+        if keys_or_dict is None:
+            return []
+        if isinstance(keys_or_dict, (list, tuple, set)):
+            raw = list(keys_or_dict)
+        elif isinstance(keys_or_dict, dict):
+            raw = list(keys_or_dict.keys())
+        else:
+            raw = []
+        out = []
+        for k in raw:
+            if k is None:
+                continue
+            sk = self._clean_key(k)
+            if sk and sk not in out:
+                out.append(sk)
+        out.sort()
+        return out
+
+    def _format_features_line(
+        self, node_id: str, node_name: str, node_type: str, feat_keys: List[str], pad: str
+    ) -> str:
+        """生成统一的 features 行。"""
+        head = f'name:{self._q(node_name)}, node_type:{self._q(node_type)}'
+        tail_keys = [k for k in feat_keys if k not in ("name", "node_type")]
+        if tail_keys:
+            return f"{pad}features=[{head}, " + ", ".join(tail_keys) + "]"
+        return f"{pad}features=[{head}]"
+
+    def _remember_feature_keys(self, st: dict, node_id: str, feat_keys: List[str]) -> None:
+        """记录节点对应的 feature 键集合，并保存 clean→raw 映射。"""
+        fmap = st.setdefault("last_features_map", {})
+        fmap[node_id] = set(feat_keys)
+
+        # 构建清洗后键名到原始键名的映射，供 NodeFeature 执行阶段回译
+        raw = self.gfunc.graph_index.get(node_id, {}).get("features", {}) or {}
+        if isinstance(raw, dict):
+            clean2raw = {self._clean_key(k): k for k in raw.keys()}
+        else:
+            clean2raw = {}
+        st.setdefault("last_features_raw_map", {})[node_id] = clean2raw
+
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
         Candidates:
         [402682] relations=[Anatomy-downregulates-Gene, Anatomy-expresses-Gene, ...]
-                 features=[name：UFSP1, node_type：Gene]
+                 features=[name:"UFSP1", node_type:"Gene", ...]
 
-        - relations \u5168\u91cf\u5c55\u793a\uff08\u4e0d\u518d\u7701\u7565\uff09
-        - features \u884c\u53ea\u4fdd\u7559 name \u4e0e node_type
+        - relations are fully listed (no truncation)
+        - features line shows name and node_type values; other feature keys are listed without values
         """
         lines = ["Candidates:"]
         for n in nodes[-max_show:]:
-            # relations\uff1a\u76f4\u63a5 join \u5168\u5217\u8868
-            rel_show = ", ".join(n.relations)
-
-            # name\uff1a\u76f4\u63a5\u4ece Node \u5bf9\u8c61\u83b7\u53d6
-            node_name = n.name or self.gfunc.get_feature(n.id, "name") or ""
-
-            # \u7b2c\u4e00\u884c\uff1a[id] relations=[...]
-            lines.append(f"[{n.id}] relations=[{rel_show}]")
-
-            # \u7b2c\u4e8c\u884c\7f29\u8fdb\uff0c\u4e0e \u201c[id] \u201d \u957f\u5ea6\u5bf9\u9f50
-            pad = " " * (len(str(n.id)) + 2)  # 2 = '[' + ']'
-
-            # \u7b2c\u4e8c\u884c\uff1afeatures \u53ea\u653e name \u548c node_type
-            lines.append(
-                f"{pad}features=[name\uff1a{node_name}, node_type\uff1a{n.node_type}]"
+            rel_show = ", ".join(sorted(n.relations))
+            node_name = (
+                n.name
+                or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("name", "")
+                or self.gfunc.get_feature(n.id, "name")
+                or ""
             )
+            node_type = (
+                n.node_type
+                or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("node_type", "")
+                or self.gfunc.get_feature(n.id, "node_type")
+                or ""
+            )
+            lines.append(f"[{n.id}] relations=[{rel_show}]")
+            pad = " " * (len(str(n.id)) + 2)
+            feat_keys = self._feature_keys_from_any(n.features)
+            lines.append(self._format_features_line(n.id, node_name, node_type, feat_keys, pad))
 
         return "\n".join(lines)
-
     def _log(self, phase: str, content: str):
         """Append a formatted line to debug log."""
         self.debug_log.append(f"{phase.capitalize()}: {content}")
@@ -679,12 +738,14 @@ class GraphAgent:
             return (True, "", val_extra)
 
         # ---------- ★ 0. 顺序合法性检查 ----------
-        prev_name = st.get("last_action", {}).get("name")
+        prev = st.get("last_action", {})
         phase = st.get("retr_phase", "INIT")
-        if prev_name == "RetrieveNode":
-            if fn != "Hop" and phase != "INIT":
+        if prev.get("name") == "RetrieveNode":
+            if fn == "RetrieveNode":
+                return (False, "repeated_retrieve", val_extra)
+            if fn not in {"Hop", "NodeFeature"}:
                 return (False, "need_hop_after_retrieve", val_extra)
-        elif prev_name == "Hop":
+        elif prev.get("name") == "Hop":
             # ✅ 允许 Hop 之后插 EXACTLY ONE Retrieve
             if (
                 fn == "RetrieveNode"
@@ -692,15 +753,11 @@ class GraphAgent:
                 and not st.get("retr_after_hop", False)
             ):
                 pass  # ← 放行这一次
-            elif fn not in {"Hop", "Finish"}:
+            elif fn not in {"Hop", "NodeFeature", "Finish"}:
                 return (False, "need_hop_chain", val_extra)
         # -----------------------------------------
 
         if fn == "RetrieveNode":
-            prev = st.get("last_action", {})
-            if prev.get("name") == "RetrieveNode" and "last_err_code" not in st:
-                return (False, "repeated_retrieve", val_extra)
-
             phase = st.get("retr_phase", "INIT")
             if phase == "INIT":
                 pass
@@ -712,10 +769,16 @@ class GraphAgent:
             return (True, "", val_extra)
 
         if fn == "NodeFeature":
-            args["id"] = str(args.get("id", ""))  # ==== NEW ====
+            args["id"] = str(args.get("id", ""))
             if args["id"] not in st["retrieved"]:
                 return (False, "id_not_retrieved", val_extra)
-            if args.get("attr") not in st["last_features"]:
+            fmap = st.get("last_features_map") or {}
+            attr = self._clean_key(str(args.get("attr", "")))
+            args["attr"] = attr
+            keys = fmap.get(args["id"])
+            if not keys:
+                return (False, "features_unknown", val_extra)
+            if attr not in keys:
                 return (False, "attr_invalid", val_extra)
             return (True, "", val_extra)
 
@@ -771,6 +834,17 @@ class GraphAgent:
 
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args", {}))
+        if fn == "NodeFeature":
+            args_local["id"] = str(args_local.get("id", ""))
+            args_local["attr"] = self._clean_key(str(args_local.get("attr", "")))
+
+        if fn == "Hop":
+            src_raw = args_local.get("src", [])
+            if not isinstance(src_raw, (list, tuple)):
+                src_raw = [src_raw]
+            args_local["src"] = [str(x) for x in src_raw]
+            args_local["k"] = int(args_local.get("k", 1))
+            args_local["reverse"] = bool(args_local.get("reverse", False))
 
         # -------- ① 生成唯一签名 --------
         action_signature = (
@@ -869,9 +943,14 @@ class GraphAgent:
                 )
                 st.setdefault("retrieved_nodes", []).append(node_obj)
                 nodes.append(node_obj)
-            st["last_relations"] = list(relu)
-            st["last_features"] = list(featu)
+            st["last_relations"] = sorted(relu)
+            st["last_features"] = sorted(featu)
             obs_text = self._format_candidates(nodes)
+            st["last_features_map"] = {}
+            st["last_features_raw_map"] = {}
+            for n in nodes:
+                keys = self._feature_keys_from_any(n.features)
+                self._remember_feature_keys(st, n.id, keys)
             if st.get("retr_phase") == "POSTHOP":
                 st["retr_after_hop"] = True
                 st["retr_phase"] = "DONE"
@@ -978,8 +1057,8 @@ class GraphAgent:
                     featu.update(ff)
                 old_rel = set(st.get("last_relations", []))
                 old_fea = set(st.get("last_features", []))
-                st["last_relations"] = list(old_rel.union(relu))
-                st["last_features"] = list(old_fea.union(featu))
+                st["last_relations"] = sorted(old_rel.union(relu))
+                st["last_features"] = sorted(old_fea.union(featu))
                 if tried_auto_reverse and auto_reverse_fail:
                     mark = " (auto-reverse-fail)"
                 elif tried_auto_reverse:
@@ -1038,22 +1117,34 @@ class GraphAgent:
                 if len(union_results) > 0:
                     st["allow_multi_src"] = True
 
-            # ---------- NEW BEGIN ----------
-            # ① 把 Union 里的每个节点装饰为 "[id|type] relations=[…]"
+            
+
+            st["last_features_map"] = {}
+            st["last_features_raw_map"] = {}
             union_lines = []
             for uid in union_results:
-                udata = self.gfunc.graph_index.get(uid, {})
-                feats = udata.get("features", {})
-                utype = self.g_evidence.get(uid, {}).get("type", "") or feats.get(
-                    "node_type", ""
+                st["retrieved"][uid] = True
+                udata = self.gfunc.graph_index.get(uid, {}) or {}
+                feats = udata.get("features", {}) or {}
+                urels = ", ".join(sorted(self.gfunc.list_relations(uid)))
+                union_lines.append(f"[{uid}] relations=[{urels}]")
+
+                pad = " " * (len(str(uid)) + 2)
+                utype = (
+                    self.g_evidence.get(uid, {}).get("type", "")
+                    or feats.get("node_type", "")
+                    or self.gfunc.get_feature(uid, "node_type")
+                    or ""
                 )
-                uname = self.g_evidence.get(uid, {}).get("name", "") or feats.get(
-                    "name", ""
+                uname = (
+                    self.g_evidence.get(uid, {}).get("name", "")
+                    or feats.get("name", "")
+                    or self.gfunc.get_feature(uid, "name")
+                    or ""
                 )
-                urels = ", ".join(self.gfunc.list_relations(uid))
-                union_lines.append(
-                    f"[{uid}|{utype}] relations=[{urels}] features=[name\uff1a{uname}, node_type\uff1a{utype}]"
-                )
+                feat_keys = self._feature_keys_from_any(feats)
+                union_lines.append(self._format_features_line(uid, uname, utype, feat_keys, pad))
+                self._remember_feature_keys(st, uid, feat_keys)
 
             obs_text = (
                 f"Hop results via rel={rel} (reverse={rev}):\n"
@@ -1061,7 +1152,6 @@ class GraphAgent:
                 + "\nUnion:\n"
                 + "\n".join(union_lines)
             )
-            # ---------- NEW END ----------
             st.pop("last_err_code", None)
             if st.get("last_err_code") is None:
                 st["last_valid_obs"] = obs_text
@@ -1100,15 +1190,19 @@ class GraphAgent:
             return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":
-            tid = args_local.get("id", "")
-            attr = args_local.get("attr", "")
-            val = self.gfunc.get_feature(tid, attr)
-            if val is None:
-                obs_text = "value_missing: The requested feature is missing."
+            nid = str(args_local.get("id", ""))
+            clean_attr = str(args_local.get("attr", ""))
+            raw_map = st.get("last_features_raw_map", {}).get(nid, {}) or {}
+            raw_attr = raw_map.get(clean_attr, clean_attr)
+            val = self.gfunc.get_feature(nid, raw_attr)
+            if val is None or val == "":
+                obs_text = self._error("value_missing")
                 st["last_err_code"] = "value_missing"
                 return (obs_text, False, None, 0, False, [])
-            obs_text = f"{attr}: {val}"
+            obs_text = f"{raw_attr}: {val}"
             st.pop("last_err_code", None)
+            st["last_valid_obs"] = obs_text
+            st["last_action"] = action
             return (obs_text, False, None, 0, False, [])
 
         if fn == "Finish":
@@ -1159,7 +1253,7 @@ Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
 
 Observation: Candidates:
 [DB00945] relations=[Compound-causes-Side Effect]
-            features=[name：Aspirin, node_type：Compound]
+            features=[name:"Aspirin", node_type:"Compound"]
 
 Thought:I have Retrieve Aspirin and DB00945 has relation Compound-causes-Side Effect. I should Hop from Aspirin to find the side effect it causes.
 Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
@@ -1168,11 +1262,11 @@ Hop results via rel=Compound-causes-Side Effect (reverse=False):
 ✔ from DB00945 → 3 hit ['C0021641', 'C0020550', 'C0030054']
 Union:
 [C0021641] relations=[Compound-causes-Side Effect]
-         features=[name：Gastrointestinal hemorrhage, node_type：Side_Effect]
+         features=[name:"Gastrointestinal hemorrhage", node_type:"Side_Effect"]
 [C0020550] relations=[Compound-causes-Side Effect]
-         features=[name：Dermatitis, node_type：Side_Effect]
+         features=[name:"Dermatitis", node_type:"Side_Effect"]
 [C0030054] relations=[Compound-causes-Side Effect]
-         features=[name：Bronchospasm, node_type：Side_Effect]
+         features=[name:"Bronchospasm", node_type:"Side_Effect"]
 
 
 Thought: I have Retrieve Aspirin and DB00945 has relation Compound-causes-Side Effect. I should Hop from Aspirin to find the side effect it causes..
