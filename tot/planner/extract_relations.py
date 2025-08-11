@@ -3,12 +3,43 @@
 # tot/planner/extract_relations.py
 # --------------------------------
 import json, logging
-from typing import List, Dict
+from typing import List, Dict, Optional
+
+# 默认 few-shots（兜底）。真实运行优先用 graph_cfg.RELATION_FEWSHOTS
+DEFAULT_RELATION_FEWSHOTS = """
+Example 1 >>
+Query: Which compound can treat both psoriasis and rheumatoid arthritis?
+Tokens:
+- Compound
+- psoriasis
+- rheumatoid arthritis
+assistant: {"relations": [["Compound","treats",["psoriasis","rheumatoid arthritis"]]]}
+
+Example 2 >>
+Query: What disease located in the hippocampus can be alleviated by Ibuprofen?
+Tokens:
+- Disease
+- Ibuprofen
+- hippocampus
+assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
+
+Example 3 >>
+Query: Which pathway is participated by most genes downregulated in disease with Vomiting?
+Tokens:
+- Disease
+- Gene
+- Pathway
+- Vomiting
+assistant: {"relations": [["Disease","with","Vomiting"], ["Gene","downregulated in","Disease"], ["Gene","participate in","Pathway"]]}
+""".strip()
 
 def extract_relations_ultra_simple(
         question: str,
         node_names: List[str],   # ← 仅词面字符串
         llm,
+        *,
+        graph_cfg=None,
+        few_shots: Optional[str] = None,
         temperature: float = 0.0,
         max_retry: int = 2
 ) -> Dict:
@@ -38,41 +69,20 @@ def extract_relations_ultra_simple(
         "Tokens:\n" + "\n".join(f"- {t}" for t in node_names)
     )
 
-    few_shots = """
-    Example 1 >>
-    Query: Which compound can treat both psoriasis and rheumatoid arthritis?
-    Tokens:
-    - Compound
-    - psoriasis
-    - rheumatoid arthritis
-    assistant: {"relations": [["Compound","treats",["psoriasis","rheumatoid arthritis"]]]}
+    # few-shots 优先级：参数 → graph_cfg.RELATION_FEWSHOTS → 默认兜底
+    if few_shots is None:
+        cfg_shots = getattr(graph_cfg, "RELATION_FEWSHOTS", None) if graph_cfg else None
+        few_shots = cfg_shots or DEFAULT_RELATION_FEWSHOTS
 
-    Example 2 >>
-    Query: What disease located in the hippocampus can be alleviated by Ibuprofen?
-    Tokens:
-    - Disease
-    - Ibuprofen
-    - hippocampus
-    assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
-
-    Example 3 >>
-    Query: Which pathway is participated by most genes downregulated in disease with Vomiting?
-    Tokens:
-    - Disease
-    - Gene
-    - Pathway
-    - Vomiting
-    assistant: {"relations": [["Disease","with","Vomiting"], ["Gene","downregulated in","Disease"], ["Gene","participate in","Pathway"]]}
-    """.strip()
-
-
-        
-    prompt = system_prompt + "\n\n" + few_shots + "\n\n" + user_prompt
+    prompt = system_prompt + "\n\n" + few_shots.strip() + "\n\n" + user_prompt
 
     for attempt in range(max_retry + 1):
         resp = llm.invoke(prompt, temperature=temperature)
         try:
-            data = json.loads(resp)
+            if isinstance(resp, dict):
+                data = resp
+            else:
+                data = json.loads(resp)
             if isinstance(data, dict) and "relations" in data:
                 return data
         except Exception as e:
