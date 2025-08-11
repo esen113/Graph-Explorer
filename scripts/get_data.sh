@@ -27,22 +27,22 @@ fi
 # ---- 选择对应的 Google Drive 文件 ID --------------------------------------
 case "$DATASET" in
   amazon)
-    FILE_ID="wUqyNo1hLydhnREn3USPG94Dswf7k6EFp"
+    FILE_ID="1zurQvUaki_6jkIAmtt_LiGVC4WxK0Mm3"
     ;;
   biomedical)
     FILE_ID="19cD-rw2JD92wteQy3XkAFl-TTDO7GJB5"
     ;;
   goodreads)
-    FILE_ID="3COBmbVxOmHE3A2miP0tSj4DZ4EzdIF0B"
+    FILE_ID="1ODQXY8Izx2AGydvCz6-KY5ZfruQ0M0D_"
     ;;
   legal)
-    FILE_ID="gcxwnuasaByQBkCxwZPtrZMlG72Ic8NUF"
+    FILE_ID="1rNiRLXcWaOSzvbIvFJMSlLRwOla-0XEr"
     ;;
   maple)
     FILE_ID="ZklsbF8PgB5bitYTaRNjss1kk81ixEDre"
     ;;
   dblp)
-    FILE_ID="4zVm3ZVQawvRSzu9xdmRT9EX1f8hsGZsY"
+    FILE_ID="1FT5YKD-FxGPVx-A5-6d4ixkJKZ-sUZEp"
     ;;
   *)
     echo "未知的数据集: $DATASET" >&2
