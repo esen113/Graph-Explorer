@@ -89,3 +89,23 @@ REVERSE_MAP = {
         "Compound",
     ),
 }
+
+# ---------------------- (NEW) feature-as-pseudo-node -------------------------
+# This dataset currently exposes no pseudo feature nodes, but we define the
+# structures for interface consistency.
+FEATURE_NODE_TYPES = set()
+
+# Allow keyword classification to match these pseudo node types (no-op here).
+NODETYPE_KEYWORDS |= {t.lower() for t in FEATURE_NODE_TYPES}
+
+FEATURE_EDGE_MAP = {
+    # (no pseudo-feature nodes for biomedical dataset)
+}
+
+FEATURE_OF = {
+    # (no pseudo-feature nodes for biomedical dataset)
+}
+
+ALIAS = {
+    # (no pseudo-feature nodes for biomedical dataset)
+}
