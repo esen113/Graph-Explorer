@@ -121,8 +121,22 @@ REVERSE_MAP = {
     ),
 }
 
-# 若没有 FEATURE_NODE_TYPES，补一个空集合，便于统一处理
-try:
-    FEATURE_NODE_TYPES
-except NameError:
-    FEATURE_NODE_TYPES = set()
+# ---------------------- (NEW) feature-as-pseudo-node -------------------------
+# This dataset currently exposes no pseudo feature nodes, but we define the
+# structures for interface consistency.
+FEATURE_NODE_TYPES = set()
+
+# Allow keyword classification to match these pseudo node types (no-op here).
+NODETYPE_KEYWORDS |= {t.lower() for t in FEATURE_NODE_TYPES}
+
+FEATURE_EDGE_MAP = {
+    # (no pseudo-feature nodes for biomedical dataset)
+}
+
+FEATURE_OF = {
+    # (no pseudo-feature nodes for biomedical dataset)
+}
+
+ALIAS = {
+    # (no pseudo-feature nodes for biomedical dataset)
+}

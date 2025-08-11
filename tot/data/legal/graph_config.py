@@ -41,3 +41,54 @@ REVERSE_MAP = {
     "Court-includes-Docket": ("Court", "Docket"),
 }
 
+# ---------------------- (NEW) feature-as-pseudo-node -------------------------
+# Expose pseudo node types to upstream components; runtime planner rewrites them
+# into NodeFeature accesses.
+FEATURE_NODE_TYPES = {
+    "Judges",
+    "Case_Name",
+    "Attorneys",
+    "Start_Date",
+    "End_Date",
+    "Citation_String",
+}
+
+# Allow keyword classification to match these pseudo node types
+NODETYPE_KEYWORDS |= {t.lower() for t in FEATURE_NODE_TYPES}
+
+# Declare virtual edges from real types to pseudo types and annotate the
+# underlying attribute name. The planner uses this to rewrite hops into
+# NodeFeature operations. There is no need to include these edges in
+# TYPE_CONSTRAINTS or REVERSE_MAP; they are only recognized during planning.
+FEATURE_EDGE_MAP = {
+    ("Opinion_cluster", "Judges"): {"rel": "Opinion_cluster-has_judges-Judges", "attr": "judges"},
+    ("Opinion_cluster", "Case_Name"): {"rel": "Opinion_cluster-has_case_name-Case_Name", "attr": "case_name"},
+    ("Opinion_cluster", "Attorneys"): {"rel": "Opinion_cluster-has_attorneys-Attorneys", "attr": "attorneys"},
+    ("Court", "Start_Date"): {"rel": "Court-has_start_date-Start_Date", "attr": "start_date"},
+    ("Court", "End_Date"): {"rel": "Court-has_end_date-End_Date", "attr": "end_date"},
+    ("Court", "Citation_String"): {"rel": "Court-has_citation_string-Citation_String", "attr": "citation_string"},
+}
+
+# (Optional) reverse lookup: which real type a pseudo type belongs to and the
+# attribute key. Useful for debugging or prompting.
+FEATURE_OF = {
+    "Judges": {"base": "Opinion_cluster", "attr": "judges"},
+    "Case_Name": {"base": "Opinion_cluster", "attr": "case_name"},
+    "Attorneys": {"base": "Opinion_cluster", "attr": "attorneys"},
+    "Start_Date": {"base": "Court", "attr": "start_date"},
+    "End_Date": {"base": "Court", "attr": "end_date"},
+    "Citation_String": {"base": "Court", "attr": "citation_string"},
+}
+
+# (Optional) simple aliases. If keyword extraction already normalizes, this can
+# be empty.
+ALIAS = {
+    "judge": "judges",
+    "attorney": "attorneys",
+    "case name": "case_name",
+    "start date": "start_date",
+    "end date": "end_date",
+    "citation string": "citation_string",
+    "citation": "citation_string",
+}
+
