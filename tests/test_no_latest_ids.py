@@ -22,7 +22,7 @@ spec = importlib.util.spec_from_file_location(
 graph_funcs_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(graph_funcs_module)
 
-import tot.agent.GraphAgent as GA
+from tot.agent.GraphAgent import GraphAgent
 from tests.dummy_llm import FakeLLM
 
 def build_graph():
@@ -59,7 +59,7 @@ class MockPrompt:
 
 
 def make_agent():
-    ag = GA.GraphAgent.__new__(GA.GraphAgent)
+    ag = GraphAgent.__new__(GraphAgent)
     ag.gfunc = build_graph()
     ag.retriever = DummyRetriever()
     ag.union_window = 3
@@ -93,7 +93,7 @@ def make_agent():
     }
     ag.llm = FakeLLM([])
     ag.agent_prompt = MockPrompt()
-    GA.GraphAgent._init_state(ag)
+    GraphAgent._init_state(ag)
     ag.g_evidence = {
         "A": {"type": "Gene"},
         "B": {"type": "Gene"},

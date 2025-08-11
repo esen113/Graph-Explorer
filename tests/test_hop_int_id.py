@@ -20,7 +20,7 @@ for name in ["networkx", "numpy", "pandas"]:
         sys.modules[name] = types.ModuleType(name)
 spec.loader.exec_module(graph_funcs_module)
 
-import tot.agent.GraphAgent as GA
+from tot.agent.GraphAgent import GraphAgent
 
 
 def build_graph():
@@ -48,10 +48,10 @@ def test_hop_accepts_int_id():
         "last_features": [],
         "last_relations": [],
     }
-    ga = GA.GraphAgent.__new__(GA.GraphAgent)
+    ga = GraphAgent.__new__(GraphAgent)
     ga.gfunc = gfunc
     ga._validate_one_src = lambda *a, **kw: (True, "")
 
-    ok, err, extra = GA.GraphAgent._validate(ga, "Hop", {"src": [10143], "rel": "Gene-interacts-Gene", "k": 1, "reverse": False}, st)
+    ok, err, extra = GraphAgent._validate(ga, "Hop", {"src": [10143], "rel": "Gene-interacts-Gene", "k": 1, "reverse": False}, st)
     assert ok
     assert extra["ok_ids"] == ["10143"]

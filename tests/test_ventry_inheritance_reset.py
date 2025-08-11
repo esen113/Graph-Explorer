@@ -1,7 +1,6 @@
 import os
 import sys
 import types
-from types import SimpleNamespace
 
 os.environ["TOT_SKIP_DOWNLOAD"] = "1"
 for name in ["networkx", "numpy", "pandas", "sentence_transformers"]:
@@ -14,7 +13,10 @@ if "inflect" not in sys.modules:
 
 from tot.agent.stage_manager import StageManager
 from tot.agent.search_node import SearchNode
-from tot.agent.GraphAgent import GraphAgent
+try:
+    from tot.agent.graph_agent import GraphAgent
+except ModuleNotFoundError:  # pragma: no cover - for backward compatibility
+    from tot.agent.GraphAgent import GraphAgent
 
 
 class DummyAgent:
@@ -39,7 +41,7 @@ class GAStub(GraphAgent):
         # bypass heavy GraphAgent.__init__
         self.stage_budget = stage_budget
         self.debug_log = []
-        self.stage_mgr = SimpleNamespace(_refresh_backbone=lambda st: None)
+        self.stage_mgr = StageManager(self)
         self.examples = ""
         self.question = ""
         self.graph_def = ""

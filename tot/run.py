@@ -23,7 +23,7 @@ from tqdm import tqdm
 from openai import BadRequestError, APIStatusError as HTTPStatusError
 import importlib.util
 
-from tot.agent.GraphAgent import GraphAgent  # 你的新单线TOT+Reflection版本
+from tot.agent.GraphAgent import GraphAgent  # 新版单线 TOT+Reflection Agent 类
 from evaluator import gpt4_semantic_score, rouge_l_f1
 from tot.prompts.graph_prompts import (
     graph_agent_prompt,
