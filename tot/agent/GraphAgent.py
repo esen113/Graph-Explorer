@@ -177,6 +177,10 @@ class GraphAgent:
             cache=True,
             cache_dir=args.path,
         )
+        # === 新增：展示层用的“带值字段白名单”，完全由 NODE_TEXT_KEYS 决定（不硬编码） ===
+        self.node_text_keys_map = text_keys_map or {}
+        self._value_keys_list = {nt: list(keys) for nt, keys in self.node_text_keys_map.items()}
+        self._value_keys_set = {nt: set(keys) for nt, keys in self.node_text_keys_map.items()}
 
         self.no_fallback_resolve = getattr(args, "no_fallback_resolve", False)
         self.best_path_hint = None  # type: Any
@@ -327,15 +331,30 @@ class GraphAgent:
         out.sort()
         return out
 
+    def _value_keys_for(self, node_type: str):
+        """返回(有序列表, 集合)——该 node_type 允许“带值展示”的字段名（来自 NODE_TEXT_KEYS）。"""
+        vlist = getattr(self, "_value_keys_list", {})
+        vset = getattr(self, "_value_keys_set", {})
+        return (vlist.get(node_type, []), vset.get(node_type, set()))
+
     def _format_features_line(
         self, node_id: str, node_name: str, node_type: str, feat_keys: List[str], pad: str
     ) -> str:
-        """生成统一的 features 行。"""
-        head = f'name:{self._q(node_name)}, node_type:{self._q(node_type)}'
-        tail_keys = [k for k in feat_keys if k not in ("name", "node_type")]
-        if tail_keys:
-            return f"{pad}features=[{head}, " + ", ".join(tail_keys) + "]"
-        return f"{pad}features=[{head}]"
+        """生成统一的 features 行：白名单字段(带值) + 其它字段(只列名)。"""
+        ordered_list, allowed = self._value_keys_for(node_type)
+        parts = []
+        # 1) 白名单：按声明顺序输出带值
+        for k in ordered_list:
+            val = self.gfunc.get_feature(node_id, k)
+            if (val is None or val == "") and k == "name":
+                val = node_name or self.g_evidence.get(node_id, {}).get("name", "")
+            parts.append(f"{k}:{self._q(val)}")
+        # 2) 其它字段：只列“字段名”；并排除 node_type（已在第一行显示）
+        for k in feat_keys:
+            if k in allowed or k == "node_type":
+                continue
+            parts.append(k)
+        return f"{pad}features=[" + ", ".join(parts) + "]"
 
     def _remember_feature_keys(self, st: dict, node_id: str, feat_keys: List[str]) -> None:
         """记录节点对应的 feature 键集合，并保存 clean→raw 映射。"""
@@ -374,7 +393,7 @@ class GraphAgent:
                 or self.gfunc.get_feature(n.id, "node_type")
                 or ""
             )
-            lines.append(f"[{n.id}] relations=[{rel_show}]")
+            lines.append(f"[{n.id}] node_type={node_type} relations=[{rel_show}]")
             pad = " " * (len(str(n.id)) + 2)
             feat_keys = self._feature_keys_from_any(n.features)
             lines.append(self._format_features_line(n.id, node_name, node_type, feat_keys, pad))
@@ -1132,9 +1151,6 @@ class GraphAgent:
                 udata = self.gfunc.graph_index.get(uid, {}) or {}
                 feats = udata.get("features", {}) or {}
                 urels = ", ".join(sorted(self.gfunc.list_relations(uid)))
-                union_lines.append(f"[{uid}] relations=[{urels}]")
-
-                pad = " " * (len(str(uid)) + 2)
                 utype = (
                     self.g_evidence.get(uid, {}).get("type", "")
                     or feats.get("node_type", "")
@@ -1147,6 +1163,8 @@ class GraphAgent:
                     or self.gfunc.get_feature(uid, "name")
                     or ""
                 )
+                union_lines.append(f"[{uid}] node_type={utype} relations=[{urels}]")
+                pad = " " * (len(str(uid)) + 2)
                 feat_keys = self._feature_keys_from_any(feats)
                 union_lines.append(self._format_features_line(uid, uname, utype, feat_keys, pad))
                 self._remember_feature_keys(st, uid, feat_keys)
