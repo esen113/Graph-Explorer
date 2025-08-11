@@ -59,7 +59,7 @@ At every step write
 • **Thought** – summerise what you have done and then think what still need to figure out
 • **ONE Action** – a single JSON function call
 
-Currently you can use **Three** graph functions
+Currently you can use **Four** graph functions
 
 1. RetrieveNode{{"keyword":"..."}}
    ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
@@ -67,8 +67,18 @@ Currently you can use **Three** graph functions
 2. Hop{{"src":[ids], "rel":"REL", "k":1, "reverse":false}}
      if "reverse":true, it tries the inverse direction
 
-3. Finish{{"final answer":"..."}}
+3. NodeFeature{{"id":"...", "attr":"<feature_key>"}}
+   ↔ return the value of that feature for the node
+
+4. Finish{{"final answer":"..."}}
    ↔ output the answer and stop.
+
+Observation format:
+- Each node prints two lines:
+  [ID] relations=[rel1, rel2, ...]
+           features=[name:"...", node_type:"...", featA, featB, ...]
+- Only `name` and `node_type` show values. All other feature keys are listed without values.
+- You may call NodeFeature only on feature keys that appear in the latest Observation for that node.
 
 ### Workflow guideline
 
@@ -89,12 +99,13 @@ Currently you can use **Three** graph functions
 ### Rules & Tips
 
  1. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
- 2. After a `RetrieveNode`, the **very next Action** must be a `Hop`. Two consecutive retrieves are forbidden.  
+ 2. After a `RetrieveNode`, the **very next Action** must be a `Hop` **or** `NodeFeature`. Two consecutive retrieves are forbidden.
  3. During the first Hop you must supply exactly **one** `src` ID.  
  4. The `"rel"` you hop must appear in the past Observation; do not invent relations.  
- 5. `Hop{"k":…}` must be 1 
- 6. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).  
- 7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** line explaining why (≤ 2 sentences) and propose one new Action JSON to fix it.  
+ 5. `Hop{"k":…}` must be 1
+ 6. During a Hop chain you may also call `NodeFeature` on nodes shown in the latest Union/Candidates.
+ 7. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).
+ 8. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** line explaining why (≤ 2 sentences) and propose one new Action JSON to fix it.
  Always give real IDs, not placeholders like `"id of X"`.  
  If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.  
  Keep Thoughts concise; reserve JSON only for Action lines.
@@ -104,6 +115,26 @@ Currently you can use **Three** graph functions
 
 # ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
 _raw_biomedical = escape_braces(dedent("""
+
+### Example: look up a feature ###
+
+Question: What is the abstract of Aspirin?
+
+Thought: Retrieve Aspirin.
+Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
+
+Observation: Candidates:
+[DB00945] relations=[Compound-causes-Side Effect]
+            features=[name:"Aspirin", node_type:"Compound", abstract, year]
+
+Thought: I need the abstract of this compound.
+Action: {"name":"NodeFeature","args":{"id":"DB00945","attr":"abstract"}}
+
+Observation:
+abstract: Aspirin is ...
+
+Thought: Use this info to answer.
+Action: {"name":"Finish","args":{"final answer":"..."}}
 
 ### Example: find a compound that treats BOTH Disease-A and Disease-B ###
 
@@ -117,7 +148,7 @@ Action: {"name":"RetrieveNode","args":{"keyword":"Rheumatoid Arthritis"}}
 
 Observation: Candidates:
 [DOID:7148] relations=[Disease-associates-Gene, Compound-treats-Disease]
-            features=[name：Rheumatoid Arthritis, node_type：Disease]
+            features=[name:"Rheumatoid Arthritis", node_type:"Disease"]
 
 Thought: Now we have node id of Disease Rheumatoid Arthritis DOID:7148, lets hop via "Compound-treats-Disease" to get all compounds for Rheumatoid Arthritis.
 Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
@@ -127,18 +158,18 @@ Hop results via rel=Compound-treats-Disease (reverse=True):
 ✔ to DOID:7148 ← 3 hits ['DB00009', 'DB00734', 'DB00356']
 Union:
 [DB00009] relations=[Compound-treats-Disease]
-         features=[name：Etanercept, node_type：Compound]
+         features=[name:"Etanercept", node_type:"Compound"]
 [DB00734] relations=[Compound-treats-Disease]
-         features=[name：Methotrexate, node_type：Compound]
+         features=[name:"Methotrexate", node_type:"Compound"]
 [DB00356] relations=[Compound-treats-Disease]
-         features=[name：Prednisone, node_type：Compound]
+         features=[name:"Prednisone", node_type:"Compound"]
 
 Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. Next, retrieve Asthma.
 Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
 
 Observation: Candidates:
 [DOID:2841] relations=[Disease-associates-Gene, Compound-treats-Disease]
-            features=[name：Asthma, node_type：Disease]
+            features=[name:"Asthma", node_type:"Disease"]
 
 Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. 
 after that I retrive Asthma node id DOID:2841. now we have node id of Disease Asthma DOID:2841.Hop from Asthma via "Compound-treats-Disease" to get all compounds.
@@ -147,7 +178,7 @@ Action: {"name":"Hop","args":{"src":["DOID:7184"],"rel":"Compound-treats-Disease
 Observation:
 ERROR: duplicate_action: This action was executed before. Please rethink the next step.
 
-reflection：I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. 
+Reflection: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis.
 after that I retrive Asthma node id DOID:2841. it seems like when I try to hop from Asthma to compound that treats Asthma I use the node id of Rheumatoid Arthritis DOID:7148. I should fix this problem. 
 Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
 
@@ -156,11 +187,11 @@ Hop results via rel=Compound-treats-Disease (reverse=True):
 ✔ to DOID:2841 ← 3 hits ['DB01013', 'DB00356', 'DB00973']
 Union:
 [DB01013] relations=[Compound-treats-Disease]
-         features=[name：Salbutamol, node_type：Compound]
+         features=[name:"Salbutamol", node_type:"Compound"]
 [DB00356] relations=[Compound-treats-Disease]
-         features=[name：Prednisone, node_type：Compound]
+         features=[name:"Prednisone", node_type:"Compound"]
 [DB00973] relations=[Compound-treats-Disease]
-         features=[name：Montelukast, node_type：Compound]
+         features=[name:"Montelukast", node_type:"Compound"]
 Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
 Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
 
@@ -176,7 +207,7 @@ Action: {"name":"RetrieveNode","args":{"keyword":"GATA3"}}
 Observation:
 Candidates:
 [G000111] relations=[Disease-associates-Gene, Gene-interacts-Gene]
-features=[name：GATA3, node_type：Gene]
+features=[name:"GATA3", node_type:"Gene"]
 
 Thought: I have retrive node id of“GATA3”. now Hop reverse on “Disease-associates-Gene” to find diseases associated with GATA3
 Action: {"name":"Hop","args":{"src":["G000111"],"rel":"Disease-associates-Gene","k":1,"reverse":true}}
@@ -186,11 +217,11 @@ Hop results via rel=Disease-associates-Gene (reverse=True):
 ✔ to G000111 ← 3 hits ['D900001','D900002','D900003']
 Union:
 [D900001] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
-features=[name：Hippocampal sclerosis, node_type：Disease]
+features=[name:"Hippocampal sclerosis", node_type:"Disease"]
 [D900002] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
-features=[name：Temporal lobe epilepsy, node_type：Disease]
+features=[name:"Temporal lobe epilepsy", node_type:"Disease"]
 [D900003] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
-features=[name：Glioblastoma, node_type：Disease]
+features=[name:"Glioblastoma", node_type:"Disease"]
 
 Thought: I have retrive node id of“GATA3” and find three  that Disease associates with GATA3. now hop from these diseases to get their anatomical location. 
 and find out which disease located in hippocampus
@@ -203,11 +234,11 @@ Hop results via rel=Disease-localizes-Anatomy:
 ✔ from D900003 → 1 hit ['A777002']
 Union:
 [A777000] relations=[Anatomy-part_of-Anatomy]
-features=[name：Hippocampus, node_type：Anatomy]
+features=[name:"Hippocampus", node_type:"Anatomy"]
 [A777001] relations=[Anatomy-part_of-Anatomy]
-features=[name：Temporal lobe, node_type：Anatomy]
+features=[name:"Temporal lobe", node_type:"Anatomy"]
 [A777002] relations=[Anatomy-part_of-Anatomy]
-features=[name：Cerebral cortex, node_type：Anatomy]
+features=[name:"Cerebral cortex", node_type:"Anatomy"]
 
 Thought: Only D900001 localizes to hippocampus. That is our answer.
 Action: {"name":"Finish","args":{"final answer":"Hippocampal sclerosis"}}
