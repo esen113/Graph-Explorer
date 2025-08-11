@@ -375,7 +375,12 @@ class GraphAgent:
         # 主链切换完，追加并裁剪 dynamic_log
         cur_node = stage.active_branches[stage.branch_idx]
         sm = getattr(self, "stage_mgr", None)
-        stage.dynamic_log = sm._cat_unique(stage.dynamic_log, cur_node.scratchpad)
+        lim = getattr(sm, "_ctx_limit", MAX_BACKBONE_CHARS)
+        stage.dynamic_log = sm._cat_unique(
+            stage.dynamic_log,
+            cur_node.scratchpad,
+            limit=lim,
+        )
 
         # 只在“继承了正预算”时才做断言
         if stage.branch_budget[new] > 0:
@@ -1513,9 +1518,15 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                     f"len(delta)={len(child.delta)}",
                 )
 
+                lim_tok = getattr(self.stage_mgr, "_ctx_limit", MAX_BACKBONE_CHARS)
+                cpt = float(getattr(self.stage_mgr, "_avg_chars_per_tok", 3.5))
+                char_budget = int(max(lim_tok * cpt, lim_tok))
                 last_stage.static_backbone = (
                     last_stage.static_backbone + child.delta
-                )[-MAX_BACKBONE_CHARS:]
+                )[-char_budget:]
+                last_stage.static_backbone = self.stage_mgr._trim_to_token_limit(
+                    last_stage.static_backbone, lim_tok
+                )
 
                 self._log(
                     "backbone",
