@@ -132,7 +132,8 @@ def main():
     agent._log_dir = log_dir
 
     # === 注入“只读索引”检索器 ===
-    from tot.tools.retriever_index import Retriever as IndexRetriever
+    # 核心改动：从 tot.agent.retriever 导入
+    from tot.agent.retriever import Retriever as IndexRetriever
     assert os.path.isdir(args.index_dir), f"--index_dir 不存在: {args.index_dir}"
     retriever = IndexRetriever(
         index_dir=args.index_dir,
@@ -272,4 +273,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
