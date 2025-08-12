@@ -154,33 +154,51 @@ class GraphAgent:
 
         self.gfunc = graph_funcs(self.graph)
 
-        # 加载检索
-        embed_path = (
-            args.embedding_pkl
-            if os.path.isabs(args.embedding_pkl)
-            else os.path.join(args.path, args.embedding_pkl)
-        )
-        from .retriever import Retriever, NODE_TEXT_KEYS, MIN_SIM, MAX_K
+        # ------- Retriever & value-field map (兼容旧/新两种管线) -------
+        # 展示白名单（哪些字段要带值显示），优先从已有模块拿；拿不到就用空表
+        try:
+            from tot.tools.retriever_new import NODE_TEXT_KEYS  # 若存在
+        except Exception:
+            try:
+                from .retriever import NODE_TEXT_KEYS          # 旧位置
+            except Exception:
+                NODE_TEXT_KEYS = {}
 
-        text_keys_map = NODE_TEXT_KEYS.get(args.dataset)
-        if text_keys_map is None:
-            logger.warning(
-                "No predefined text key mapping for dataset '%s'.", args.dataset
-            )
-
-        self.retriever = Retriever(
-            embedding_pkl=embed_path,
-            graph=self.graph,
-            embed_model_name=args.embed_model_name,
-            use_gpu=args.faiss_gpu,
-            node_text_keys=text_keys_map,
-            cache=True,
-            cache_dir=args.path,
-        )
-        # === 新增：展示层用的“带值字段白名单”，完全由 NODE_TEXT_KEYS 决定（不硬编码） ===
+        text_keys_map = NODE_TEXT_KEYS.get(args.dataset, {})
         self.node_text_keys_map = text_keys_map or {}
         self._value_keys_list = {nt: list(keys) for nt, keys in self.node_text_keys_map.items()}
-        self._value_keys_set = {nt: set(keys) for nt, keys in self.node_text_keys_map.items()}
+        self._value_keys_set  = {nt: set(keys)  for nt, keys in self.node_text_keys_map.items()}
+
+        # ✅ 优先走“外部注入”的只读索引检索器（run.py 会在构造后注入）
+        self.retriever = None
+
+        # 兼容：如果外部已经把检索器塞进 args（可选）
+        ext = getattr(args, "_external_retriever", None)
+        if ext is not None:
+            self.retriever = ext
+
+        # 兼容旧路径：若仍然显式提供了 embedding_pkl，则按老逻辑构建一次
+        if self.retriever is None:
+            embed_pkl = getattr(args, "embedding_pkl", None)
+            if embed_pkl:
+                embed_path = embed_pkl if os.path.isabs(embed_pkl) else os.path.join(args.path, embed_pkl)
+                try:
+                    # 旧版 retriever（会读 pkl 或在线算向量）
+                    from .retriever import Retriever as OldRetriever
+                except Exception:
+                    # 有些仓库 retriever 在 tools 目录
+                    from tot.tools.retriever_new import Retriever as OldRetriever
+
+                self.retriever = OldRetriever(
+                    embedding_pkl=embed_path,
+                    graph=self.graph,
+                    embed_model_name=args.embed_model_name,
+                    use_gpu=args.faiss_gpu,
+                    node_text_keys=text_keys_map,
+                    cache=True,
+                    cache_dir=args.path,
+                )
+        # 若还是 None，就等 run.py 的 agent.set_retriever(...) 注入
 
         self.no_fallback_resolve = getattr(args, "no_fallback_resolve", False)
         self.best_path_hint = None  # type: Any
@@ -256,6 +274,11 @@ class GraphAgent:
         self.undirected_relations: Set[str] = set(self.allowed_relations)
         # 开关：是否启用自动反跳
         self.auto_reverse_enabled = True
+
+    def set_retriever(self, retriever):
+        """供 run.py 在构造后注入只读索引检索器"""
+        self.retriever = retriever
+        return self
 
     # ======★ 状态初始化与重置 ★======
     def _init_state(self):
