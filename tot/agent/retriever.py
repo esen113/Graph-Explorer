@@ -1,4 +1,4 @@
-# tot/tools/retriever_index.py
+#retriever.py
 # 只读 FAISS 索引：必须存在 index_dir/flatip.index 与 index_dir/meta.pkl
 import os
 import pickle
