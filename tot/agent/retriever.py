@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 #retriever.py
 # 只读 FAISS 索引：必须存在 index_dir/flatip.index 与 index_dir/meta.pkl
 import os
@@ -11,6 +13,48 @@ import sentence_transformers
 import torch
 
 from tot.utils.json_fallback import safe_strip_quotes  # 你项目里已有
+
+NODE_TEXT_KEYS: Dict[str, Dict[str, List[str]]] = {
+    "maple": {
+        "paper": ["title"],
+        "author": ["name"],
+        "venue": ["name"],
+    },
+    "amazon": {
+        "item": ["title"],
+        "brand": ["name"],
+    },
+    "biomedical": {
+        "Anatomy": ["name"],
+        "Biological_Process": ["name"],
+        "Cellular_Component": ["name"],
+        "Compound": ["name"],
+        "Disease": ["name"],
+        "Gene": ["name"],
+        "Molecular_Function": ["name"],
+        "Pathway": ["name"],
+        "Pharmacologic_Class": ["name"],
+        "Side_Effect": ["name"],
+        "Symptom": ["name"],
+    },
+    "legal": {
+        "opinion": ["plain_text"],
+        "opinion_cluster": ["syllabus"],
+        "docket": ["pacer_case_id", "case_name"],
+        "court": ["full_name"],
+    },
+    "goodreads": {
+        "book": ["title"],
+        "author": ["name"],
+        "publisher": ["name"],
+        "series": ["title"],
+    },
+    "dblp": {
+        "paper": ["title"],
+        "author": ["name", "organization"],
+        "venue": ["name"],
+    },
+}
 
 MIN_SIM = 0.50
 MAX_K   = 3
