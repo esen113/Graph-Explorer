@@ -245,9 +245,6 @@ Action: {"name":"Finish","args":{"final answer":"Hippocampal sclerosis"}}
 
 """))
 
-
-# ---------- 占位数据集 ----------
-_raw_maple     = "Question: (placeholder)…"
 _raw_amazon = escape_braces(dedent("""
 
 ### Example: same-brand & same-category items ###
@@ -259,7 +256,7 @@ Action: {"name":"RetrieveNode","args":{"keyword":"KIM KARDASHIAN GOLD by Kim Kar
 
 Observation:
 Candidates:
-[I43210] relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
+[I43210] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
          features=[name:"KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
 
 Thought: I need the seed item category and its brand. First, read the category feature from the item.
@@ -272,26 +269,26 @@ Thought: Now hop from the item to its brand node.
 Action: {"name":"Hop","args":{"src":["I43210"],"rel":"Item-has_brand-Brand","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Item-has_brand-Brand:
-✔ from I43210 → 1 hit ['B99876']
+Hop results via rel=Item-has_brand-Brand (reverse=False):
+✔ from I43210 → 1 hits ['B99876']
 Union:
-[B99876] relations=[Brand-has_item-Item]
+[B99876] node_type=Brand relations=[Brand-has_item-Item]
          features=[name:"Kim Kardashian", node_type:"Brand"]
 
 Thought: Get all items under this brand, then filter by the same category; exclude the seed item.
 Action: {"name":"Hop","args":{"src":["B99876"],"rel":"Brand-has_item-Item","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Brand-has_item-Item:
-✔ to B99876 ← 4 hits ['I43210','I43211','I43212','I43300']
+Hop results via rel=Brand-has_item-Item (reverse=False):
+✔ from B99876 → 4 hits ['I43210','I43211','I43212','I43300']
 Union:
-[I43210] relations=[Item-has_brand-Brand]
+[I43210] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
          features=[name:"KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
-[I43211] relations=[Item-has_brand-Brand]
+[I43211] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
          features=[name:"KIM KARDASHIAN GOLD Body Lotion 6.8 OZ", node_type:"Item", title, description, price, img, category]
-[I43212] relations=[Item-has_brand-Brand]
+[I43212] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
          features=[name:"KIM KARDASHIAN GOLD Shower Gel 3.4 OZ", node_type:"Item", title, description, price, img, category]
-[I43300] relations=[Item-has_brand-Brand]
+[I43300] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
          features=[name:"KIM KARDASHIAN Body Lotion 3.4 OZ", node_type:"Item", title, description, price, img, category]
 
 Thought: Check categories of the candidate items to match "Beauty > Body Lotion".
@@ -317,7 +314,7 @@ Action: {"name":"Finish","args":{"final answer":"KIM KARDASHIAN GOLD Body Lotion
 
 """))
 
-_raw_legal     = "Question: (placeholder)…"
+
 _raw_goodreads = escape_braces(dedent("""
 
 ### Example: same author AND same publisher ###
@@ -329,67 +326,72 @@ Action: {"name":"RetrieveNode","args":{"keyword":"The Fires of Merlin (The Lost 
 
 Observation:
 Candidates:
-[BK0003] relations=[Book-written_by-Author, Book-published_by-Publisher, Book-belongs_to-Series, Book-similar_to-Book]
+[BK0003] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher, Book-belongs_to-Series, Book-similar_to-Book]
          features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", country_code, language_code, is_ebook, title, description, format, num_pages, publication_year, url, popular_shelves, genres]
 
 Thought: Hop to the author of the seed book.
 Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"Book-written_by-Author","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Book-written_by-Author:
-✔ from BK0003 → 1 hit ['AU0456']
+Hop results via rel=Book-written_by-Author (reverse=False):
+✔ from BK0003 → 1 hits ['AU0456']
 Union:
-[AU0456] relations=[Author-writes-Book]
+[AU0456] node_type=Author relations=[Author-writes-Book]
          features=[name:"T. A. Barron", node_type:"Author"]
 
 Thought: Hop to the publisher of the seed book.
 Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"Book-published_by-Publisher","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Book-published_by-Publisher:
-✔ from BK0003 → 1 hit ['PB0199']
+Hop results via rel=Book-published_by-Publisher (reverse=False):
+✔ from BK0003 → 1 hits ['PB0199']
 Union:
-[PB0199] relations=[Publisher-publishes-Book]
+[PB0199] node_type=Publisher relations=[Publisher-publishes-Book]
          features=[name:"Philomel Books", node_type:"Publisher"]
 
 Thought: Collect all books by this author.
 Action: {"name":"Hop","args":{"src":["AU0456"],"rel":"Author-writes-Book","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Author-writes-Book:
-✔ to AU0456 ← 4 hits ['BK0003','BK0004','BK0005','BK0006']
+Hop results via rel=Author-writes-Book (reverse=False):
+✔ from AU0456 → 4 hits ['BK0003','BK0004','BK0005','BK0006']
 Union:
-[BK0003] relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0003] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
          features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title, publication_year, url]
-[BK0004] relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0004] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
          features=[name:"The Mirror of Merlin", node_type:"Book", title, publication_year, url]
-[BK0005] relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0005] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
          features=[name:"The Wings of Merlin", node_type:"Book", title, publication_year, url]
-[BK0006] relations=[Book-written_by-Author]
+[BK0006] node_type=Book relations=[Book-written_by-Author]
          features=[name:"The Seven Songs of Merlin", node_type:"Book", title, publication_year, url]
 
 Thought: Collect all books from the same publisher.
 Action: {"name":"Hop","args":{"src":["PB0199"],"rel":"Publisher-publishes-Book","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Publisher-publishes-Book:
-✔ to PB0199 ← 5 hits ['BK0003','BK0004','BK0005','BK0006','BK0100']
+Hop results via rel=Publisher-publishes-Book (reverse=False):
+✔ from PB0199 → 5 hits ['BK0003','BK0004','BK0005','BK0006','BK0100']
 Union:
-[BK0003] relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0003] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
          features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title]
-[BK0004] relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0004] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
          features=[name:"The Mirror of Merlin", node_type:"Book", title]
-[BK0005] relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0005] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
          features=[name:"The Wings of Merlin", node_type:"Book", title]
-[BK0006] relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0006] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
          features=[name:"The Seven Songs of Merlin", node_type:"Book", title]
-[BK0100] relations=[Book-published_by-Publisher]
+[BK0100] node_type=Book relations=[Book-published_by-Publisher]
          features=[name:"Random Anthology Title", node_type:"Book", title]
 
 Thought: Intersect the author-books with the publisher-books and exclude the seed BK0003 → BK0004, BK0005, BK0006.
 Action: {"name":"Finish","args":{"final answer":"The Mirror of Merlin; The Wings of Merlin; The Seven Songs of Merlin"}}
 
 """))
+
+# ---------- 占位数据集 ----------
+_raw_maple     = "Question: (placeholder)…"
+
+_raw_legal     = "Question: (placeholder)…"
 
 _raw_dblp      = "Question: (placeholder)…"
 
