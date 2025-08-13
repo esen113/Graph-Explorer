@@ -8,11 +8,12 @@ Tokens:
 - publisher
 - The Fires of Merlin (The Lost Years of Merlin, #3)
 assistant: {"relations": [
-  ["The Fires of Merlin (The Lost Years of Merlin, #3)","by","auther"],
-  ["books","by",auther],
+  ["The Fires of Merlin (The Lost Years of Merlin, #3)","by","author"],
+  ["books","by","author"],
   ["The Fires of Merlin (The Lost Years of Merlin, #3)","from","publisher"],
   ["books","from","publisher"]
 ]}
+
 
 """.strip()
 
