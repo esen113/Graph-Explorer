@@ -318,7 +318,79 @@ Action: {"name":"Finish","args":{"final answer":"KIM KARDASHIAN GOLD Body Lotion
 """))
 
 _raw_legal     = "Question: (placeholder)…"
-_raw_goodreads = "Question: (placeholder)…"
+_raw_goodreads = escape_braces(dedent("""
+
+### Example: same author AND same publisher ###
+
+Question: Are there any books by the same author and from the same publisher as the book "The Fires of Merlin (The Lost Years of Merlin, #3)"?
+
+Thought: Retrieve the seed book to get its id plus links to author and publisher.
+Action: {"name":"RetrieveNode","args":{"keyword":"The Fires of Merlin (The Lost Years of Merlin, #3)"}}
+
+Observation:
+Candidates:
+[BK0003] relations=[Book-written_by-Author, Book-published_by-Publisher, Book-belongs_to-Series, Book-similar_to-Book]
+         features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", country_code, language_code, is_ebook, title, description, format, num_pages, publication_year, url, popular_shelves, genres]
+
+Thought: Hop to the author of the seed book.
+Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"Book-written_by-Author","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Book-written_by-Author:
+✔ from BK0003 → 1 hit ['AU0456']
+Union:
+[AU0456] relations=[Author-writes-Book]
+         features=[name:"T. A. Barron", node_type:"Author"]
+
+Thought: Hop to the publisher of the seed book.
+Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"Book-published_by-Publisher","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Book-published_by-Publisher:
+✔ from BK0003 → 1 hit ['PB0199']
+Union:
+[PB0199] relations=[Publisher-publishes-Book]
+         features=[name:"Philomel Books", node_type:"Publisher"]
+
+Thought: Collect all books by this author.
+Action: {"name":"Hop","args":{"src":["AU0456"],"rel":"Author-writes-Book","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Author-writes-Book:
+✔ to AU0456 ← 4 hits ['BK0003','BK0004','BK0005','BK0006']
+Union:
+[BK0003] relations=[Book-written_by-Author, Book-published_by-Publisher]
+         features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title, publication_year, url]
+[BK0004] relations=[Book-written_by-Author, Book-published_by-Publisher]
+         features=[name:"The Mirror of Merlin", node_type:"Book", title, publication_year, url]
+[BK0005] relations=[Book-written_by-Author, Book-published_by-Publisher]
+         features=[name:"The Wings of Merlin", node_type:"Book", title, publication_year, url]
+[BK0006] relations=[Book-written_by-Author]
+         features=[name:"The Seven Songs of Merlin", node_type:"Book", title, publication_year, url]
+
+Thought: Collect all books from the same publisher.
+Action: {"name":"Hop","args":{"src":["PB0199"],"rel":"Publisher-publishes-Book","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Publisher-publishes-Book:
+✔ to PB0199 ← 5 hits ['BK0003','BK0004','BK0005','BK0006','BK0100']
+Union:
+[BK0003] relations=[Book-written_by-Author, Book-published_by-Publisher]
+         features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title]
+[BK0004] relations=[Book-written_by-Author, Book-published_by-Publisher]
+         features=[name:"The Mirror of Merlin", node_type:"Book", title]
+[BK0005] relations=[Book-written_by-Author, Book-published_by-Publisher]
+         features=[name:"The Wings of Merlin", node_type:"Book", title]
+[BK0006] relations=[Book-written_by-Author, Book-published_by-Publisher]
+         features=[name:"The Seven Songs of Merlin", node_type:"Book", title]
+[BK0100] relations=[Book-published_by-Publisher]
+         features=[name:"Random Anthology Title", node_type:"Book", title]
+
+Thought: Intersect the author-books with the publisher-books and exclude the seed BK0003 → BK0004, BK0005, BK0006.
+Action: {"name":"Finish","args":{"final answer":"The Mirror of Merlin; The Wings of Merlin; The Seven Songs of Merlin"}}
+
+"""))
+
 _raw_dblp      = "Question: (placeholder)…"
 
 EXAMPLES = {
