@@ -1,33 +1,25 @@
 """Graph configuration for the goodreads dataset."""
 RELATION_FEWSHOTS = """
-Example 1 >>
-Query: Which compound can treat both psoriasis and rheumatoid arthritis?
-Tokens:
-- Compound
-- psoriasis
-- rheumatoid arthritis
-assistant: {"relations": [["Compound","treats",["psoriasis","rheumatoid arthritis"]]]}
-
 Example 2 >>
-Query: What disease located in the hippocampus can be alleviated by Ibuprofen?
+Query: Are there any books by the same author and from the same publisher as the book The Fires of Merlin (The Lost Years of Merlin, #3)?
 Tokens:
-- Disease
-- Ibuprofen
-- hippocampus
-assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
+- books
+- author
+- publisher
+- The Fires of Merlin (The Lost Years of Merlin, #3)
+assistant: {"relations": [
+  ["The Fires of Merlin (The Lost Years of Merlin, #3)","has_author","auther"],
+  ["books","has_author",auther],
+  ["The Fires of Merlin (The Lost Years of Merlin, #3)","has_publisher","publisher"],
+  ["books","has_publisher","publisher"]
+]}
 
-Example 3 >>
-Query: Which pathway is participated by most genes downregulated in disease with Vomiting?
-Tokens:
-- Disease
-- Gene
-- Pathway
-- Vomiting
-assistant: {"relations": [["Disease","with","Vomiting"], ["Gene","downregulated in","Disease"], ["Gene","participate in","Pathway"]]}
 """.strip()
 
 # 关键词抽取 few-shots（可选）
-KEYWORD_FEWSHOTS = 'Q: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "TCTE1", "strand of hair"]'
+KEYWORD_FEWSHOTS = 'Q: "Are there any books by the same author and from the same publisher as the book The Fires of Merlin (The Lost Years of Merlin, #3)?"
+A: ["books", "author", "publisher", "The Fires of Merlin (The Lost Years of Merlin, #3)"]
+'
 
 # Canonical node types in the Goodreads knowledge graph
 NODE_TYPES = [
