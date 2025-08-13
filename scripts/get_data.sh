@@ -57,12 +57,12 @@ fi
 
 # --- 各数据集分片 Folder ID（占位都保留了；生医已填好）
 case "${DATASET}" in
-  amazon)     EMBEDS_FOLDER_ID="FILL_ME_AMAZON_FOLDER_ID" ;;
+  amazon)     EMBEDS_FOLDER_ID="1I5HWYHaUjUSnybFAxIWc6C6TUxnPE384" ;;
   biomedical) EMBEDS_FOLDER_ID="1vPRM43gPdddHu0PCZ5dMhv7psi8oQQeR" ;;  # 你的 BIO 链接
-  goodreads)  EMBEDS_FOLDER_ID="FILL_ME_GOODREADS_FOLDER_ID" ;;
+  goodreads)  EMBEDS_FOLDER_ID="1So88mvJSLnFDPk_X64YRZ2_WsOJyd1gm" ;;
   legal)      EMBEDS_FOLDER_ID="FILL_ME_LEGAL_FOLDER_ID" ;;
   maple)      EMBEDS_FOLDER_ID="FILL_ME_MAPLE_FOLDER_ID" ;;
-  dblp)       EMBEDS_FOLDER_ID="FILL_ME_DBLP_FOLDER_ID" ;;
+  dblp)       EMBEDS_FOLDER_ID="1ZbrPepGryb4y94vksYlAWpGwGtE3z9il" ;;
 esac
 
 if [[ "${EMBEDS_FOLDER_ID}" == FILL_ME_* ]]; then
