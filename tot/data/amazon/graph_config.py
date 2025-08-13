@@ -1,33 +1,25 @@
 """Graph configuration for the amazon dataset."""
 RELATION_FEWSHOTS = """
-Example 1 >>
-Query: Which compound can treat both psoriasis and rheumatoid arthritis?
+Example >>
+Query: Search for other items under the same brand and category as KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.
 Tokens:
-- Compound
-- psoriasis
-- rheumatoid arthritis
-assistant: {"relations": [["Compound","treats",["psoriasis","rheumatoid arthritis"]]]}
+- items
+- same brand
+- same category
+- KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.
+assistant: {"relations": [
+  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.","under","brand"],
+  ["items","under","brand"],
+  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.","under","category"],
+  ["items","under","category"]
+]}
 
-Example 2 >>
-Query: What disease located in the hippocampus can be alleviated by Ibuprofen?
-Tokens:
-- Disease
-- Ibuprofen
-- hippocampus
-assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
-
-Example 3 >>
-Query: Which pathway is participated by most genes downregulated in disease with Vomiting?
-Tokens:
-- Disease
-- Gene
-- Pathway
-- Vomiting
-assistant: {"relations": [["Disease","with","Vomiting"], ["Gene","downregulated in","Disease"], ["Gene","participate in","Pathway"]]}
 """.strip()
 
 # 关键词抽取 few-shots（可选）
-KEYWORD_FEWSHOTS = 'Q: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "TCTE1", "strand of hair"]'
+KEYWORD_FEWSHOTS = 'Q: "Search for other items under the same brand and category as KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ."
+A: ["items", "brand", "category", "KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ"]
+'
 
 # Canonical node types in the Amazon knowledge graph
 NODE_TYPES = [
