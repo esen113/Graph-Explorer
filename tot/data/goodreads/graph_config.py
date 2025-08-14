@@ -122,51 +122,5 @@ FEATURE_OF = {
     "genres":           {"base": "book",   "attr": "genres"},
 }
 
-# ------------------------------ Aliases --------------------------------------
-# 简单同义词与复数归一化（可按需扩展）
-ALIAS = {
-    "country code": "country_code",
-    "language code": "language_code",
-    "ebook": "is_ebook",
-    "pages": "num_pages",
-    "publication year": "publication_year",
-    "popular shelf": "popular_shelves",
-    "shelves": "popular_shelves",
-    "genre": "genres",
-    "link": "url",
-    "titles": "title",
-}
 
-# 自然语言触发词到真实关系名的映射（补齐常见同义词）
-RELATION_ALIASES = {
-    # 作者
-    "by": "author",
-    "written by": "author",
-    "authored by": "author",
-    "penned by": "author",
-
-    # 出版社
-    "from": "publisher",
-    "published by": "publisher",
-    "issued by": "publisher",
-    "imprint": "publisher",
-    "press": "publisher",
-    "publishing house": "publisher",
-
-    # 丛书 / 系列
-    "in": "series",
-    "in the same series": "series",
-    "in series": "series",
-    "part of": "series",
-    "belongs to": "series",
-    "installment of": "series",
-    "volume in": "series",
-
-    # 相似图书
-    "similar to": "similar_books",
-    "similar": "similar_books",
-    "like": "similar_books",
-    "like this book": "similar_books",
-    "related books": "similar_books",
-}
 
