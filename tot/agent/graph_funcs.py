@@ -19,22 +19,48 @@ import pickle
 import os
 import json
 
+
 class graph_funcs:
-    def __init__(self, graph: dict):
-        # 兼容两种格式：{nid → {...}} 或 {type → {nid → {...}}}
+    def __init__(
+        self,
+        graph: dict,
+        *,
+        type_vocabulary: set[str] | None = None,
+        reverse_map: dict[str, tuple[str, str]] | None = None,
+        allow_id_prefix_fallback: bool = False,
+    ):
+        # 兼容两种格式并保留“分组键” -> 节点类型的线索
         self.graph_index = {}
+        self._group_type_of: dict[str, str] = {}  # nid -> 规范化后的组键
+        vocab = list(type_vocabulary or [])
+        self.type_vocabulary = set(vocab) or None
+        self._type_vocab_norm = {
+            self._normalize_type_key(x): x for x in vocab
+        } or None
+        self.reverse_map = dict(reverse_map or {})
+        self._allow_id_prefix_fallback = bool(allow_id_prefix_fallback)
+
         for k, v in graph.items():
-            # 若顶层key就有"neighbors"，说明是 {nid: {...}}
             if isinstance(v, dict) and "neighbors" in v:
-                # 顶层就是 nid ⇒ 强制转成 str
+                # 顶层为 {nid: {...}}
                 self.graph_index[str(k)] = v
             else:
-                # 否则视为 {type: {nid: {...}}}
+                # 顶层为 {type_key: {nid: {...}}}
+                group_key = self._normalize_type_key(str(k))
                 for nid, info in v.items():
-                    # 同样强制字符串化
-                    self.graph_index[str(nid)] = info
+                    nid = str(nid)
+                    self.graph_index[nid] = info
+                    self._group_type_of[nid] = group_key
 
-        # ✨ 计算全局关系枚举，供 Validator 使用
+        # 确保 features 存在
+        for nid, info in self.graph_index.items():
+            if "features" not in info or not isinstance(info["features"], dict):
+                info["features"] = {}
+
+        # ✨ 加载时做一次全量注入（使用已有组锚 + 词表对齐）
+        self.autofill_node_types()
+
+        # 计算全局关系枚举（供外部校验用，与你原逻辑一致）
         rel_set = set()
         for info in self.graph_index.values():
             rel_set.update(info.get("neighbors", {}).keys())
@@ -99,3 +125,114 @@ class graph_funcs:
 
     def list_features(self, node_id):
         return list(self.graph_index[node_id].get("features", {}).keys())
+
+    # ---------- 配置注入（可在 GraphAgent 读完 graph_config 后再喂一次） ----------
+    def set_type_vocabulary(self, vocab: set[str] | None):
+        vocab = list(vocab or [])
+        self.type_vocabulary = set(vocab) or None
+        self._type_vocab_norm = {
+            self._normalize_type_key(x): x for x in vocab
+        } or None
+
+    def set_reverse_map(self, reverse_map: dict[str, tuple[str, str]] | None):
+        self.reverse_map = dict(reverse_map or {})
+
+    def set_id_prefix_fallback(self, enabled: bool):
+        self._allow_id_prefix_fallback = bool(enabled)
+
+    # ---------- 公共API：获取/注入节点类型 ----------
+    def ensure_node_type(self, node_id: str) -> str:
+        """返回该节点的 canonical node_type；必要时就地注入到 features.node_type。"""
+        nid = str(node_id)
+        info = self.graph_index.get(nid, {})
+        feats = info.setdefault("features", {})
+
+        # 1) 已有字段直接规范化
+        t = feats.get("node_type") or feats.get("type")
+        t = self._norm_type(t)
+        if t:
+            feats["node_type"] = self._snap_to_vocab(t)
+            return feats["node_type"]
+
+        # 2) 用顶层分组键线索
+        g = self._group_type_of.get(nid, "")
+        if g:
+            t = self._snap_to_vocab(g)
+            feats["node_type"] = t
+            return t
+
+        # 3) 基于“出边关系” + reverse_map 推断（nid 是 src）
+        t = self._infer_type_from_outgoing_relations(nid)
+        if t:
+            feats["node_type"] = self._snap_to_vocab(t)
+            return feats["node_type"]
+
+        # 4) （可选）用 ID 前缀兜底 —— 默认关闭；开启后也会做词表对齐
+        if self._allow_id_prefix_fallback and "-" in nid:
+            t = self._snap_to_vocab(self._normalize_type_key(nid.split("-", 1)[0]))
+            feats["node_type"] = t
+            return t
+
+        # 5) 仍未知：保持为空字符串
+        feats["node_type"] = ""
+        return ""
+
+    def get_type(self, node_id: str) -> str:
+        """只读获取，必要时触发注入。"""
+        return self.ensure_node_type(node_id)
+
+    def autofill_node_types(self):
+        """对全图做一次尽力注入（线性时间）。"""
+        for nid in list(self.graph_index.keys()):
+            self.ensure_node_type(nid)
+
+    # ---------- 内部：类型规范化/对齐/推断 ----------
+    def _normalize_type_key(self, k: str) -> str:
+        """纯规则化：小写、去常见复数/后缀，不含任何数据集特例。"""
+        if not isinstance(k, str):
+            k = "" if k is None else str(k)
+        s = k.strip().lower()
+        # 去常见容器后缀
+        for suf in ("_nodes", "_node", " nodes", " node"):
+            if s.endswith(suf):
+                s = s[: -len(suf)]
+        # 粗暴去复数（足够通用；有词表时会再对齐）
+        if len(s) > 1 and s.endswith("s"):
+            s = s[:-1]
+        return s
+
+    def _norm_type(self, t) -> str:
+        if t is None:
+            return ""
+        return self._normalize_type_key(str(t))
+
+    def _snap_to_vocab(self, t_norm: str) -> str:
+        """把规范化后的类型对齐到词表（若提供）；否则返回规范化值本身。"""
+        if not t_norm:
+            return ""
+        if not self._type_vocab_norm:
+            return t_norm
+        return self._type_vocab_norm.get(
+            self._normalize_type_key(t_norm), t_norm
+        )
+
+    def _infer_type_from_outgoing_relations(self, nid: str) -> str:
+        """基于出边 relation 与 reverse_map 的 (src_type, dst_type) 推断 nid 的类型。"""
+        info = self.graph_index.get(nid, {})
+        neigh = info.get("neighbors", {}) or {}
+        if not self.reverse_map:
+            return ""
+        candidates = []
+        for rel in neigh.keys():
+            pair = self.reverse_map.get(rel)
+            if not pair:
+                continue
+            src_t, _ = pair
+            candidates.append(self._norm_type(src_t))
+        if not candidates:
+            return ""
+        # 众数作为类型（稳健、通用）
+        from collections import Counter
+
+        winner = Counter([c for c in candidates if c]).most_common(1)[0][0]
+        return winner
