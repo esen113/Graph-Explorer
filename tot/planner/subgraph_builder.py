@@ -1,4 +1,4 @@
-# subgraph_builder.py  (v2.3: predicate‑agnostic + multi-type disambiguation)
+# subgraph_builder.py  (v2.4: predicate‑agnostic + alias/singularization + multi-type disambiguation)
 # ===========================================================================================
 """
 Turn extracted relations into a minimal, schema-valid subgraph JSON (predicate-agnostic).
@@ -8,6 +8,10 @@ Enhancements in this version
 1) Robust type-token detection:
    - Use graph_cfg.NODETYPE_KEYWORDS (case-insensitive) to recognize type tokens
      and normalize to canonical spelling in graph_cfg.NODE_TYPES.
+1.5) NEW (generic, no dataset hard-coding):
+   - Optional alias normalization via graph_cfg.NODETYPE_ALIASES (e.g., "books"->"book").
+   - Minimal English singularization for type tokens ("ies"->"y", trailing "s" drop) guarded
+     by the known canonical types and graph_cfg.INVARIANT_PLURALS (default {"series"}).
 2) Predicate-agnostic validation:
    - We ignore the predicate string entirely when validating edges.
    - An edge is accepted iff (src_type, dst_type) is a legal type pair
@@ -129,6 +133,78 @@ def _canon_token(x):
     return str(x)
 
 
+# -------- type token normalization (generic) --------
+def _normalize_type_token(
+    tok: str,
+    *,
+    graph_cfg,
+    canon_by_lower: Dict[str, str],
+    node_kw: Set[str],
+    classifier_types_lower: Set[str] | None = None,
+    classifier_types_raw: Set[str] | None = None,
+) -> str | None:
+    """
+    Return the canonical type name for *tok* if it should be treated as a variable type,
+    otherwise return None (caller will treat it as an entity token).
+
+    Generic logic (no dataset hard-coding):
+      - alias map from graph_cfg.NODETYPE_ALIASES (optional)
+      - minimal singularization guarded by known canonical set and INVARIANT_PLURALS
+      - accept matches against:
+          * canonical names (canon_by_lower keys)
+          * declared NODETYPE_KEYWORDS
+          * classifier-reported types (case-insensitive)
+    """
+    if not isinstance(tok, str) or not tok.strip():
+        return None
+
+    # Canonicalization inputs
+    alias_map = getattr(graph_cfg, "NODETYPE_ALIASES", {}) or {}
+    invariant = getattr(graph_cfg, "INVARIANT_PLURALS", {"series"}) or {"series"}
+
+    low = tok.lower().strip()
+    low_alias = alias_map.get(low, low)
+
+    def _singularize(s: str) -> str:
+        if s in invariant:
+            return s
+        # "...ies" -> "...y"  (only if the result is a known canonical)
+        if s.endswith("ies"):
+            cand = s[:-3] + "y"
+            if cand in canon_by_lower:
+                return cand
+        # trailing 's' drop (only if the result is a known canonical)
+        if s.endswith("s"):
+            cand = s[:-1]
+            if cand in canon_by_lower:
+                return cand
+        return s
+
+    low_norm = _singularize(low_alias)
+
+    # 1) Exact canonical match (preferred)
+    if low_norm in canon_by_lower:
+        return canon_by_lower[low_norm]
+
+    # 2) Keyword match (e.g., feature/pseudo types may appear here)
+    if low_norm in node_kw:
+        # If keyword equals some canonical, map to canonical; otherwise keep original token as type tag.
+        return canon_by_lower.get(low_norm, tok)
+
+    # 3) Classifier hint (case-insensitive)
+    if classifier_types_lower:
+        if low_norm in classifier_types_lower:
+            # recover original casing from classifier_types_raw if possible
+            if classifier_types_raw:
+                for t in classifier_types_raw:
+                    if t.lower().strip() == low_norm:
+                        return t
+            return low_norm  # fallback
+
+    # 4) No evidence → treat as entity token
+    return None
+
+
 # ------------- main --------------------
 def build_subgraph(relations: List[List[str]],
                    graph_cfg,
@@ -176,20 +252,34 @@ def build_subgraph(relations: List[List[str]],
     #    (A) classifier reports canonical type names present
     kw_label = type_classifier(list(tokens)) or {}
     classifier_type_set = set(kw_label.get("types", []))
+    classifier_types_lower = {str(t).lower().strip() for t in classifier_type_set}
 
-    #    (B) robust token->type mapping using NODETYPE_KEYWORDS (case-insensitive)
-    tok2var_type: Dict[str, str] = {}   # token -> canonical type (for variable nodes)
+    #    (B) robust token->type mapping using aliases/singularization/keywords
+    tok2var_type: Dict[str, str] = {}   # token -> canonical (or keyword) type for variable nodes
     entity_tokens: Set[str] = set()     # tokens not recognized as node-type names
 
     for tok in tokens:
+        tp = _normalize_type_token(
+            tok,
+            graph_cfg=graph_cfg,
+            canon_by_lower=canon_by_lower,
+            node_kw=node_kw,
+            classifier_types_lower=classifier_types_lower or None,
+            classifier_types_raw=classifier_type_set or None,
+        )
+        if tp:
+            tok2var_type[tok] = tp
+            continue
+
+        # Fallback (kept for backward-compatibility with older configs)
         low = tok.lower().strip()
         if low in node_kw:
-            # normalize to canonical spelling from NODE_TYPES
-            tp = canon_by_lower.get(low)
-            if not tp:
+            # normalize to canonical spelling from NODE_TYPES when possible
+            tp2 = canon_by_lower.get(low)
+            if not tp2:
                 logger.warning("[subgraph_builder] Type keyword '%s' not in canonical map; keeping raw token", tok)
-                tp = tok
-            tok2var_type[tok] = tp
+                tp2 = tok
+            tok2var_type[tok] = tp2
         elif tok in classifier_type_set:
             # token already equals a canonical type name reported by classifier
             tok2var_type[tok] = tok
@@ -342,7 +432,7 @@ def build_subgraph(relations: List[List[str]],
     anchors: List[str] = []
     for tok in tokens:
         if tok in tok2var_type:  # variable (node-type token)
-            tp = tok2var_type[tok]           # canonical type name
+            tp = tok2var_type[tok]           # canonical or keyword type name
             nid = f"{_abbr(tp)}:*"
             nodes[tok] = dict(
                 id=nid, name=tok, type=f"{tp}*", is_variable=True
@@ -388,4 +478,5 @@ def build_subgraph(relations: List[List[str]],
         "edges":   edges,
         "anchors": anchors
     }
+
 
