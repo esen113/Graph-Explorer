@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 下载 graph.json 到 tot/data/<dataset>，并从 GDrive 分片合并成 FAISS 索引
+# 从 Hugging Face 下载 graph.json 与向量分片（*.pkl），合并成 FAISS 索引
 # 只用现成分片；不做在线 embedding
 set -euo pipefail
 
@@ -8,6 +8,7 @@ DATASET=""
 OUT_ROOT="tot/data"
 COSINE=0                # 0=点积(与你分片一致)；1=余弦(合并时做L2归一化)
 KEEP_SHARDS=0           # 1=合并后保留分片
+HF_REPO=""             # 可选：手动指定 HF 仓库（默认按 dataset 映射）
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -15,98 +16,140 @@ while [[ $# -gt 0 ]]; do
     --out-root)       OUT_ROOT="$2"; shift 2 ;;
     --cosine)         COSINE=1; shift ;;
     --keep-shards)    KEEP_SHARDS=1; shift ;;
+    --repo|--hf-repo) HF_REPO="$2"; shift 2 ;;
     *)                DATASET="${1}"; shift ;;
   esac
 done
 
 if [[ -z "${DATASET}" ]]; then
-  echo "用法: $0 --data <dataset>" >&2
+  echo "用法: $0 --data <amazon|biomedical|dblp|goodreads> [--out-root tot/data] [--cosine] [--keep-shards] [--repo <hf_dataset_repo>]" >&2
   exit 1
 fi
 
-# --- graph.json 的文件ID（官方固定）
-case "${DATASET}" in
-  amazon)     FILE_ID="1zurQvUaki_6jkIAmtt_LiGVC4WxK0Mm3" ;;
-  biomedical) FILE_ID="19cD-rw2JD92wteQy3XkAFl-TTDO7GJB5" ;;
-  goodreads)  FILE_ID="1ODQXY8Izx2AGydvCz6-KY5ZfruQ0M0D_" ;;
-  legal)      FILE_ID="1rNiRLXcWaOSzvbIvFJMSlLRwOla-0XEr" ;;
-  maple)      FILE_ID="ZklsbF8PgB5bitYTaRNjss1kk81ixEDre" ;;
-  dblp)       FILE_ID="1FT5YKD-FxGPVx-A5-6d4ixkJKZ-sUZEp" ;;
-  *) echo "未知数据集: ${DATASET}" >&2; exit 1 ;;
-esac
-
-# --- 依赖（强制升级 gdown，避免旧版参数不兼容）
-python - <<'PY'
-import subprocess, sys
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-qU", "gdown", "faiss-cpu", "numpy"])
-PY
+# --- 每个数据集默认的 HF 仓库（按需改成你的命名）---
+if [[ -z "${HF_REPO}" ]]; then
+  case "${DATASET}" in
+    amazon)     HF_REPO="YF0808/GRBench_amazon_shards" ;;
+    biomedical) HF_REPO="YF0808/GRBench_biomedical_shards" ;;
+    dblp)       HF_REPO="YF0808/GRBench_dblp_shards" ;;
+    goodreads)  HF_REPO="YF0808/GRBench_goodreads_shards" ;;
+    *) echo "未知数据集: ${DATASET}（或用 --repo 手动指定 HF 仓库）" >&2; exit 1 ;;
+  esac
+fi
 
 DATA_DIR="${OUT_ROOT}/${DATASET}"
 INDEX_DIR="${DATA_DIR}/index"
 SHARDS_DIR="${DATA_DIR}/shards"
 mkdir -p "${DATA_DIR}" "${INDEX_DIR}" "${SHARDS_DIR}"
 
-# --- 下载 graph.json（存在则跳过）
-if [[ -f "${DATA_DIR}/graph.json" ]]; then
-  echo "[✓] ${DATASET}/graph.json 已存在，跳过下载"
-else
-  echo "[↓] 下载 ${DATASET} 的 graph.json ..."
-  gdown --id "${FILE_ID}" --output "${DATA_DIR}/graph.json" --no-cookies --fuzzy --quiet
-  echo "[✓] 保存到 ${DATA_DIR}/graph.json"
-fi
+# --- 依赖（huggingface_hub + faiss + numpy）---
+python - <<'PY'
+import subprocess, sys
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-qU",
+                       "huggingface_hub>=0.20.0", "faiss-cpu", "numpy"])
+PY
 
-# --- 各数据集分片 Folder ID（占位都保留了；生医已填好）
-case "${DATASET}" in
-  amazon)     EMBEDS_FOLDER_ID="110NR135xlhXA25Z3tvE5KBElLeQyvCC6" ;;
-  biomedical) EMBEDS_FOLDER_ID="1vPRM43gPdddHu0PCZ5dMhv7psi8oQQeR" ;;  # 你的 BIO 链接
-  goodreads)  EMBEDS_FOLDER_ID="1So88mvJSLnFDPk_X64YRZ2_WsOJyd1gm" ;;
-  legal)      EMBEDS_FOLDER_ID="FILL_ME_LEGAL_FOLDER_ID" ;;
-  maple)      EMBEDS_FOLDER_ID="FILL_ME_MAPLE_FOLDER_ID" ;;
-  dblp)       EMBEDS_FOLDER_ID="1ZbrPepGryb4y94vksYlAWpGwGtE3z9il" ;;
-esac
+# --- 从 HF 下载 graph + 分片（兼容根目录 / shards/；manifest 可选）---
+python - "${HF_REPO}" "${DATA_DIR}" "${SHARDS_DIR}" <<'PY'
+import sys, os, shutil
+from huggingface_hub import hf_hub_download, snapshot_download
 
-if [[ "${EMBEDS_FOLDER_ID}" == FILL_ME_* ]]; then
-  echo "[i] ${DATASET} 尚未配置分片 Folder ID。当前只下载了 graph.json。"
-  echo "    需要时把脚本内该数据集的 FILL_ME_* 改成真实 Folder ID。"
-  exit 0
-fi
+repo_id   = sys.argv[1]
+data_dir  = sys.argv[2]
+shards_dir= sys.argv[3]
 
-# --- 拉取分片文件夹（去掉了 --recursive）
-echo "[↓] 从 Google Drive 文件夹拉取分片：${EMBEDS_FOLDER_ID}"
-gdown --folder --id "${EMBEDS_FOLDER_ID}" -O "${SHARDS_DIR}" \
-  || gdown --folder "https://drive.google.com/drive/folders/${EMBEDS_FOLDER_ID}" -O "${SHARDS_DIR}"
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")  # 并行/断点续传加速
 
-# --- 合并分片为索引
+def download_graph():
+    # 依次尝试常见位置：根/graph/graph.json/graph_data/graph.json
+    tried = []
+    for cand in ["graph.json", "graph/graph.json", "graph_data/graph.json"]:
+        try:
+            p = hf_hub_download(repo_id=repo_id, filename=cand,
+                                repo_type="dataset",
+                                local_dir=data_dir, local_dir_use_symlinks=False)
+            # 统一放到 data_dir/graph.json
+            if os.path.basename(p) != "graph.json":
+                shutil.copy2(p, os.path.join(data_dir, "graph.json"))
+            print(f"[✓] graph -> {os.path.join(data_dir,'graph.json')}")
+            return
+        except Exception as e:
+            tried.append((cand, str(e)))
+            continue
+    # 如果需要，你也可以在这里兼容 graph/*.zst 的图分块；当前仓库已是 graph.json，先不扩展
+    raise SystemExit(f"graph.json 未找到，尝试过：{tried}")
+
+def download_shards():
+    # 允许根目录 *.pkl、根 manifest.json、以及 shards/ 下的文件
+    allow = ["*.pkl", "manifest.json", "shards/*.pkl", "shards/manifest.json"]
+    local = snapshot_download(repo_id=repo_id, repo_type="dataset",
+                              allow_patterns=allow,
+                              local_dir=shards_dir,
+                              local_dir_use_symlinks=False,
+                              ignore_patterns=[".gitattributes"])
+    print(f"[✓] shards downloaded to {local}")
+
+download_graph()
+download_shards()
+PY
+
+# --- 合并分片为索引（无 manifest 也能跑；自动推断 dim）---
 python - "${SHARDS_DIR}" "${INDEX_DIR}" "${COSINE}" <<'PY'
 import sys, os, json, pickle, glob
 import numpy as np, faiss
 
 src   = sys.argv[1]
 outd  = sys.argv[2]
-cos   = int(sys.argv[3])==1
+use_cos = (sys.argv[3] == "1")
 
+# 1) 先找 manifest.json（根或子目录）
 cands = glob.glob(os.path.join(src, "**", "manifest.json"), recursive=True)
-if not cands:
-    raise SystemExit("manifest.json 未找到，请检查分片目录")
-man = json.load(open(cands[0], "r"))
-dim = int(man["dim"])
-shards = sorted([os.path.join(os.path.dirname(cands[0]), s)
-                 for s in man.get("shards", []) if s.endswith(".pkl")])
+shard_files, dim, metric, normalize = [], None, "ip", False
+if cands:
+    man = json.load(open(cands[0], "r"))
+    dim = int(man.get("dim", 0) or 0) or None
+    metric = (man.get("metric") or "ip").lower()
+    normalize = bool(man.get("normalize", False))
+    base   = os.path.dirname(cands[0])
+    for s in man.get("shards", []):
+        if s.endswith(".pkl"):
+            shard_files.append(os.path.join(base, s))
 
+# 2) 没有 manifest 就直接收集所有 *.pkl
+if not shard_files:
+    shard_files = sorted(glob.glob(os.path.join(src, "**", "*.pkl"), recursive=True))
+
+if not shard_files:
+    raise SystemExit("未找到任何 .pkl 分片")
+
+# 3) 推断 dim
+if dim is None:
+    arr, _, _ = pickle.load(open(shard_files[0], "rb"))
+    dim = int(arr.shape[1])
+
+# 4) 选择度量（点积 / 余弦）
+normalize_before_add = False
+if use_cos or normalize or metric == "cosine":
+    # 余弦：合并时做 L2 归一化 + IP 检索
+    normalize_before_add = True
 index = faiss.IndexFlatIP(dim)
-all_ids, all_types = [], []
 
-for p in shards:
+all_ids, all_types = [], []
+added = 0
+for p in shard_files:
     vecs, ids, types = pickle.load(open(p, "rb"))
-    if cos:
+    vecs = vecs.astype("float32", copy=False)
+    if normalize_before_add:
         faiss.normalize_L2(vecs)
-    index.add(vecs.astype("float32"))
+    index.add(vecs)
     all_ids.extend(ids); all_types.extend(types)
+    added += vecs.shape[0]
+    print(f"[+] {os.path.basename(p)} -> {vecs.shape}")
 
 os.makedirs(outd, exist_ok=True)
 faiss.write_index(index, os.path.join(outd, "flatip.index"))
 pickle.dump((all_ids, all_types), open(os.path.join(outd, "meta.pkl"), "wb"))
-print(f"[✓] 写出 {outd}/flatip.index 与 meta.pkl（共 {len(all_ids)} 条）")
+print(f"[✓] 写出 {outd}/flatip.index 与 meta.pkl（{added} 向量, dim={dim}）")
 PY
 
 # --- 可选：清理分片
@@ -116,4 +159,5 @@ if [[ "${KEEP_SHARDS}" -eq 0 ]]; then
 fi
 
 echo "[DONE] ${DATASET} -> ${DATA_DIR}"
+
 
