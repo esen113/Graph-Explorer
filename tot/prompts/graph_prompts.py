@@ -16,13 +16,15 @@ from textwrap import dedent
 def escape_braces(txt: str) -> str:
     """把单个 { } 变成 {{ }}，避免 .format() 报错"""
     return txt.replace("{", "{{").replace("}", "}}")
+
 # ---------- util ----------
 
 GRAPH_DEFINITION = {
     'maple': (
         "There are three types of nodes in the graph: paper, author and venue.\n"
         "Paper nodes have features: title, abstract, year and label. Author nodes have features: name. Venue nodes have features: name.\n"
-        "Paper nodes are linked to author nodes, venue nodes, reference nodes and cited_by nodes. Author nodes are linked to paper nodes. Venue nodes are linked to paper nodes."
+        "Papers connect to authors, venues, references and cited_by via edges named 'author', 'venue', 'references', 'cited_by'. "
+        "Authors connect back to papers via 'paper'. Venues connect back to papers via 'paper'."
     ),
     'biomedical': (
         "There are eleven types of nodes in the graph: Anatomy, Biological Process, Cellular Component, Compound, Disease, Gene, Molecular Function, Pathway, Pharmacologic Class, Side Effect, Symptom.\n"
@@ -32,22 +34,27 @@ GRAPH_DEFINITION = {
     'legal': (
         "There are four types of nodes in the graph: opinion, opinion_cluster, docket, and court.\n"
         "Opinion nodes have features: plain_text. Opinion_cluster nodes have features: syllabus, judges, case_name, attorneys. Docket nodes have features: pacer_case_id, case_name. Court nodes have features: full_name, start_date, end_date, citation_string.\n"
-        "Opinion nodes are linked to their reference nodes and cited_by nodes, as well as their opinion_cluster nodes. Opinion_cluster nodes are linked to opinion nodes and docket nodes. Docket nodes are linked to opinion_cluster nodes and court nodes. Court nodes are linked to docket nodes."
+        "Opinions link to references and cited_by via 'references' and 'cited_by', and to their opinion_cluster via 'opinion_cluster'. "
+        "Opinion_clusters link to opinions via 'opinion' and to dockets via 'docket'. Dockets link to courts via 'court'. Courts link back to dockets via 'docket'."
     ),
     'amazon': (
         "There are two types of nodes in the graph: item and brand.\n"
         "Item nodes have features: title, description, price, img, category. Brand nodes have features: name.\n"
-        "Item nodes are linked to their brand nodes, also_viewed_item nodes, buy_after_viewing_item nodes, also_bought_item nodes, bought_together_item nodes. Brand nodes are linked to their item nodes."
+        "Items connect to brands via 'brand', and to related items via 'also_viewed_item', 'buy_after_viewing_item', 'also_bought_item', 'bought_together_item'. "
+        "Brands connect back to their items via 'has_item' (or 'item' in some builds)."
     ),
     'goodreads': (
         "There are four types of nodes in the graph: book, author, publisher, and series.\n"
-        "Book nodes have features: country_code, language_code, is_ebook, title, description, format, num_pages, publication_year, url, popular_shelves, and genres. Author nodes have features: name. Publisher nodes have features: name. Series nodes have features: title and description.\n"
-        "Book nodes are linked to their author nodes, publisher nodes, series nodes and similar_books nodes. Author nodes are linked to their book nodes. Publisher nodes are linked to their book nodes. Series nodes are linked to their book nodes."
+        "Book nodes have features: country_code, language_code, is_ebook, title, description, format, num_pages, publication_year, url, popular_shelves, and genres. "
+        "Author nodes have features: name. Publisher nodes have features: name. Series nodes have features: title and description.\n"
+        "Books connect to authors, publishers, series and similar books via 'author', 'publisher', 'series', 'similar_books'. "
+        "Authors/publishers/series connect back to books via 'book'."
     ),
     'dblp': (
         "There are three types of nodes in the graph: paper, author and venue.\n"
         "Paper nodes have features: title, abstract, keywords, lang, and year. Author nodes have features: name and organization. Venue nodes have features: name.\n"
-        "Paper nodes are linked to their author nodes, venue nodes, reference nodes (the papers this paper cite) and cited_by nodes (other papers which cite this paper). Author nodes are linked to their paper nodes. Venue nodes are linked to their paper nodes."
+        "Papers connect to authors, venues, references and cited_by via edges named 'author', 'venue', 'references', 'cited_by'. "
+        "Authors connect back to papers via 'paper'. Venues connect back to papers via 'paper'."
     ),
 }
 
@@ -61,16 +68,16 @@ At every step write
 
 Currently you can use **Four** graph functions
 
-1. RetrieveNode{{"keyword":"..."}}
+1. RetrieveNode{"keyword":"..."}
    ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
 
-2. Hop{{"src":[ids], "rel":"REL", "k":1, "reverse":false}}
+2. Hop{"src":[ids], "rel":"REL", "k":1, "reverse":false}
      if "reverse":true, it tries the inverse direction
 
-3. NodeFeature{{"id":"...", "attr":"<feature_key>"}}
+3. NodeFeature{"id":"...", "attr":"<feature_key>"}
    ↔ return the value of that feature for the node
 
-4. Finish{{"final answer":"..."}}
+4. Finish{"final answer":"..."}
    ↔ output the answer and stop.
 
 Observation format:
@@ -113,7 +120,7 @@ Observation format:
 
 """))
 
-# ---------------- few‑shot (改成用 Compound_X & 占位ID) ----------------
+# ---------------- few‑shot (biomedical 保持“带谓语”不变；其余数据集改用邻接键 rel) ----------------
 _raw_biomedical = escape_braces(dedent("""
 
 ### Example: look up a feature ###
@@ -151,7 +158,7 @@ Observation: Candidates:
             features=[name:"Rheumatoid Arthritis", node_type:"Disease"]
 
 Thought: Now we have node id of Disease Rheumatoid Arthritis DOID:7148, lets hop via "Compound-treats-Disease" to get all compounds for Rheumatoid Arthritis.
-Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
+Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
 
 Observation:
 Hop results via rel=Compound-treats-Disease (reverse=True):
@@ -173,14 +180,14 @@ Observation: Candidates:
 
 Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. 
 after that I retrive Asthma node id DOID:2841. now we have node id of Disease Asthma DOID:2841.Hop from Asthma via "Compound-treats-Disease" to get all compounds.
-Action: {"name":"Hop","args":{"src":["DOID:7184"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
+Action: {"name":"Hop","args":{"src":["DOID:7184"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
 
 Observation:
 ERROR: duplicate_action: This action was executed before. Please rethink the next step.
 
 Reflection: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis.
 after that I retrive Asthma node id DOID:2841. it seems like when I try to hop from Asthma to compound that treats Asthma I use the node id of Rheumatoid Arthritis DOID:7148. I should fix this problem. 
-Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":True}}
+Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
 
 Observation:
 Hop results via rel=Compound-treats-Disease (reverse=True):
@@ -256,7 +263,7 @@ Action: {"name":"RetrieveNode","args":{"keyword":"KIM KARDASHIAN GOLD by Kim Kar
 
 Observation:
 Candidates:
-[I43210] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
+[I43210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
          features=[name:"KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
 
 Thought: I need the seed item category and its brand. First, read the category feature from the item.
@@ -266,29 +273,29 @@ Observation:
 category: Beauty > Body Lotion
 
 Thought: Now hop from the item to its brand node.
-Action: {"name":"Hop","args":{"src":["I43210"],"rel":"Item-has_brand-Brand","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["I43210"],"rel":"brand","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Item-has_brand-Brand (reverse=False):
+Hop results via rel=brand (reverse=False):
 ✔ from I43210 → 1 hits ['B99876']
 Union:
-[B99876] node_type=Brand relations=[Brand-has_item-Item]
+[B99876] node_type=Brand relations=[has_item]
          features=[name:"Kim Kardashian", node_type:"Brand"]
 
 Thought: Get all items under this brand, then filter by the same category; exclude the seed item.
-Action: {"name":"Hop","args":{"src":["B99876"],"rel":"Brand-has_item-Item","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["B99876"],"rel":"has_item","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Brand-has_item-Item (reverse=False):
+Hop results via rel=has_item (reverse=False):
 ✔ from B99876 → 4 hits ['I43210','I43211','I43212','I43300']
 Union:
-[I43210] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
+[I43210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
          features=[name:"KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
-[I43211] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
+[I43211] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
          features=[name:"KIM KARDASHIAN GOLD Body Lotion 6.8 OZ", node_type:"Item", title, description, price, img, category]
-[I43212] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
+[I43212] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
          features=[name:"KIM KARDASHIAN GOLD Shower Gel 3.4 OZ", node_type:"Item", title, description, price, img, category]
-[I43300] node_type=Item relations=[Item-has_brand-Brand, Item-also_viewed-Item, Item-buy_after_viewing-Item, Item-also_bought-Item, Item-bought_together-Item]
+[I43300] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
          features=[name:"KIM KARDASHIAN Body Lotion 3.4 OZ", node_type:"Item", title, description, price, img, category]
 
 Thought: Check categories of the candidate items to match "Beauty > Body Lotion".
@@ -312,8 +319,32 @@ category: Beauty > Body Lotion
 Thought: The other items under the same brand AND same category (excluding the seed) are I43211 and I43300.
 Action: {"name":"Finish","args":{"final answer":"KIM KARDASHIAN GOLD Body Lotion 6.8 OZ; KIM KARDASHIAN Body Lotion 3.4 OZ"}}
 
-"""))
+### Example: brand of an item (single hop) ###
 
+Question: What is the brand of item Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio?
+
+Thought: Retrieve the item to get its id and relations, then hop to its brand node.
+Action: {"name":"RetrieveNode","args":{"keyword":"Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio"}}
+
+Observation:
+Candidates:
+[I20500] node_type=Item relations=[brand, also_viewed_item, also_bought_item]
+         features=[name:"Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio", node_type:"Item", title, description, price, img, category]
+
+Thought: Hop from the item to its brand via 'brand'.
+Action: {"name":"Hop","args":{"src":["I20500"],"rel":"brand","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=brand (reverse=False):
+✔ from I20500 → 1 hit ['B88001']
+Union:
+[B88001] node_type=Brand relations=[has_item]
+         features=[name:"Epower Mall", node_type:"Brand"]
+
+Thought: The brand name is shown in the observation.
+Action: {"name":"Finish","args":{"final answer":"Epower Mall"}}
+
+"""))
 
 _raw_goodreads = escape_braces(dedent("""
 
@@ -326,74 +357,136 @@ Action: {"name":"RetrieveNode","args":{"keyword":"The Fires of Merlin (The Lost 
 
 Observation:
 Candidates:
-[BK0003] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher, Book-belongs_to-Series, Book-similar_to-Book]
+[BK0003] node_type=Book relations=[author, publisher, series, similar_books]
          features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", country_code, language_code, is_ebook, title, description, format, num_pages, publication_year, url, popular_shelves, genres]
 
 Thought: Hop to the author of the seed book.
-Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"Book-written_by-Author","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"author","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Book-written_by-Author (reverse=False):
+Hop results via rel=author (reverse=False):
 ✔ from BK0003 → 1 hits ['AU0456']
 Union:
-[AU0456] node_type=Author relations=[Author-writes-Book]
+[AU0456] node_type=Author relations=[book]
          features=[name:"T. A. Barron", node_type:"Author"]
 
 Thought: Hop to the publisher of the seed book.
-Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"Book-published_by-Publisher","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"publisher","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Book-published_by-Publisher (reverse=False):
+Hop results via rel=publisher (reverse=False):
 ✔ from BK0003 → 1 hits ['PB0199']
 Union:
-[PB0199] node_type=Publisher relations=[Publisher-publishes-Book]
+[PB0199] node_type=Publisher relations=[book]
          features=[name:"Philomel Books", node_type:"Publisher"]
 
 Thought: Collect all books by this author.
-Action: {"name":"Hop","args":{"src":["AU0456"],"rel":"Author-writes-Book","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["AU0456"],"rel":"book","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Author-writes-Book (reverse=False):
+Hop results via rel=book (reverse=False):
 ✔ from AU0456 → 4 hits ['BK0003','BK0004','BK0005','BK0006']
 Union:
-[BK0003] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0003] node_type=Book relations=[author, publisher]
          features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title, publication_year, url]
-[BK0004] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0004] node_type=Book relations=[author, publisher]
          features=[name:"The Mirror of Merlin", node_type:"Book", title, publication_year, url]
-[BK0005] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0005] node_type=Book relations=[author, publisher]
          features=[name:"The Wings of Merlin", node_type:"Book", title, publication_year, url]
-[BK0006] node_type=Book relations=[Book-written_by-Author]
+[BK0006] node_type=Book relations=[author]
          features=[name:"The Seven Songs of Merlin", node_type:"Book", title, publication_year, url]
 
 Thought: Collect all books from the same publisher.
-Action: {"name":"Hop","args":{"src":["PB0199"],"rel":"Publisher-publishes-Book","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["PB0199"],"rel":"book","k":1,"reverse":false}}
 
 Observation:
-Hop results via rel=Publisher-publishes-Book (reverse=False):
+Hop results via rel=book (reverse=False):
 ✔ from PB0199 → 5 hits ['BK0003','BK0004','BK0005','BK0006','BK0100']
 Union:
-[BK0003] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0003] node_type=Book relations=[author, publisher]
          features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title]
-[BK0004] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0004] node_type=Book relations=[author, publisher]
          features=[name:"The Mirror of Merlin", node_type:"Book", title]
-[BK0005] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0005] node_type=Book relations=[author, publisher]
          features=[name:"The Wings of Merlin", node_type:"Book", title]
-[BK0006] node_type=Book relations=[Book-written_by-Author, Book-published_by-Publisher]
+[BK0006] node_type=Book relations=[author, publisher]
          features=[name:"The Seven Songs of Merlin", node_type:"Book", title]
-[BK0100] node_type=Book relations=[Book-published_by-Publisher]
+[BK0100] node_type=Book relations=[publisher]
          features=[name:"Random Anthology Title", node_type:"Book", title]
 
 Thought: Intersect the author-books with the publisher-books and exclude the seed BK0003 → BK0004, BK0005, BK0006.
 Action: {"name":"Finish","args":{"final answer":"The Mirror of Merlin; The Wings of Merlin; The Seven Songs of Merlin"}}
 
+### Example: who penned a given book (single hop) ###
+
+Question: Do you know who penned the book Sea Monsters and Other Delicacies (An Awfully Beastly Business, #2)?
+
+Thought: Retrieve the book, then hop to its authors via 'author'.
+Action: {"name":"RetrieveNode","args":{"keyword":"Sea Monsters and Other Delicacies (An Awfully Beastly Business, #2)"}}
+
+Observation:
+Candidates:
+[BK12002] node_type=Book relations=[author, publisher, series, similar_books]
+         features=[name:"Sea Monsters and Other Delicacies (An Awfully Beastly Business, #2)", node_type:"Book", title, publication_year, url]
+
+Thought: Hop from the book to its author(s).
+Action: {"name":"Hop","args":{"src":["BK12002"],"rel":"author","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=author (reverse=False):
+✔ from BK12002 → 3 hits ['AU30011','AU30012','AU30013']
+Union:
+[AU30011] node_type=Author relations=[book]
+         features=[name:"David Sinden", node_type:"Author"]
+[AU30012] node_type=Author relations=[book]
+         features=[name:"Matthew Morgan", node_type:"Author"]
+[AU30013] node_type=Author relations=[book]
+         features=[name:"Guy Macdonald", node_type:"Author"]
+
+Thought: The authors' names are shown in the observation.
+Action: {"name":"Finish","args":{"final answer":"David Sinden; Matthew Morgan; Guy Macdonald"}}
+
 """))
 
-# ---------- 占位数据集 ----------
 _raw_maple     = "Question: (placeholder)…"
 
 _raw_legal     = "Question: (placeholder)…"
 
-_raw_dblp      = "Question: (placeholder)…"
+# ---- DBLP：邻接键 rel（author/venue/references/cited_by） ----
+_raw_dblp = escape_braces(dedent("""
+
+### Example: list authors of a paper (single hop) ###
+
+Question: Could you tell me the authors of the paper "Robust assembly line balancing with heterogeneous workers?"
+
+Thought: Retrieve the paper by its title, then hop to its authors via 'author'.
+Action: {"name":"RetrieveNode","args":{"keyword":"Robust assembly line balancing with heterogeneous workers"}}
+
+Observation:
+Candidates:
+[P900099] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"Robust assembly line balancing with heterogeneous workers", node_type:"Paper", abstract, keywords, lang, year]
+
+Thought: Hop from the paper to its author nodes.
+Action: {"name":"Hop","args":{"src":["P900099"],"rel":"author","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=author (reverse=False):
+✔ from P900099 → 4 hits ['AU91001','AU91002','AU91003','AU91004']
+Union:
+[AU91001] node_type=Author relations=[paper]
+         features=[name:"Jean-François Cordeau", node_type:"Author", organization]
+[AU91002] node_type=Author relations=[paper]
+         features=[name:"Gilbert Laporte", node_type:"Author", organization]
+[AU91003] node_type=Author relations=[paper]
+         features=[name:"Mayron César O. Moreira", node_type:"Author", organization]
+[AU91004] node_type=Author relations=[paper]
+         features=[name:"Alysson M. Costa", node_type:"Author", organization]
+
+Thought: The observation shows the four authors.
+Action: {"name":"Finish","args":{"final answer":"Jean-François Cordeau; Gilbert Laporte; Mayron César O. Moreira; Alysson M. Costa"}}
+
+"""))
 
 EXAMPLES = {
     "biomedical": _raw_biomedical,
@@ -426,4 +519,5 @@ graph_agent_prompt_zeroshot = ChatPromptTemplate.from_messages(
                     "{scratchpad}")
     ]
 )
+
 
