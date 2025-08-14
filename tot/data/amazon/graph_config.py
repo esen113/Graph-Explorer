@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Graph configuration for the amazon dataset."""
+"""Graph configuration for the amazon dataset.
+
+新增：
+- TRIPLE_CONSTRAINTS: (src_type, rel, dst_type)
+- RELATION_ALIASES: 补齐“also viewed / also bought / bought together / under brand/category”等同义表达
+"""
 
 # ---- (可选) few-shot：把自然语言关系短语映射到图里可用的关系名 ----
 RELATION_FEWSHOTS = """
@@ -36,7 +41,6 @@ NODE_TYPES = [
 NODETYPE_KEYWORDS = {t.lower() for t in NODE_TYPES}
 
 # ---- 允许的关系（名字必须与 graph.json 的 neighbors 键一致！）----
-# 这决定了 Hop 时哪些关系名是“合法”的，避免出现 rel_unknown。
 TYPE_CONSTRAINTS = {
     # Item可以沿这些边出去
     "Item": {
@@ -58,6 +62,26 @@ TYPE_CONSTRAINTS = {
         "has_item",
     },
 }
+
+# ---- 新增：显式 (src_type, rel, dst_type) 三元组 ----
+TRIPLE_CONSTRAINTS = [
+    ("Item", "brand", "Brand"),
+
+    ("Item", "also_viewed_item", "Item"),
+    ("Item", "buy_after_viewing_item", "Item"),
+    ("Item", "also_bought_item", "Item"),
+    ("Item", "bought_together_item", "Item"),
+
+    # 兼容短名（不同构建版本）
+    ("Item", "also_viewed", "Item"),
+    ("Item", "buy_after_viewing", "Item"),
+    ("Item", "also_bought", "Item"),
+    ("Item", "bought_together", "Item"),
+
+    # Brand -> Item（若图里存在这些邻接键）
+    ("Brand", "item", "Item"),
+    ("Brand", "has_item", "Item"),
+]
 
 # ----（可选）方向合法性：声明“正向”的(src_type, dst_type)，以支持 reverse 检查 ----
 # 注意：键仍然必须是 neighbors 的实际关系名；这里我们同时覆盖了可能的别名。
@@ -123,3 +147,36 @@ ALIAS = {
     "name of the item": "title",
 }
 
+# 新增：自然语言关系同义词到图里关系键/伪类型的映射
+# 说明：Category 属于伪类型，借助 FEATURE_EDGE_MAP 在运行期改写为 NodeFeature。
+RELATION_ALIASES = {
+    # Brand / 品牌
+    "same brand": "brand",
+    "by brand": "brand",
+    "from brand": "brand",
+    "under brand": "brand",
+    "brand": "brand",
+    "maker": "brand",
+    "manufacturer": "brand",
+
+    # 协同行为关系
+    "also viewed": "also_viewed_item",
+    "people also viewed": "also_viewed_item",
+    "customers also viewed": "also_viewed_item",
+
+    "also bought": "also_bought_item",
+    "customers also bought": "also_bought_item",
+
+    "frequently bought together": "bought_together_item",
+    "bought together": "bought_together_item",
+
+    "buy after viewing": "buy_after_viewing_item",
+    "after viewing": "buy_after_viewing_item",
+
+    # Category / 类目（伪类型触发词）
+    "same category": "Category",
+    "under category": "Category",
+    "in category": "Category",
+    "in the same category": "Category",
+    "category": "Category",
+}
