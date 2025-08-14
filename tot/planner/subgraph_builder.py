@@ -64,18 +64,61 @@ def _abbr(tp: str) -> str:
     return (parts[0][:3] if len(parts) == 1 else "".join(p[0] for p in parts)).lower()
 
 
-def _build_legal_pairs(type_constraints) -> Set[Tuple[str, str]]:
-    """Induce an undirected set of legal type-pairs from TYPE_CONSTRAINTS (predicate-agnostic)."""
-    legal_pairs: Set[Tuple[str, str]] = set()
-    for _, triples in (type_constraints or {}).items():
-        for triple in triples:  # e.g. "Compound-treats-Disease"
+def _build_legal_pairs_from_cfg(graph_cfg) -> Set[Tuple[str, str]]:
+    """
+    Build undirected legal type-pairs from graph_cfg, with these fallbacks:
+      1) TRIPLE_CONSTRAINTS: list/tuple of (src, rel, dst) 或 dict {"src":..,"rel":..,"dst":..}
+      2) TYPE_CONSTRAINTS: 值里是 *三段字符串* 如 'Book-author-Author'
+      3) TYPE_CONSTRAINTS + REVERSE_MAP: 值里是 *关系名*，从 REVERSE_MAP[rel]=(src,dst) 推
+    """
+    pairs: Set[Tuple[str, str]] = set()
+
+    # (1) 显式三元组（优先）
+    triples = getattr(graph_cfg, "TRIPLE_CONSTRAINTS", None)
+    if triples:
+        for tri in triples:
             try:
-                a, _, b = triple.split("-", 2)
-                legal_pairs.add((a, b))
-                legal_pairs.add((b, a))
+                if isinstance(tri, dict):
+                    s, t = tri.get("src"), tri.get("dst")
+                else:
+                    s, _r, t = (list(tri) if not isinstance(tri, (list, tuple)) else tri)
+                if s and t:
+                    pairs.add((s, t)); pairs.add((t, s))
             except Exception:
-                logger.warning("[subgraph_builder] Malformed constraint triple: %r", triple)
-    return legal_pairs
+                logger.warning("[subgraph_builder] Bad TRIPLE_CONSTRAINTS entry: %r", tri)
+        if pairs:
+            return pairs
+
+    # (2) 旧格式：TYPE_CONSTRAINTS 中是 "Src-Rel-Dst" 字符串
+    type_constraints = getattr(graph_cfg, "TYPE_CONSTRAINTS", {}) or {}
+    any_ok = False
+    for _src, rel_set in type_constraints.items():
+        for rel in rel_set or []:
+            if isinstance(rel, str) and "-" in rel:
+                try:
+                    a, _mid, b = rel.split("-", 2)
+                    pairs.add((a, b)); pairs.add((b, a))
+                    any_ok = True
+                except Exception:
+                    logger.warning("[subgraph_builder] Malformed constraint triple: %r", rel)
+    if any_ok:
+        return pairs
+
+    # (3) 新格式：类型→关系名集合 + REVERSE_MAP 提供 (src,dst)
+    rev = getattr(graph_cfg, "REVERSE_MAP", {}) or {}
+    if type_constraints and rev:
+        for _src, rel_set in type_constraints.items():
+            for rel in rel_set or []:
+                sd = rev.get(rel)
+                if isinstance(sd, (list, tuple)) and len(sd) == 2:
+                    a, b = sd
+                    pairs.add((a, b)); pairs.add((b, a))
+        if pairs:
+            return pairs
+
+    logger.warning("[subgraph_builder] No legal type-pairs induced from graph_cfg; "
+                   "all edges will be dropped. Provide TRIPLE_CONSTRAINTS or compatible TYPE_CONSTRAINTS.")
+    return pairs
 
 
 def _canon_token(x):
@@ -116,14 +159,15 @@ def build_subgraph(relations: List[List[str]],
 
     # -- load config facets (module or dict-like) --------------------------------
     node_types = getattr(graph_cfg, "NODE_TYPES", [])
-    type_constraints = getattr(graph_cfg, "TYPE_CONSTRAINTS", {})
     # allow NODETYPE_KEYWORDS to be absent; derive from NODE_TYPES if needed
     node_kw = getattr(graph_cfg, "NODETYPE_KEYWORDS", {t.lower() for t in node_types})
     # lower -> canonical type name
     canon_by_lower = {t.lower(): t for t in node_types}
 
     # Precompute legal undirected pairs, predicate-agnostic
-    legal_pairs = _build_legal_pairs(type_constraints)
+    legal_pairs = _build_legal_pairs_from_cfg(graph_cfg)
+    logger.info("[subgraph_builder] legal_pairs=%d sample=%s",
+                len(legal_pairs), list(sorted(legal_pairs))[:8])
 
     # 1) collect raw tokens (subjects & objects only; caller should have flattened list objects)
     tokens: Set[str] = {w for s, _, o in relations for w in (s, o)}
@@ -172,10 +216,38 @@ def build_subgraph(relations: List[List[str]],
         except Exception:
             return None
 
-    # Normalize resolver output; fallback to ["Unknown"] if empty/missing
+    def _normalize_types(val) -> List[str]:
+        out: List[str] = []
+        if not val:
+            return out
+        if isinstance(val, list):
+            for r in val:
+                if isinstance(r, str):
+                    out.append(r)
+                elif isinstance(r, dict):
+                    if "type" in r and isinstance(r["type"], str):
+                        out.append(r["type"])
+                    elif "candidate_types" in r and isinstance(r["candidate_types"], (list, tuple)):
+                        out.extend([t for t in r["candidate_types"] if isinstance(t, str)])
+                    elif "types" in r and isinstance(r["types"], (list, tuple)):
+                        out.extend([t for t in r["types"] if isinstance(t, str)])
+        elif isinstance(val, dict):
+            if "types" in val and isinstance(val["types"], (list, tuple)):
+                out.extend([t for t in val["types"] if isinstance(t, str)])
+            if "candidate_types" in val and isinstance(val["candidate_types"], (list, tuple)):
+                out.extend([t for t in val["candidate_types"] if isinstance(t, str)])
+        seen = set(); res = []
+        for t in out:
+            key = t.lower()
+            if key in seen:
+                continue
+            seen.add(key); res.append(t)
+        return res
+
     ent2types_all: Dict[str, List[str]] = {}
     for tok in entity_tokens:
-        cands = ent_meta.get(tok) or ["Unknown"]
+        raw = ent_meta.get(tok)
+        cands = _normalize_types(raw) or ["Unknown"]
         # keep canonical casing when possible
         ent2types_all[tok] = [canon_by_lower.get(t.lower(), t) for t in cands]
 
