@@ -1,4 +1,11 @@
-"""Graph configuration for the dblp dataset."""
+# -*- coding: utf-8 -*-
+"""Graph configuration for the dblp dataset.
+
+新增：
+- TRIPLE_CONSTRAINTS: (src_type, rel, dst_type)
+- RELATION_ALIASES: “written/authored/penned by / published in / cites / cited by …” 等
+"""
+
 RELATION_FEWSHOTS = """
 Example 1 >>
 Query: Which compound can treat both psoriasis and rheumatoid arthritis?
@@ -54,6 +61,16 @@ TYPE_CONSTRAINTS = {
     },
 }
 
+# 新增：显式 (src_type, rel, dst_type) 三元组
+TRIPLE_CONSTRAINTS = [
+    ("Paper",  "Paper-written_by-Author", "Author"),
+    ("Paper",  "Paper-published_in-Venue","Venue"),
+    ("Paper",  "Paper-references-Paper",  "Paper"),
+    ("Paper",  "Paper-cited_by-Paper",    "Paper"),
+    ("Author", "Author-writes-Paper",     "Paper"),
+    ("Venue",  "Venue-publishes-Paper",   "Paper"),
+]
+
 REVERSE_MAP = {
     "Paper-written_by-Author": ("Paper", "Author"),
     "Paper-published_in-Venue": ("Paper", "Venue"),
@@ -64,17 +81,9 @@ REVERSE_MAP = {
 }
 
 # ---------------------- (NEW) feature-as-pseudo-node -------------------------
-# Expose pseudo node types to upstream components; runtime planner rewrites them
-# into NodeFeature accesses.
 FEATURE_NODE_TYPES = {"Abstract", "Keywords", "Lang", "Year", "Organization"}
-
-# Allow keyword classification to match these pseudo node types
 NODETYPE_KEYWORDS |= {t.lower() for t in FEATURE_NODE_TYPES}
 
-# Declare virtual edges from real types to pseudo types and annotate the
-# underlying attribute name. The planner uses this to rewrite hops into
-# NodeFeature operations. There is no need to include these edges in
-# TYPE_CONSTRAINTS or REVERSE_MAP; they are only recognized during planning.
 FEATURE_EDGE_MAP = {
     ("Paper", "Abstract"): {"rel": "Paper-has_abstract-Abstract", "attr": "abstract"},
     ("Paper", "Keywords"): {"rel": "Paper-has_keywords-Keywords", "attr": "keywords"},
@@ -83,8 +92,6 @@ FEATURE_EDGE_MAP = {
     ("Author", "Organization"): {"rel": "Author-has_organization-Organization", "attr": "organization"},
 }
 
-# (Optional) reverse lookup: which real type a pseudo type belongs to and the
-# attribute key. Useful for debugging or prompting.
 FEATURE_OF = {
     "Abstract": {"base": "Paper", "attr": "abstract"},
     "Keywords": {"base": "Paper", "attr": "keywords"},
@@ -93,8 +100,6 @@ FEATURE_OF = {
     "Organization": {"base": "Author", "attr": "organization"},
 }
 
-# (Optional) simple aliases. If keyword extraction already normalizes, this can
-# be empty.
 ALIAS = {
     "abstracts": "abstract",
     "keyword": "keywords",
@@ -104,5 +109,29 @@ ALIAS = {
     "titles": "title",
     "org": "organization",
     "affiliation": "organization",
+}
+
+# 新增：自然语言关系触发词到真实关系名
+RELATION_ALIASES = {
+    # 作者
+    "written by": "Paper-written_by-Author",
+    "authored by": "Paper-written_by-Author",
+    "penned by": "Paper-written_by-Author",
+
+    # 发表场所
+    "published in": "Paper-published_in-Venue",
+    "presented at": "Paper-published_in-Venue",
+    "appeared in": "Paper-published_in-Venue",
+
+    # 引用关系
+    "references": "Paper-references-Paper",
+    "cites": "Paper-references-Paper",
+
+    # 被引用
+    "cited by": "Paper-cited_by-Paper",
+
+    # 反向（如有需要用于 NL 到反向关系）
+    "writes": "Author-writes-Paper",
+    "publishes": "Venue-publishes-Paper",
 }
 
