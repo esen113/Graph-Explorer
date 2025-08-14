@@ -83,18 +83,50 @@ class Retriever:
         graph: Dict,
         embed_model_name: str = "sentence-transformers/all-mpnet-base-v2",
         faiss_gpu: bool = False,
-        metric: str = "ip",           # "ip" 或 "cosine"
+        metric: str = "ip",  # "ip" 或 "cosine"
+        node_text_keys: Dict[str, list] | None = None,
+        cache: bool | None = None,
     ):
-        assert os.path.isdir(index_dir), f"index_dir 不存在: {index_dir}"
         self.graph = graph
         self.metric = metric.lower().strip()
         assert self.metric in {"ip", "cosine"}, "metric 只能是 ip 或 cosine"
+        self.doc_lookup = []
+        self.doc_type = []
+        self.embeds = []
+
+        # Fallback: if index_dir is not a directory, build embeddings from graph directly
+        if not os.path.isdir(index_dir):
+            norm = self.metric == "cosine"
+            self.query_model = sentence_transformers.SentenceTransformer(
+                embed_model_name
+            )
+            if torch.cuda.is_available():
+                self.query_model = self.query_model.to(torch.device("cuda"))
+            for gkey, nodes in graph.items():
+                t = gkey
+                for suf in ("_nodes", "_node", " nodes", " node"):
+                    if t.endswith(suf):
+                        t = t[: -len(suf)]
+                if len(t) > 1 and t.endswith("s"):
+                    t = t[:-1]
+                keys = (node_text_keys or {}).get(t, [])
+                for nid, info in nodes.items():
+                    text = " ".join(str(info.get(k, "")) for k in keys)
+                    vec = self.query_model.encode(
+                        text,
+                        normalize_embeddings=norm,
+                    )
+                    self.embeds.append(vec)
+                    self.doc_lookup.append(str(nid))
+                    self.doc_type.append(t)
+            self.index = None
+            return
 
         # 1) 载入 FAISS 索引 + 元信息
         index_path = os.path.join(index_dir, "flatip.index")
-        meta_path  = os.path.join(index_dir, "meta.pkl")
+        meta_path = os.path.join(index_dir, "meta.pkl")
         assert os.path.isfile(index_path), f"缺少 {index_path}"
-        assert os.path.isfile(meta_path),  f"缺少 {meta_path}"
+        assert os.path.isfile(meta_path), f"缺少 {meta_path}"
 
         logger.info("Loading FAISS index from %s", index_path)
         self.index = faiss.read_index(index_path)
@@ -122,9 +154,13 @@ class Retriever:
         vec = self.query_model.encode(
             [text],
             convert_to_numpy=True,
-            normalize_embeddings=norm,   # 只有在 cosine 模式下归一化查询
+            normalize_embeddings=norm,  # 只有在 cosine 模式下归一化查询
             show_progress_bar=False,
-        ).astype("float32")
+        )
+        try:
+            vec = vec.astype("float32")
+        except AttributeError:
+            pass
         return vec  # shape (1, dim)
 
     def _idx_to_node(self, idx: int):
@@ -152,11 +188,23 @@ class Retriever:
         if not q:
             return None, None
         qv = self._embed_query(q)
+        if self.index is None:
+            scores = []
+            for emb in self.embeds:
+                scores.append(sum(qv[0][i] * emb[i] for i in range(len(emb))))
+            if not scores:
+                return None, None
+            idx = max(range(len(scores)), key=lambda i: scores[i])
+            node = {
+                "id": self.doc_lookup[idx],
+                "type": self.doc_type[idx],
+            }
+            return float(scores[idx]), node
         D, I = self.index.search(qv, top_k)
         if D.size == 0 or int(I[0][0]) < 0:
             return None, None
         score = float(D[0][0])
-        node  = self._idx_to_node(int(I[0][0]))
+        node = self._idx_to_node(int(I[0][0]))
         return score, node
 
     def search_many_score(self, query_text: str, k: int = 4):
@@ -164,6 +212,19 @@ class Retriever:
         if not q:
             return []
         qv = self._embed_query(q)
+        if self.index is None:
+            scores = []
+            for emb in self.embeds:
+                scores.append(sum(qv[0][i] * emb[i] for i in range(len(emb))))
+            idxs = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:k]
+            out = []
+            for idx in idxs:
+                node = {
+                    "id": self.doc_lookup[idx],
+                    "type": self.doc_type[idx],
+                }
+                out.append((float(scores[idx]), node))
+            return out
         D, I = self.index.search(qv, k)
         out = []
         for s, idx in zip(D[0], I[0]):

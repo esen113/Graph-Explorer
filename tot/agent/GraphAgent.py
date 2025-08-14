@@ -99,6 +99,19 @@ def _norm(s: Any) -> str:
     return s
 
 
+def _norm_type(s):
+    """Normalize node_type keys similar to graph_funcs._normalize_type_key."""
+    if s is None:
+        return ""
+    s = str(s).strip().lower()
+    for suf in ("_nodes", "_node", " nodes", " node"):
+        if s.endswith(suf):
+            s = s[: -len(suf)]
+    if len(s) > 1 and s.endswith("s"):
+        s = s[:-1]
+    return s
+
+
 def EM(a: str, b: str) -> bool:
     """Exact Match(忽略大小写和多余空格)"""
     return _norm(a) == _norm(b)
@@ -238,6 +251,7 @@ class GraphAgent:
 
         # 加载数据集特定的图配置
         cfg_path = os.path.join(args.path, "graph_config.py")
+        cfg = None
         if os.path.isfile(cfg_path):
             spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
             cfg = importlib.util.module_from_spec(spec)
@@ -260,6 +274,16 @@ class GraphAgent:
             from tot.planner.type_classifier import set_node_types
             set_node_types([])
 
+        # —— 把配置喂给 gfunc，并在拿到 reverse_map 后再做一次全图类型对齐 —— #
+        if hasattr(self, "gfunc"):
+            if hasattr(self.gfunc, "set_type_vocabulary"):
+                self.gfunc.set_type_vocabulary(set(getattr(cfg, "NODE_TYPES", [])))
+            if hasattr(self.gfunc, "set_reverse_map"):
+                self.gfunc.set_reverse_map(self.reverse_map)
+            # 可选：若需要最稳输出，这里再跑一遍全量注入，确保晚到信息也生效
+            if hasattr(self.gfunc, "autofill_node_types"):
+                self.gfunc.autofill_node_types()
+
         # -------- NEW ★ build a global whitelist of relations --------
         self.allowed_relations: Set[str] = set()
         # (a) 正向约束表里的每条关系
@@ -267,6 +291,10 @@ class GraphAgent:
             self.allowed_relations.update(rel_set)
         # (b) reverse_map 的所有键（本身也是关系名）
         self.allowed_relations.update(self.reverse_map.keys())
+        # (c) 图中实际出现的关系枚举
+        gfunc_obj = getattr(self, "gfunc", None)
+        if gfunc_obj is not None:
+            self.allowed_relations.update(getattr(gfunc_obj, "rel_types", []))
         #  (如有其它方式存储罕见关系，可在此补充遍历 self.graph)
         # -----------------------------------------------------------------
 
@@ -733,8 +761,13 @@ class GraphAgent:
         # 2) node-type / 方向检查
         if rel not in self.undirected_relations:
             if not is_reverse:
-                allow = self.type_constraints.get(node_type, set())
-                if rel not in allow:
+                allow = self.type_constraints.get(node_type)
+                if allow is None:
+                    for k, v in self.type_constraints.items():
+                        if _norm_type(k) == _norm_type(node_type):
+                            allow = v
+                            break
+                if not allow or rel not in allow:
                     return (False, "invalid_node_type")
             else:
                 if not self._validate_hop_reverse(node_type, rel):
@@ -755,6 +788,11 @@ class GraphAgent:
             return (False, "id_not_retrieved")
 
         node_type = self.g_evidence.get(node_id, {}).get("type", "")
+        if not node_type:
+            try:
+                node_type = self.gfunc.get_type(node_id) or ""
+            except Exception:
+                node_type = ""
         ok, reason = self._check_hop_direction(node_type, rel, rev, node_id, st)
         if ok:
             return (True, "")
@@ -966,16 +1004,20 @@ class GraphAgent:
             newly_added_ids = []
             for score, node in pairs:
                 nid = node.get("id")
-                ntype = node.get("type")
+                ntype = node.get("type") or ""
                 if nid not in st["retrieved"]:
                     newly_added_ids.append(nid)
                 st["retrieved"][nid] = True
                 ndata = self.gfunc.graph_index.get(nid, {})
                 feats = ndata.get("features", {})
+                try:
+                    ntype_final = self.gfunc.get_type(nid) or ntype
+                except Exception:
+                    ntype_final = ntype
                 if nid not in self.g_evidence:
                     self.g_evidence[nid] = {
                         "keyword": kw,
-                        "type": ntype,
+                        "type": ntype_final,
                         "name": feats.get("name", ""),
                     }
                 r_ = self.gfunc.list_relations(nid)
@@ -985,7 +1027,7 @@ class GraphAgent:
                 node_obj = Node(
                     id=nid,
                     name=feats.get("name", ""),
-                    node_type=ntype,
+                    node_type=ntype_final,
                     relations=r_,
                     features=f_,
                 )
@@ -1080,19 +1122,21 @@ class GraphAgent:
                     ndata = self.gfunc.graph_index.get(d, {})
                     feats = ndata.get("features", {})
                     if d not in self.g_evidence:
+                        try:
+                            node_t = self.gfunc.get_type(d)
+                        except Exception:
+                            node_t = feats.get("node_type", "")
                         self.g_evidence[d] = {
                             "via": (nid, rel),
                             "name": feats.get("name", ""),
-                            "type": feats.get("node_type", ""),
+                            "type": node_t,
                         }
                     r_ = self.gfunc.list_relations(d)
                     f_ = self.gfunc.list_features(d)
                     node = Node(
                         id=d,
                         name=feats.get("name", ""),
-                        node_type=self.g_evidence[d].get(
-                            "type", feats.get("node_type", "")
-                        ),
+                        node_type=self.g_evidence[d].get("type", ""),
                         relations=r_,
                         features=f_,
                     )
