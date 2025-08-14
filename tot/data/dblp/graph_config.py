@@ -100,38 +100,5 @@ FEATURE_OF = {
     "Organization": {"base": "Author", "attr": "organization"},
 }
 
-ALIAS = {
-    "abstracts": "abstract",
-    "keyword": "keywords",
-    "language": "lang",
-    "languages": "lang",
-    "years": "year",
-    "titles": "title",
-    "org": "organization",
-    "affiliation": "organization",
-}
 
-# 新增：自然语言关系触发词到真实关系名
-RELATION_ALIASES = {
-    # 作者
-    "written by": "Paper-written_by-Author",
-    "authored by": "Paper-written_by-Author",
-    "penned by": "Paper-written_by-Author",
-
-    # 发表场所
-    "published in": "Paper-published_in-Venue",
-    "presented at": "Paper-published_in-Venue",
-    "appeared in": "Paper-published_in-Venue",
-
-    # 引用关系
-    "references": "Paper-references-Paper",
-    "cites": "Paper-references-Paper",
-
-    # 被引用
-    "cited by": "Paper-cited_by-Paper",
-
-    # 反向（如有需要用于 NL 到反向关系）
-    "writes": "Author-writes-Paper",
-    "publishes": "Venue-publishes-Paper",
-}
 
