@@ -5,6 +5,7 @@
 1) 关系名与 graph.json 中的邻接键严格对齐：author / publisher / series / similar_books
 2) 节点类型与图中 features['node_type'] 一致：book / author / publisher / series（全小写）
 3) 可选：暴露 feature-as-pseudo-node，便于 Planner 把“书的页数/体裁”等改写为 NodeFeature 读取
+4) 新增：TRIPLE_CONSTRAINTS 显式三元组 (src_type, rel, dst_type)，与原有结构并存
 """
 
 # --------------------------- (Optional) few-shots ----------------------------
@@ -52,6 +53,15 @@ TYPE_CONSTRAINTS = {
     "publisher": {"book"},
     "series": {"book"},
 }
+
+# 新增：显式 (src_type, rel, dst_type) 三元组，供 Planner/Builder 严格校验
+# 注意：rel 必须是 neighbors 中可用的关系键；reverse 方向由 REVERSE_MAP 决定
+TRIPLE_CONSTRAINTS = [
+    ("book", "author", "author"),
+    ("book", "publisher", "publisher"),
+    ("book", "series", "series"),
+    ("book", "similar_books", "book"),
+]
 
 # （可选）如果你想在“反向 hop 合法性”上更严格一些，可以填上正向的 (src_type, dst_type)
 # GraphAgent 会用它来判断 reverse 是否有效；allowed_relations 本身仍是无向的。
@@ -127,11 +137,36 @@ ALIAS = {
     "titles": "title",
 }
 
-# （可选）自然语言触发词到真实关系名的映射，供上游 Planner 使用
+# 自然语言触发词到真实关系名的映射（补齐常见同义词）
 RELATION_ALIASES = {
-    "by": "author",          # books by the same author  → author
-    "from": "publisher",     # books from the same publisher → publisher
-    "in": "series",          # books in the same series → series
+    # 作者
+    "by": "author",
+    "written by": "author",
+    "authored by": "author",
+    "penned by": "author",
+
+    # 出版社
+    "from": "publisher",
+    "published by": "publisher",
+    "issued by": "publisher",
+    "imprint": "publisher",
+    "press": "publisher",
+    "publishing house": "publisher",
+
+    # 丛书 / 系列
+    "in": "series",
+    "in the same series": "series",
+    "in series": "series",
+    "part of": "series",
+    "belongs to": "series",
+    "installment of": "series",
+    "volume in": "series",
+
+    # 相似图书
     "similar to": "similar_books",
     "similar": "similar_books",
+    "like": "similar_books",
+    "like this book": "similar_books",
+    "related books": "similar_books",
 }
+
