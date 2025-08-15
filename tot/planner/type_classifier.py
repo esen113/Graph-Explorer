@@ -76,7 +76,7 @@ except Exception:  # pragma: no cover
 
 # ---- similarity-based type classifier (global model) ---------------------
 _SIM_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
-_SIM_THRESHOLD = 0.7  # >= 判为 type
+_SIM_THRESHOLD = 0.65  # >= 判为 type
 
 
 @lru_cache(maxsize=1)
