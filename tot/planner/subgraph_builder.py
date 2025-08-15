@@ -246,7 +246,10 @@ def build_subgraph(relations: List[List[str]],
                 len(legal_pairs), list(sorted(legal_pairs))[:8])
 
     # 1) collect raw tokens (subjects & objects only; caller should have flattened list objects)
-    tokens: Set[str] = {w for s, _, o in relations for w in (s, o)}
+    tokens: Set[str] = {
+        w for s, _, o in relations for w in (s, o)
+        if isinstance(w, str) and w and w.strip()
+    }
 
     # 2) split into type tokens vs entity tokens (robust)
     #    (A) classifier reports canonical type names present
