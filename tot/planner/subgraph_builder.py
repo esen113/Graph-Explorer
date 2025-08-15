@@ -90,38 +90,43 @@ def _build_legal_pairs_from_cfg(graph_cfg) -> Set[Tuple[str, str]]:
                     pairs.add((s, t)); pairs.add((t, s))
             except Exception:
                 logger.warning("[subgraph_builder] Bad TRIPLE_CONSTRAINTS entry: %r", tri)
-        if pairs:
-            return pairs
+
+    # Prepare TYPE_CONSTRAINTS for subsequent fallbacks
+    type_constraints = getattr(graph_cfg, "TYPE_CONSTRAINTS", {}) or {}
 
     # (2) 旧格式：TYPE_CONSTRAINTS 中是 "Src-Rel-Dst" 字符串
-    type_constraints = getattr(graph_cfg, "TYPE_CONSTRAINTS", {}) or {}
-    any_ok = False
-    for _src, rel_set in type_constraints.items():
-        for rel in rel_set or []:
-            if isinstance(rel, str) and "-" in rel:
-                try:
-                    a, _mid, b = rel.split("-", 2)
-                    pairs.add((a, b)); pairs.add((b, a))
-                    any_ok = True
-                except Exception:
-                    logger.warning("[subgraph_builder] Malformed constraint triple: %r", rel)
-    if any_ok:
-        return pairs
-
-    # (3) 新格式：类型→关系名集合 + REVERSE_MAP 提供 (src,dst)
-    rev = getattr(graph_cfg, "REVERSE_MAP", {}) or {}
-    if type_constraints and rev:
+    if not pairs:
         for _src, rel_set in type_constraints.items():
             for rel in rel_set or []:
-                sd = rev.get(rel)
-                if isinstance(sd, (list, tuple)) and len(sd) == 2:
-                    a, b = sd
-                    pairs.add((a, b)); pairs.add((b, a))
-        if pairs:
-            return pairs
+                if isinstance(rel, str) and "-" in rel:
+                    try:
+                        a, _mid, b = rel.split("-", 2)
+                        pairs.add((a, b)); pairs.add((b, a))
+                    except Exception:
+                        logger.warning("[subgraph_builder] Malformed constraint triple: %r", rel)
 
-    logger.warning("[subgraph_builder] No legal type-pairs induced from graph_cfg; "
-                   "all edges will be dropped. Provide TRIPLE_CONSTRAINTS or compatible TYPE_CONSTRAINTS.")
+    # (3) 新格式：类型→关系名集合 + REVERSE_MAP 提供 (src,dst)
+    if not pairs:
+        rev = getattr(graph_cfg, "REVERSE_MAP", {}) or {}
+        if type_constraints and rev:
+            for _src, rel_set in type_constraints.items():
+                for rel in rel_set or []:
+                    sd = rev.get(rel)
+                    if isinstance(sd, (list, tuple)) and len(sd) == 2:
+                        a, b = sd
+                        pairs.add((a, b)); pairs.add((b, a))
+
+    # (4) 把特征边也视为合法类型对（忽略方向、忽略谓词）
+    fmap = getattr(graph_cfg, "FEATURE_EDGE_MAP", {}) or {}
+    for (owner_t, feat_t), _info in fmap.items():
+        if owner_t and feat_t:
+            pairs.add((owner_t, feat_t))
+            pairs.add((feat_t, owner_t))
+
+    if not pairs:
+        logger.warning("[subgraph_builder] No legal type-pairs induced from graph_cfg; "
+                       "all edges will be dropped. Provide TRIPLE_CONSTRAINTS or compatible TYPE_CONSTRAINTS.")
+
     return pairs
 
 
@@ -163,6 +168,8 @@ def _normalize_type_token(
     invariant = getattr(graph_cfg, "INVARIANT_PLURALS", {"series"}) or {"series"}
 
     low = tok.lower().strip()
+    # NEW: 兼容 'num_pages'、'publication-year' 等写法
+    low = re.sub(r"[_\-\u2011\u2013\u2014]+", " ", low)
     low_alias = alias_map.get(low, low)
 
     def _singularize(s: str) -> str:
@@ -234,11 +241,15 @@ def build_subgraph(relations: List[List[str]],
     relations = norm_relations
 
     # -- load config facets (module or dict-like) --------------------------------
-    node_types = getattr(graph_cfg, "NODE_TYPES", [])
+    real_types = list(getattr(graph_cfg, "NODE_TYPES", []))
+    feat_types = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()) or set())
+    node_types_all = list(dict.fromkeys(real_types + feat_types))  # 实体+特征
+
     # allow NODETYPE_KEYWORDS to be absent; derive from NODE_TYPES if needed
-    node_kw = getattr(graph_cfg, "NODETYPE_KEYWORDS", {t.lower() for t in node_types})
+    node_kw = getattr(graph_cfg, "NODETYPE_KEYWORDS",
+                      {t.lower() for t in node_types_all})
     # lower -> canonical type name
-    canon_by_lower = {t.lower(): t for t in node_types}
+    canon_by_lower = {t.lower(): t for t in node_types_all}
 
     # Precompute legal undirected pairs, predicate-agnostic
     legal_pairs = _build_legal_pairs_from_cfg(graph_cfg)
