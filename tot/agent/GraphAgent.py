@@ -506,11 +506,17 @@ class GraphAgent:
         cur_node = stage.active_branches[stage.branch_idx]
         sm = getattr(self, "stage_mgr", None)
         lim = getattr(sm, "_ctx_limit", MAX_BACKBONE_CHARS)
-        stage.dynamic_log = sm._cat_unique(
-            stage.dynamic_log,
-            cur_node.scratchpad,
-            limit=lim,
-        )
+        # 仅追加本阶段的增量，优先剥掉（static_backbone + dynamic_log）
+        sp = cur_node.scratchpad or ""
+        prefix_now = (stage.static_backbone or "") + (stage.dynamic_log or "")
+        if sp.startswith(prefix_now):
+            tail = sp[len(prefix_now):]
+        elif stage.static_backbone and sp.startswith(stage.static_backbone):
+            tail = sp[len(stage.static_backbone):]  # 次优退化
+        else:
+            tail = getattr(cur_node, "delta", sp)
+        if tail:
+            stage.dynamic_log = sm._cat_unique(stage.dynamic_log, tail, limit=lim)
 
         # 只在“继承了正预算”时才做断言
         if stage.branch_budget[new] > 0:
