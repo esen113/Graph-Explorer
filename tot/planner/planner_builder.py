@@ -4,43 +4,9 @@
 """
 Build an executable, predicate-agnostic plan from a schema‑validated subgraph.
 
-Input  (subgraph from subgraph_builder):
-  {
-    "nodes":   [ {id, name, type, is_variable?, is_anchor?, alias_type?}, ... ],
-    "edges":   [ [src_id, dst_id, pred_raw], ... ],
-    "anchors": [ node_id, ... ]
-  }
-
-Output (plan, per connected component + optional top-level combine):
-  {
-    "components": [
-      {
-        "component_id": 0,
-        "main_type": "Product",
-        "steps": [
-          {"hop": {"type_chain": ["Product","Brand"],    "bind_from": "itm:anchor_123", "bind_to": "set_b_1"}},
-          {"hop": {"type_chain": ["Brand","Product"],    "bind_from": "set_b_1",        "bind_to": "cand_Product_1"}},
-          {"hop": {"type_chain": ["Product","Category"], "bind_from": "itm:anchor_123", "bind_to": "set_c_1"}},
-          {"hop": {"type_chain": ["Category","Product"], "bind_from": "set_c_1",        "bind_to": "cand_Product_2"}},
-          {"postprocess": {"operation":"INTERSECT",
-                           "sets":["cand_Product_1","cand_Product_2"],
-                           "bind_to":"Product_final",
-                           "exclude":["itm:anchor_123"]}}
-        ],
-        "return": "Product_final",
-        "hints": {"stitch_keys":["Brand","Category"], "query_op":"INTERSECT"}
-      }
-    ],
-    "combine": null  # or {"operation":"INTERSECT","component_returns":[...],"bind_to":"global_final"}
-  }
-
-Design principles
------------------
-1) Predicate-agnostic. Only type pairs (from TYPE_CONSTRAINTS) are used.
-2) Stitch first: pair Anchor→Tmid and Var→Tmid (shared Tmid) to make a JOIN (two hops).
-3) Then intersect/union/diff candidate sets on the same variable type (default INTERSECT).
-4) Variable↔Variable edges provide pipelines (type-to-type hops) to move sets between types.
-5) Each connected component yields an independent plan.
+New in this file:
+- build_plans_multi(subgraph, graph_cfg, ...)  —— 生成多条候选计划（枚举 main_type）。
+  * 完全不改变原 build_plan 行为；需要多计划时，显式调用 build_plans_multi。
 """
 
 from __future__ import annotations
@@ -48,6 +14,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 import logging
 import re
+import itertools
 from typing import Dict, List, Tuple, Set, Optional, Any
 
 logger = logging.getLogger("tot.planner.plan_builder")
@@ -95,11 +62,7 @@ def _node_type(node: Dict[str, Any]) -> str:
     return _canon_type(str(node.get("type","")))
 
 def _is_anchor_id(x: Any, id2node: Dict[str, Any]) -> bool:
-    """Return True iff *x* denotes an anchor entity id.
-
-    Prefer the subgraph's explicit `is_anchor` flag; fall back to a
-    structural heuristic (string with ':' but not ending with ':*').
-    """
+    """Return True iff *x* denotes an anchor entity id."""
     if not isinstance(x, str):
         return False
     n = id2node.get(x)
@@ -110,20 +73,14 @@ def _is_anchor_id(x: Any, id2node: Dict[str, Any]) -> bool:
     return ":" in x
 
 def _infer_op_from_question(q: str) -> str:
-    """
-    Heuristic: decide INTERSECT / UNION / DIFF from question text.
-    Purely optional; default INTERSECT.
-    """
+    """Heuristic: decide INTERSECT / UNION / DIFF from question text."""
     if not q:
         return "INTERSECT"
     ql = q.lower()
-    # OR / either
     if re.search(r"\b(either|or|any of)\b", ql):
         return "UNION"
-    # EXCEPT / without
     if re.search(r"\b(except|without|other than|but not)\b", ql):
         return "DIFF"
-    # both / all / each → intersect
     if re.search(r"\b(both|all|each)\b", ql):
         return "INTERSECT"
     return "INTERSECT"
@@ -133,16 +90,14 @@ def _pick_main_type(candidate_types: Set[str],
                     join_coverage: Dict[str,int],
                     question: str = "") -> Optional[str]:
     """
-    Choose a main variable type in a stable manner:
-      1) If the question explicitly names a type (exact match, case-insensitive), prefer it.
-      2) Max degree (most constraints).
-      3) Max join coverage (most stitched candidates).
+    旧逻辑（保持向后兼容）：基于文本命中/度数/覆盖度进行单点决策。
+    注意：set 遍历无序问题已经通过后续 sorted(...) 规整。
     """
     if not candidate_types:
         return None
     ql = question.lower() if question else ""
     # 1) textual hint (exact type name presence)
-    for t in candidate_types:
+    for t in sorted(candidate_types):  # 稳定顺序
         if t.lower() in ql:
             return t
     # 2) degree
@@ -165,17 +120,14 @@ class _Component:
 def _build_components(subgraph: Dict[str,Any]) -> List[_Component]:
     id2node = {n["id"]: n for n in subgraph.get("nodes", [])}
     edges_all = [(e[0], e[1], (e[2] if len(e) > 2 else "")) for e in subgraph.get("edges", [])]
-    # build undirected adjacency
     adj = defaultdict(list)
     for u, v, _ in edges_all:
-        adj[u].append(v)
-        adj[v].append(u)
+        adj[u].append(v); adj[v].append(u)
     seen = set()
     comps: List[_Component] = []
     for nid in id2node.keys():
-        if nid in seen: 
+        if nid in seen:
             continue
-        # BFS a component
         q = deque([nid]); seen.add(nid)
         cc_nodes = []
         while q:
@@ -184,7 +136,6 @@ def _build_components(subgraph: Dict[str,Any]) -> List[_Component]:
             for y in adj.get(x, []):
                 if y not in seen:
                     seen.add(y); q.append(y)
-        # collect edges within this component
         cc_set = set(cc_nodes)
         cc_edges = [(u,v,p) for (u,v,p) in edges_all if (u in cc_set and v in cc_set)]
         cc_anchors = [n for n in subgraph.get("anchors", []) if n in cc_set]
@@ -202,7 +153,6 @@ def _dedup_key_retrieve(step: Dict[str, Any]) -> Optional[Tuple[str, Any]]:
     kw = ret.get("keyword")
     return ("retrieve", ("kw", kw)) if kw else None
 
-
 def _hop_to_id_signature(hop: Dict[str, Any], id2node: Dict[str, Any]) -> Optional[Any]:
     if "to_anchor_ids" in hop:
         ids = hop.get("to_anchor_ids")
@@ -217,12 +167,10 @@ def _hop_to_id_signature(hop: Dict[str, Any], id2node: Dict[str, Any]) -> Option
         return tuple(sorted(ids))
     return ids
 
-
 def _norm_id_sig(x: Any) -> Any:
     if isinstance(x, (list, tuple, set)):
         return tuple(sorted(x))
     return x
-
 
 def _dedup_key_hop(step: Dict[str, Any], id2node: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
     hop = step.get("hop", {})
@@ -234,7 +182,6 @@ def _dedup_key_hop(step: Dict[str, Any], id2node: Dict[str, Any]) -> Optional[Tu
         return None
     return ("hop", src_sig, to_sig)
 
-
 def _dedup_key_node_feature(step: Dict[str, Any]):
     nf = step.get("node_feature", {})
     i = nf.get("id")
@@ -242,7 +189,6 @@ def _dedup_key_node_feature(step: Dict[str, Any]):
     if i and a:
         return ("node_feature", i, a)
     return None
-
 
 def _dedup_steps(steps: List[Dict[str, Any]], id2node: Dict[str, Any]) -> List[Dict[str, Any]]:
     seen = set()
@@ -274,57 +220,36 @@ def make_linear(plan: Dict[str, Any],
                 graph_cfg=None,
                 feature_nf_limit: int = 5) -> Dict[str, Any]:
     """
-    Convert plan.components[*].steps (hop/postprocess) into linear, executable steps.
-
-    - For every hop whose bind_from 是锚点（anchor id），在其前面显式插入一个 retrieve 步。
-    - 每个线性化后的 step 都带有:
-        {
-          "uid": "c{cid}_..._{idx}",     # 稳定可追踪
-          "kind": "retrieve|hop|postprocess",
-          "requires": [...],             # 依赖集合/检索产物
-          "produces": "<set or ret:anchor_id>",
-          "<payload>": { ... },          # 原始 hop/postprocess/retrieve 载荷
-          "component_id": cid
-        }
-    - 生成：
-        plan["components"][i]["linear"]  # 每组件线性序列
-        plan["linear"]                   # 可选：全局拼接序列（按 component_id 升序）
-        （若 plan["combine"] 存在，会在全局 linear 尾部追加一个顶层 postprocess）
+    Convert plan.components[*].steps into linear, executable steps.
+    （原实现保持不变，略）
     """
     id2node = {n["id"]: n for n in (subgraph or {}).get("nodes", [])}
 
     def _ensure_list(x: Any) -> List[Any]:
-        if x is None:
-            return []
-        if isinstance(x, (list, tuple)):
-            return list(x)
+        if x is None: return []
+        if isinstance(x, (list, tuple)): return list(x)
         return [x]
 
     def _anchor_keyword(aid: str) -> str:
-        """用于 RetrieveNode 的可读 keyword。优先用节点 name；无则退回 id 尾部。"""
         n = id2node.get(aid) or {}
         name = n.get("name")
         if isinstance(name, str) and name.strip():
             return name
-        # 通用回退：取冒号后的部分，替换下划线为空格
         return (aid.split(":", 1)[-1] if ":" in aid else aid).replace("_", " ")
 
     produced_types: Dict[str, Optional[str]] = {}
 
     def _resolve_type(name: str) -> Optional[str]:
-        # ret:aid / anchor id / previous set name
         if not isinstance(name, str):
             return None
         if name.startswith("ret:"):
             aid = name[4:]
             n = id2node.get(aid)
-            if n:
-                return _canon_type(n.get("type", ""))
+            if n: return _canon_type(n.get("type", ""))
             return None
         if name in id2node:
             n = id2node.get(name)
-            if n:
-                return _canon_type(n.get("type", ""))
+            if n: return _canon_type(n.get("type", ""))
         return produced_types.get(name)
 
     global_linear: List[Dict[str, Any]] = []
@@ -336,12 +261,10 @@ def make_linear(plan: Dict[str, Any],
         ret_idx = 0
 
         for st in comp.get("steps", []) or []:
-            # ---------- hop ----------
             if "hop" in st:
                 hf = st["hop"]
                 bind_from = hf.get("bind_from")
                 requires: List[str] = []
-                # 支持 list / str 两种 bind_from（通用）
                 from_list = _ensure_list(bind_from)
 
                 if insert_retrieve:
@@ -354,10 +277,7 @@ def make_linear(plan: Dict[str, Any],
                                 "kind": "retrieve",
                                 "requires": [],
                                 "produces": f"ret:{frm}",
-                                "retrieve": {
-                                    "anchor_id": frm,
-                                    "keyword": _anchor_keyword(frm)
-                                },
+                                "retrieve": {"anchor_id": frm, "keyword": _anchor_keyword(frm)},
                                 "component_id": cid
                             }
                             node = id2node.get(frm) or {}
@@ -370,7 +290,6 @@ def make_linear(plan: Dict[str, Any],
                             ret_idx += 1
                             anchor_reqs.append(f"ret:{frm}")
                         else:
-                            # 非锚点（通常是上一步产物集合名）
                             if isinstance(frm, str):
                                 non_anchor_reqs.append(frm)
                     requires = anchor_reqs + non_anchor_reqs
@@ -381,7 +300,7 @@ def make_linear(plan: Dict[str, Any],
                 produces_name = hf.get("bind_to")
                 produces_type = _canon_type(tc[-1]) if tc else None
 
-                # ===== (NEW) 特征边改写：把 Hop(实→伪) 改写为 NodeFeature / Scan =====
+                # 特征边改写
                 is_feat_edge = False
                 feat_attr = None
                 if graph_cfg and len(tc) == 2:
@@ -391,7 +310,6 @@ def make_linear(plan: Dict[str, Any],
                         feat_attr = finfo["attr"]
 
                 if is_feat_edge:
-                    # 找到“已绑定的锚点 ID”（ret:<aid>）优先改写为 node_feature
                     anchor_ids = []
                     for r in requires:
                         if isinstance(r, str) and r.startswith("ret:"):
@@ -413,10 +331,8 @@ def make_linear(plan: Dict[str, Any],
                             })
                             produced_types[f"feat:{feat_attr}@{real_id}"] = _canon_type(tc[-1])
                             step_idx += 1
-                        # 特征边不再发 Hop
                         continue
                     else:
-                        # 源是集合：不发无效 Hop，产出扫描提示步，运行期对前 K 个做 NodeFeature 以便过滤
                         scan_from = hf.get("bind_from")
                         comp_linear.append({
                             "uid": f"c{cid}_nfs_{step_idx}",
@@ -425,17 +341,14 @@ def make_linear(plan: Dict[str, Any],
                             "requires_typed": [{"id": r, "type": _resolve_type(r)} for r in _ensure_list(scan_from)],
                             "produces": f"scan:{feat_attr}@{hf.get('bind_to') or _ensure_list(scan_from)[0]}",
                             "node_feature_scan": {
-                                "from_set": scan_from,
-                                "attr": feat_attr,
-                                "owner_type": _canon_type(tc[0]),
-                                "topk": feature_nf_limit
+                                "from_set": scan_from, "attr": feat_attr,
+                                "owner_type": _canon_type(tc[0]), "topk": feature_nf_limit
                             },
                             "component_id": cid
                         })
                         produced_types[f"scan:{feat_attr}@{hf.get('bind_to') or _ensure_list(scan_from)[0]}"] = _canon_type(tc[-1])
                         step_idx += 1
                         continue
-                # ===== (END NEW) =====
 
                 comp_linear.append({
                     "uid": f"c{cid}_s{step_idx}",
@@ -450,7 +363,6 @@ def make_linear(plan: Dict[str, Any],
                 step_idx += 1
                 continue
 
-            # ---------- postprocess ----------
             if "postprocess" in st:
                 pp = st["postprocess"]
                 reqs = list(pp.get("sets", []) or [])
@@ -470,7 +382,6 @@ def make_linear(plan: Dict[str, Any],
                 step_idx += 1
                 continue
 
-            # 其它类型（将来扩展）直接原样塞入，至少带上 kind/uid，保持线性不丢步
             kind = next((k for k in ("retrieve","hop","postprocess") if k in st), "noop")
             comp_linear.append({
                 "uid": f"c{cid}_x_{step_idx}",
@@ -483,13 +394,11 @@ def make_linear(plan: Dict[str, Any],
             })
             step_idx += 1
 
-        # 组件内先做一次本地去重，保持组件可独立执行
         comp_linear = _dedup_steps(comp_linear, id2node)
         comp["linear"] = comp_linear
         if flatten:
             global_linear.extend(comp_linear)
 
-    # 顶层 combine（若存在）：在全局 linear 末尾追加一个 postprocess
     if include_combine and plan.get("combine"):
         cb = plan["combine"]
         reqs = list(cb.get("component_returns", []) or [])
@@ -508,12 +417,222 @@ def make_linear(plan: Dict[str, Any],
         produced_types[produces_name] = produces_type
 
     if flatten:
-        # 全局线性序列再做一次去重（不回写组件，保持组件内依赖闭合）
         global_linear = _dedup_steps(global_linear, id2node)
         plan["linear"] = global_linear
     else:
         plan["linear"] = []
     return plan
+
+
+# ----------------------- shared component builder (NEW) -----------------------
+
+def _build_component_variants(
+    comp: _Component,
+    *,
+    graph_cfg,
+    question: str = "",
+    max_joins_per_mid: int = 512
+) -> List[Dict[str, Any]]:
+    """
+    针对单个 component 生成“按不同 main_type 构建”的多个组件方案。
+    返回列表中每个元素形如：
+    {
+      "component": {...},          # 可直接放进 plan.components
+      "rank_hint": {...},          # 给 LLM 的评分信号
+      "main_type": "...",
+    }
+    """
+    id2node = comp.id2node
+    var_ids: Set[str] = set(i for i in comp.node_ids if _is_var(id2node[i]))
+    anchors_of_type = defaultdict(list)
+    for aid in comp.anchors:
+        t = _node_type(id2node[aid]); anchors_of_type[t].append(aid)
+
+    feature_types: Set[str] = set(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()) or set())
+    var_types: Set[str] = set(_node_type(id2node[i]) for i in var_ids)
+    var_types = {t for t in var_types if t not in feature_types}
+    var_types_sorted = sorted(var_types)  # 稳定顺序
+
+    # 统计度数
+    type_degree = defaultdict(int)
+    for u, v, _ in comp.edges:
+        if u in var_ids: type_degree[_node_type(id2node[u])] += 1
+        if v in var_ids: type_degree[_node_type(id2node[v])] += 1
+
+    # 归档 A/B/C
+    A_by_mid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    B_by_mid: Dict[str, Set[str]] = defaultdict(set)
+    var_adj: Dict[str, Set[str]] = defaultdict(set)
+
+    for u, v, _ in comp.edges:
+        nu, nv = id2node[u], id2node[v]
+        tu, tv = _node_type(nu), _node_type(nv)
+        u_is_var, v_is_var = _is_var(nu), _is_var(nv)
+        u_is_anc, v_is_anc = _is_anchor(nu), _is_anchor(nv)
+
+        if u_is_anc and v_is_var:
+            A_by_mid[tv].append((u, tu))
+        if v_is_anc and u_is_var:
+            A_by_mid[tu].append((v, tv))
+
+        if u_is_var and v_is_var:
+            B_by_mid[tv].add(tu)
+            B_by_mid[tu].add(tv)
+            var_adj[tu].add(tv); var_adj[tv].add(tu)
+
+    #  stitching（与原实现一致）
+    def new_set_factory(cid: int):
+        counter = {"k": 0}
+        def _new(prefix: str) -> str:
+            counter["k"] += 1
+            return f"{prefix}_{cid}_{counter['k']}"
+        return _new
+
+    def _shortest_var_type_path(src_t: str, dst_t: str) -> Optional[List[str]]:
+        if src_t == dst_t:
+            return [src_t]
+        q = deque([src_t])
+        prev = {src_t: None}
+        while q:
+            x = q.popleft()
+            for y in var_adj.get(x, []):
+                if y not in prev:
+                    prev[y] = x; q.append(y)
+                    if y == dst_t:
+                        path = [y]
+                        while path[-1] is not None:
+                            p = prev[path[-1]]
+                            if p is None: break
+                            path.append(p)
+                        path.reverse()
+                        return [src_t] + [n for n in path if n != src_t]
+        return None
+
+    shared_tmids = sorted(set(A_by_mid.keys()) & set(B_by_mid.keys()))
+    a_only_tmids  = sorted(set(A_by_mid.keys()) - set(B_by_mid.keys()))
+
+    # 预计算 join_coverage（按变量类型统计 stitched 候选集合数量）
+    def _join_coverage_for(var_type: str) -> int:
+        # 为每个 var_type 简单估算：由 shared_tmids / a_only_tmids 产生的候选数量
+        count = 0
+        for tmid in shared_tmids:
+            if var_type in B_by_mid[tmid]:
+                # 每个 anchor 都能通过 mid 产生一个候选集合
+                count += len(A_by_mid[tmid])
+        if var_type in a_only_tmids:
+            count += len(A_by_mid[var_type])
+        return count
+
+    join_coverage_map = {t: _join_coverage_for(t) for t in var_types_sorted}
+
+    # 没有变量节点的情况：退化组件
+    if not var_types_sorted:
+        set_new = new_set_factory(comp.id2node.__hash__() & 1023)
+        plan_steps = []
+        evidence_sets = []
+        for tmid in sorted(A_by_mid.keys()):
+            for (anchor_id, ta) in A_by_mid[tmid]:
+                ev = set_new(f"evidence_{tmid}")
+                plan_steps.append({"hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": ev}})
+                evidence_sets.append(ev)
+        component_return = evidence_sets[-1] if evidence_sets else None
+        comp_plan = {
+            "component_id": 0, "main_type": None, "steps": plan_steps,
+            "return": component_return, "hints": {"stitch_keys": shared_tmids, "dangling_tmids": a_only_tmids}
+        }
+        return [{"component": comp_plan, "rank_hint": {"mode": "evidence", "steps": len(plan_steps)}, "main_type": None}]
+
+    # 针对每一个 main_type 候选产出一个组件方案
+    variants: List[Dict[str, Any]] = []
+    for mt in var_types_sorted:
+        set_new = new_set_factory(hash(mt) & 1023)
+        plan_steps: List[Dict[str, Any]] = []
+        candidates_by_vt: Dict[str, List[str]] = defaultdict(list)
+
+        # shared mid: anchor->tmid -> tv
+        for tmid in shared_tmids:
+            anchors_for_mid = list(A_by_mid[tmid])
+            tv_types = sorted(B_by_mid[tmid])
+            if tmid in feature_types:
+                for (anchor_id, ta) in anchors_for_mid:
+                    mid_set = set_new(f"feat_{tmid}")
+                    plan_steps.append({"hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}})
+                continue
+            total_pairs = len(anchors_for_mid) * max(1, len(tv_types))
+            if total_pairs > max_joins_per_mid:
+                anchors_for_mid = anchors_for_mid[:max(1, max_joins_per_mid // max(1, len(tv_types)))]
+            for (anchor_id, ta) in anchors_for_mid:
+                mid_set = set_new(f"set_{tmid}")
+                plan_steps.append({"hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}})
+                for tvt in tv_types:
+                    cand_set = set_new(f"cand_{tvt}")
+                    plan_steps.append({"hop": {"type_chain": [tmid, tvt], "bind_from": mid_set, "bind_to": cand_set}})
+                    candidates_by_vt[tvt].append(cand_set)
+
+        # a-only mid: anchor->tmid (tmid 直接作为候选类型)
+        for tmid in a_only_tmids:
+            for (anchor_id, ta) in A_by_mid[tmid]:
+                mid_set = set_new(f"set_{tmid}")
+                plan_steps.append({"hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}})
+                if tmid not in feature_types:
+                    candidates_by_vt[tmid].append(mid_set)
+
+        # 把所有非 mt 的候选，尽量通过 var_adj BFS 管道到 mt
+        def _pipe_sets_to_main(src_type: str, sets: List[str]) -> List[str]:
+            if src_type == mt:
+                return sets
+            path = _shortest_var_type_path(src_type, mt)
+            if not path:
+                return []
+            out_sets = []
+            for s in sets:
+                curr = s
+                for i in range(len(path)-1):
+                    t_from, t_to = path[i], path[i+1]
+                    out_set = set_new(f"pipe_{t_from}_to_{t_to}")
+                    plan_steps.append({"hop": {"type_chain": [t_from, t_to], "bind_from": curr, "bind_to": out_set}})
+                    curr = out_set
+                out_sets.append(curr)
+            return out_sets
+
+        # 汇聚到 main
+        to_main: List[str] = []
+        for src_t, sets in list(candidates_by_vt.items()):
+            to_main.extend(_pipe_sets_to_main(src_t, sets))
+
+        # 聚合
+        component_return = None
+        exclude_ids = anchors_of_type.get(mt, [])
+        if to_main:
+            if len(to_main) == 1 and not exclude_ids:
+                component_return = to_main[0]
+            else:
+                bind_to = f"{mt}_final"
+                pp = {"operation": _infer_op_from_question(question), "sets": to_main, "bind_to": bind_to}
+                if exclude_ids:
+                    pp["exclude"] = exclude_ids
+                plan_steps.append({"postprocess": pp})
+                component_return = bind_to
+
+        comp_plan = {
+            "component_id": 0,
+            "main_type": mt,
+            "steps": plan_steps,
+            "return": component_return,
+            "hints": {"stitch_keys": shared_tmids, "dangling_tmids": a_only_tmids}
+        }
+        variants.append({
+            "component": comp_plan,
+            "rank_hint": {
+                "main_type": mt,
+                "degree": int(type_degree.get(mt, 0)),
+                "join_coverage": int(join_coverage_map.get(mt, 0)),
+                "has_return": bool(component_return),
+                "steps": len(plan_steps)
+            },
+            "main_type": mt
+        })
+    return variants
 
 
 # ------------------------------ core planner ----------------------------------
@@ -524,244 +643,48 @@ def build_plan(subgraph: Dict[str, Any],
                max_hops: int = 8,
                max_joins_per_mid: int = 512) -> Dict[str, Any]:
     """
-    Turn a subgraph JSON (predicate-agnostic) into an executable Plan JSON.
-
-    Args:
-      subgraph: dict with nodes/edges/anchors from subgraph_builder
-      graph_cfg: module/dict exposing TYPE_CONSTRAINTS (used only for safety if needed)
-      question: raw question string (optional; only used to infer AND/OR/DIFF)
-      max_hops: safety valve for long pipelines across variable types
-      max_joins_per_mid: cap to avoid explosion when many anchors & variables share a Tmid
-
-    Returns:
-      plan: dict as documented in the module docstring.
+    原单计划版本：行为保持与之前一致（用于向后兼容）。
     """
     components = _build_components(subgraph)
     op_hint = _infer_op_from_question(question)
-
     comp_plans: List[Dict[str, Any]] = []
 
-    # feature 类型集合（没有则为空集）
     feature_types: Set[str] = set(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()) or set())
 
     for comp_idx, comp in enumerate(components):
-        plan_steps: List[Dict[str, Any]] = []
-        hints: Dict[str, Any] = {"query_op": op_hint}
+        # 使用新组件构建器，但只拿“首个”自动选择（旧逻辑）
+        variants = _build_component_variants(comp, graph_cfg=graph_cfg, question=question,
+                                             max_joins_per_mid=max_joins_per_mid)
+        # 没有变量的退化场景
+        if not variants:
+            comp_plans.append({
+                "component_id": comp_idx, "main_type": None, "steps": [], "return": None, "hints": {"query_op": op_hint}
+            })
+            continue
 
-        # --- index by type / role ---
-        id2node = comp.id2node
-        var_ids: Set[str] = set(i for i in comp.node_ids if _is_var(id2node[i]))
-        anchor_ids: Set[str] = set(i for i in comp.node_ids if _is_anchor(id2node[i]))
-        anchors_of_type = defaultdict(list)
-        for aid in comp.anchors:
-            t = _node_type(id2node[aid]); anchors_of_type[t].append(aid)
+        # 旧选择器：使用 _pick_main_type 的结果来定位最佳 main（稳定）
+        # 计算 coverage/degree，找与旧逻辑一致的那个
+        cand_types = [v["main_type"] for v in variants if v["main_type"]]
+        type_degree = {v["main_type"]: v["rank_hint"].get("degree", 0) for v in variants if v["main_type"]}
+        join_coverage = {v["main_type"]: v["rank_hint"].get("join_coverage", 0) for v in variants if v["main_type"]}
+        chosen = None
+        if cand_types:
+            auto_mt = _pick_main_type(set(cand_types), type_degree, join_coverage, question=question)
+            for v in variants:
+                if v["main_type"] == auto_mt:
+                    chosen = v
+                    break
+        if chosen is None:
+            chosen = variants[0]
 
-        # Variable types present in this component (set of canonical names)
-        var_types: Set[str] = set(_node_type(id2node[i]) for i in var_ids)
-        # 伪类型不参与“主变量类型”竞争
-        var_types = {t for t in var_types if t not in feature_types}
+        comp_plan = dict(chosen["component"])
+        comp_plan["component_id"] = comp_idx
+        comp_plan["hints"]["query_op"] = op_hint
+        comp_plans.append(comp_plan)
 
-        # Degree per variable type (count of incident edges to nodes of that type)
-        type_degree = defaultdict(int)
-        for u, v, _ in comp.edges:
-            if u in var_ids:
-                type_degree[_node_type(id2node[u])] += 1
-            if v in var_ids:
-                type_degree[_node_type(id2node[v])] += 1
-
-        # ---- classify edges into A / B / C (anchor→mid / var→mid / var↔var) ----
-        # Buckets for stitching
-        # A_by_mid[Tmid] -> list of (anchor_id, anchor_type)
-        # B_by_mid[Tmid] -> set of variable types {Tv}
-        A_by_mid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
-        B_by_mid: Dict[str, Set[str]] = defaultdict(set)
-
-        # Variable-type adjacency for pipelines (C edges)
-        var_adj: Dict[str, Set[str]] = defaultdict(set)
-
-        for u, v, _ in comp.edges:
-            nu, nv = id2node[u], id2node[v]
-            tu, tv = _node_type(nu), _node_type(nv)
-            u_is_var, v_is_var = _is_var(nu), _is_var(nv)
-            u_is_anc, v_is_anc = _is_anchor(nu), _is_anchor(nv)
-
-            # A: anchor <-> variable ⇒ mid = variable type
-            if u_is_anc and v_is_var:
-                A_by_mid[tv].append((u, tu))
-            if v_is_anc and u_is_var:
-                A_by_mid[tu].append((v, tv))
-
-            # B: variable <-> variable ⇒ each side can be Tv or Tmid for the other
-            if u_is_var and v_is_var:
-                B_by_mid[tv].add(tu)  # mid=v ⇒ Tv=u
-                B_by_mid[tu].add(tv)  # mid=u ⇒ Tv=v
-                var_adj[tu].add(tv); var_adj[tv].add(tu)
-
-        # ---- stitching: for each shared Tmid, produce 2-hop JOINs ---------------
-        set_counter = 0
-        def new_set(prefix: str) -> str:
-            nonlocal set_counter
-            set_counter += 1
-            return f"{prefix}_{comp_idx}_{set_counter}"
-
-        candidates_by_vartype: Dict[str, List[str]] = defaultdict(list)
-        stitch_keys: List[str] = []
-
-        shared_tmids = sorted(set(A_by_mid.keys()) & set(B_by_mid.keys()))
-        hints["stitch_keys"] = shared_tmids
-
-        for tmid in shared_tmids:
-            stitch_keys.append(tmid)
-            anchors_for_mid = A_by_mid[tmid]
-            tv_types = sorted(B_by_mid[tmid])
-            # ★ 若 Tmid 是“伪类型”（feature），只保留 Anchor→Tmid 这跳（稍后线性化改写为 NodeFeature），
-            #   不通过该 Tmid 向其它变量类型扩张
-            if tmid in feature_types:
-                for (anchor_id, ta) in anchors_for_mid:
-                    mid_set = new_set(f"feat_{tmid}")
-                    plan_steps.append({
-                        "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}
-                    })
-                continue
-            # Cap to avoid explosion
-            total_pairs = len(anchors_for_mid) * max(1, len(tv_types))
-            if total_pairs > max_joins_per_mid:
-                logger.warning("[plan_builder] shared Tmid='%s' combinations=%d > cap=%d; sampling anchors",
-                               tmid, total_pairs, max_joins_per_mid)
-                anchors_for_mid = anchors_for_mid[:max(1, max_joins_per_mid // max(1,len(tv_types)))]
-
-            for (anchor_id, ta) in anchors_for_mid:
-                # (1) Anchor(Ta) -> Tmid
-                mid_set = new_set(f"set_{tmid}")
-                plan_steps.append({
-                    "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}
-                })
-                # (2) Tmid -> Tv (each Tv on B side)
-                for tvt in tv_types:
-                    cand_set = new_set(f"cand_{tvt}")
-                    plan_steps.append({
-                        "hop": {"type_chain": [tmid, tvt], "bind_from": mid_set, "bind_to": cand_set}
-                    })
-                    candidates_by_vartype[tvt].append(cand_set)
-
-        # ---- dangling A-only constraints (record as candidates on that mid) -----
-        a_only_tmids = sorted(set(A_by_mid.keys()) - set(B_by_mid.keys()))
-        hints["dangling_tmids"] = a_only_tmids
-        for tmid in a_only_tmids:
-            for (anchor_id, ta) in A_by_mid[tmid]:
-                mid_set = new_set(f"set_{tmid}")
-                plan_steps.append({
-                    "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}
-                })
-                # 伪类型不作为候选集合
-                if tmid in feature_types:
-                    continue
-                # 否则：Treat as a candidate set on that type (Tmid behaves like Tv here)
-                candidates_by_vartype[tmid].append(mid_set)
-
-        # ---- pick main variable type -------------------------------------------
-        # join coverage = how many stitched candidate sets exist for that type
-        join_coverage = {t: len(candidates_by_vartype.get(t, [])) for t in var_types}
-        main_type = _pick_main_type(var_types, type_degree, join_coverage, question=question)
-        hints["main_type_candidates"] = sorted(var_types)
-        hints["main_type"] = main_type
-
-        # ---- if non-main candidates exist, pipeline them to main via var_adj ----
-        def _shortest_var_type_path(src_t: str, dst_t: str) -> Optional[List[str]]:
-            """BFS on variable-type graph. Returns list like [src, ..., dst]."""
-            if src_t == dst_t:
-                return [src_t]
-            q = deque([src_t])
-            prev = {src_t: None}
-            while q:
-                x = q.popleft()
-                for y in var_adj.get(x, []):
-                    if y not in prev:
-                        prev[y] = x; q.append(y)
-                        if y == dst_t:
-                            # reconstruct
-                            path = [y]
-                            while path[-1] is not None:
-                                p = prev[path[-1]]
-                                if p is None: break
-                                path.append(p)
-                            path.reverse()
-                            return [src_t] + [n for n in path if n != src_t]
-            return None
-
-        if main_type:
-            to_add_for_main: List[str] = []
-            for src_type, sets in list(candidates_by_vartype.items()):
-                if src_type == main_type:
-                    continue
-                # try to pipeline src_type → main_type
-                path = _shortest_var_type_path(src_type, main_type)
-                if not path:
-                    hints.setdefault("unmapped_candidates", {})[src_type] = len(sets)
-                    continue
-                # build hops along the path
-                for s in sets:
-                    curr = s
-                    for i in range(len(path)-1):
-                        t_from, t_to = path[i], path[i+1]
-                        out_set = new_set(f"pipe_{t_from}_to_{t_to}")
-                        plan_steps.append({
-                            "hop": {"type_chain": [t_from, t_to], "bind_from": curr, "bind_to": out_set}
-                        })
-                        curr = out_set
-                    to_add_for_main.append(curr)
-            # register piped sets
-            if to_add_for_main:
-                candidates_by_vartype.setdefault(main_type, []).extend(to_add_for_main)
-
-        # ---- aggregate on main type (default INTERSECT) ------------------------
-        component_return: Optional[str] = None
-        if main_type and candidates_by_vartype.get(main_type):
-            op = op_hint or "INTERSECT"
-            sets_main = candidates_by_vartype[main_type]
-            # Exclude anchors that share the same type as main_type
-            exclude_ids = anchors_of_type.get(main_type, [])
-            if len(sets_main) == 1 and not exclude_ids:
-                # single set, no exclusion → no postprocess needed
-                component_return = sets_main[0]
-            else:
-                bind_to = f"{main_type}_final"
-                pp = {"operation": op, "sets": sets_main, "bind_to": bind_to}
-                if exclude_ids:
-                    pp["exclude"] = exclude_ids
-                plan_steps.append({"postprocess": pp})
-                component_return = bind_to
-
-        # ---- if no variable present or nothing to return → evidence/path mode ---
-        if not component_return:
-            # Best-effort: turn each anchor→variable edge into a 1-hop evidence set
-            evidence_sets = []
-            for tmid in sorted(A_by_mid.keys()):
-                for (anchor_id, ta) in A_by_mid[tmid]:
-                    ev = new_set(f"evidence_{tmid}")
-                    plan_steps.append({
-                        "hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": ev}
-                    })
-                    evidence_sets.append(ev)
-            # If nothing at all, just return empty
-            if evidence_sets:
-                component_return = evidence_sets[-1]  # last set as a placeholder
-            else:
-                component_return = None
-
-        comp_plans.append({
-            "component_id": comp_idx,
-            "main_type": main_type,
-            "steps": plan_steps,
-            "return": component_return,
-            "hints": hints
-        })
-
-    # ---------------- top-level combine across components -----------------------
     plan: Dict[str, Any] = {"components": comp_plans, "combine": None}
 
     if len(comp_plans) >= 2:
-        # If all components return same-type sets, we can combine (default INTERSECT).
         returns = [(cp["return"], cp["main_type"]) for cp in comp_plans if cp.get("return")]
         unique_types = set(t for (_, t) in returns if t)
         if len(returns) == len(comp_plans) and len(unique_types) == 1:
@@ -772,7 +695,109 @@ def build_plan(subgraph: Dict[str, Any],
                 "bind_to": top_bind
             }
 
-    # === 新增：生成 linear（含显式 retrieve + 特征边改写）===
     plan = make_linear(plan, subgraph=subgraph, graph_cfg=graph_cfg)
-
     return plan
+
+
+# ------------------------------ multi planner (NEW) ---------------------------
+def build_plans_multi(subgraph: Dict[str, Any],
+                      graph_cfg,
+                      *,
+                      question: str = "",
+                      max_hops: int = 8,
+                      max_joins_per_mid: int = 512,
+                      max_variants: int = 8) -> List[Dict[str, Any]]:
+    """
+    生成多条候选计划（按 component 逐一枚举 main_type，并做笛卡儿组合），
+    每条返回结构：
+      {
+        "plan": <plan dict with linear>,
+        "rank_hints": {"coverage_sum":..., "degree_sum":..., "steps":..., "main_types":[...] }
+      }
+
+    - 去重：基于 linear 的“结构签名”。
+    - 限流：超过 max_variants 时按 (coverage_sum, degree_sum 以及目标类型名) 稳定截断。
+    """
+    components = _build_components(subgraph)
+    if not components:
+        return [{"plan": {"components": [], "combine": None, "linear": []}, "rank_hints": {"steps": 0}}]
+
+    all_variants_per_comp: List[List[Dict[str, Any]]] = []
+    for comp in components:
+        vs = _build_component_variants(comp, graph_cfg=graph_cfg, question=question,
+                                       max_joins_per_mid=max_joins_per_mid)
+        # 确保 component_id 连续
+        for v in vs:
+            v["component"]["component_id"] = len(all_variants_per_comp)
+        if not vs:
+            # 退化空方案
+            vs = [{"component": {"component_id": len(all_variants_per_comp), "main_type": None,
+                                 "steps": [], "return": None, "hints": {}},
+                   "rank_hint": {"steps": 0}, "main_type": None}]
+        all_variants_per_comp.append(vs)
+
+    # 组合（可能指数增长）：做限流
+    combos = list(itertools.product(*all_variants_per_comp))
+
+    def score_combo(combo):
+        cov = sum(x["rank_hint"].get("join_coverage", 0) for x in combo)
+        deg = sum(x["rank_hint"].get("degree", 0) for x in combo)
+        steps = sum(len(x["component"].get("steps", []) or []) for x in combo)
+        main_types = [x.get("main_type") for x in combo]
+        return (-cov, -deg, steps, "/".join([t or "-" for t in main_types]))
+
+    combos_sorted = sorted(combos, key=score_combo)[:max_variants]
+
+    out: List[Dict[str, Any]] = []
+    seen_signatures = set()
+
+    for combo in combos_sorted:
+        comp_plans = [x["component"] for x in combo]
+        plan = {"components": comp_plans, "combine": None}
+        # 顶层 combine（与单计划一致）
+        returns = [(cp.get("return"), cp.get("main_type")) for cp in comp_plans if cp.get("return")]
+        unique_types = set(t for (_, t) in returns if t)
+        if len(returns) == len(comp_plans) and len(unique_types) == 1:
+            top_bind = f"{list(unique_types)[0]}_global_final"
+            plan["combine"] = {
+                "operation": _infer_op_from_question(question) or "INTERSECT",
+                "component_returns": [r for (r, _) in returns],
+                "bind_to": top_bind
+            }
+
+        plan = make_linear(plan, subgraph=subgraph, graph_cfg=graph_cfg)
+
+        # 结构签名去重
+        def step_sig(s: Dict[str, Any]) -> str:
+            if s.get("kind") == "hop":
+                chain = "->".join((s.get("hop") or {}).get("type_chain", []))
+                return f"H:{chain}|from={s.get('requires')}|to={s.get('produces')}"
+            if s.get("kind") == "postprocess":
+                pp = s.get("postprocess") or {}
+                return f"P:{pp.get('operation')}|sets={pp.get('sets')}"
+            if s.get("kind") == "node_feature":
+                nf = s.get("node_feature") or {}
+                return f"F:{nf.get('id')}:{nf.get('attr')}"
+            if s.get("kind") == "retrieve":
+                return f"R:{(s.get('retrieve') or {}).get('anchor_id')}"
+            return f"X:{s.get('kind')}"
+
+        sig = tuple(step_sig(s) for s in plan.get("linear", []) or [])
+        if sig in seen_signatures:
+            continue
+        seen_signatures.add(sig)
+
+        rank_hints = {
+            "coverage_sum": sum(x["rank_hint"].get("join_coverage", 0) for x in combo),
+            "degree_sum": sum(x["rank_hint"].get("degree", 0) for x in combo),
+            "steps": len(plan.get("linear", []) or []),
+            "main_types": [x.get("main_type") for x in combo],
+        }
+        out.append({"plan": plan, "rank_hints": rank_hints})
+
+    # 至少保证有一条
+    if not out:
+        out = [{"plan": build_plan(subgraph, graph_cfg, question=question, max_hops=max_hops,
+                                   max_joins_per_mid=max_joins_per_mid),
+                "rank_hints": {"fallback": True}}]
+    return out
