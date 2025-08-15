@@ -3,6 +3,7 @@
 # --------------------------------------------------
 import json
 import re
+import unicodedata
 from typing import Dict, List, Tuple
 import logging
 from functools import lru_cache
@@ -17,6 +18,9 @@ logger = logging.getLogger("tot.planner")
 import inflect
 p = inflect.engine()
 
+_APOST_RE = re.compile(r"[’`ʼ′＇]")
+_ASCII_WORD_RE = re.compile(r"^[A-Za-z]+$")
+
 # ``NODE_TYPES`` is populated from dataset-specific ``graph_config``.
 # GraphAgent will call ``set_node_types`` during initialization.
 NODE_TYPES: List[str] = []
@@ -25,14 +29,37 @@ NODE_TYPES: List[str] = []
 CANONICAL_NORM: Dict[str, str] = {}
 
 
+def _normalize_for_keys(token: str) -> str | None:
+    """Normalize token for dict keys: lowercase, NFKC, collapse spaces.
+
+    Only pure ASCII alphabetic tokens are singularized; others are returned
+    verbatim (apart from apostrophe and whitespace normalization).
+    Returns ``None`` for empty or missing tokens.
+    """
+    if token is None:
+        return None
+    s = str(token)
+    s = unicodedata.normalize("NFKC", s).strip()
+    if not s:
+        return None
+    s = _APOST_RE.sub("'", s)
+    s = re.sub(r"\s+", " ", s.casefold())
+    if _ASCII_WORD_RE.fullmatch(s):
+        sing = p.singular_noun(s)
+        if isinstance(sing, str) and sing:
+            s = sing
+    return s
+
+
 def set_node_types(node_types: List[str]):
     """Configure the global node-type list from dataset config."""
     global NODE_TYPES, CANONICAL_NORM
     NODE_TYPES = list(node_types)
-    CANONICAL_NORM = {
-        re.sub(r"\s+", " ", p.singular_noun(t.lower()) or t.lower()).strip(): t
-        for t in NODE_TYPES
-    }
+    CANONICAL_NORM = {}
+    for t in NODE_TYPES:
+        key = _normalize_for_keys(t)
+        if key:
+            CANONICAL_NORM[key] = t
     try:  # _load_sim_model may not be defined yet during import
         _load_sim_model.cache_clear()
     except NameError:  # pragma: no cover - harmless during early import
@@ -69,18 +96,19 @@ def _load_sim_model():
     return model, np.asarray(vecs, dtype="float32")
 
 
-def _normalize(token: str) -> str:
-    """Return lower-case singular form with collapsed whitespace."""
-    token = token.lower()
-    token = p.singular_noun(token) or token
-    return re.sub(r"\s+", " ", token).strip()
+def _normalize(token: str) -> str | None:
+    """Deprecated wrapper for backward-compatibility.
+
+    Uses :func:`_normalize_for_keys` internally.
+    """
+    return _normalize_for_keys(token)
 
 
 # ------ canonical normalization ------
 
 def as_canonical(word: str) -> str | None:
-    """大小写、复数统一后，若是合法 node-type 则返回其规范写法，否则 None"""
-    n = _normalize(word)
+    """Normalize ``word`` and return its canonical node type if known."""
+    n = _normalize_for_keys(word)
     return CANONICAL_NORM.get(n)
 
 
@@ -118,13 +146,13 @@ Output JSON **only**, no extra commentary.
 def _classify_lowconf_with_llm(low_kw: List[str], llm, *, temperature: float, max_retry: int) -> Dict[str, List[str]]:
     """Fallback to LLM for low-confidence keywords."""
 
-    norm_set = {_normalize(k) for k in low_kw}
+    norm_set = {_normalize_for_keys(k) for k in low_kw if _normalize_for_keys(k)}
 
     def _validate_v2(raw: dict, kw_orig: set[str]) -> Tuple[dict | None, str]:
         types = [t.strip() for t in raw.get("types", [])]
         entities = [e.strip() for e in raw.get("entities", [])]
-        types_l = {_normalize(t) for t in types}
-        ents_l = {_normalize(e) for e in entities}
+        types_l = {_normalize_for_keys(t) for t in types if _normalize_for_keys(t)}
+        ents_l = {_normalize_for_keys(e) for e in entities if _normalize_for_keys(e)}
 
         missing = kw_orig - types_l - ents_l
         extra = (types_l | ents_l) - kw_orig
@@ -173,12 +201,12 @@ def _classify_lowconf_with_llm(low_kw: List[str], llm, *, temperature: float, ma
     logger.warning("[classify_keywords] fallback after max retries")
     if last_raw:
         types_f = sorted({as_canonical(t) or t for t in last_raw.get("types", [])})
-        norm_types = {_normalize(t) for t in types_f}
+        norm_types = {_normalize_for_keys(t) for t in types_f if _normalize_for_keys(t)}
         seen = set()
         entities_f = []
         for e in last_raw.get("entities", []):
-            n = _normalize(e)
-            if n in norm_types or n in seen:
+            n = _normalize_for_keys(e)
+            if not n or n in norm_types or n in seen:
                 continue
             seen.add(n)
             entities_f.append(e)
@@ -205,15 +233,17 @@ def classify_keywords(
 
     # ---- step 1: process keywords sequentially --------------------------------
     for kw in keywords:
-        kw_norm = _normalize(kw)
+        kw_key = _normalize_for_keys(kw)
+        if not kw_key:  # skip empty or invalid tokens
+            continue
 
         # (a) direct literal match against the 11 node types
-        can_t = CANONICAL_NORM.get(kw_norm)
+        can_t = CANONICAL_NORM.get(kw_key)
         if can_t:
             types_map[kw] = can_t
             continue
 
-        # (b) similarity-based guess
+        # (b) similarity-based guess using original token for encoding
         v = model.encode(kw, normalize_embeddings=True)
         sims = type_vecs @ v
         best_idx = int(np.argmax(sims))
@@ -230,7 +260,7 @@ def classify_keywords(
     # ``types_map`` may map multiple keywords to the same canonical node type.
     # ``canon_type_set`` holds the normalized form of all mapped types so we can
     # drop exact node-type names from the entity list, preserving old behaviour.
-    canon_type_set = {_normalize(t) for t in types_map.values()}
+    canon_type_set = {_normalize_for_keys(t) for t in types_map.values() if t}
     # keep track of keywords that have been classified as a type so they do not
     # appear in the entity output
     typed_kw_set = {k for k in types_map}
@@ -240,8 +270,8 @@ def classify_keywords(
         {
             e
             for e in entities
-            if _normalize(e) not in canon_type_set  # not one of the 11 types
-            and e not in typed_kw_set               # not a keyword mapped to type
+            if (_normalize_for_keys(e) not in canon_type_set)
+            and (e not in typed_kw_set)
         }
     )
 

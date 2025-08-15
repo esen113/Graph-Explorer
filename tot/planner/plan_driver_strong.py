@@ -150,6 +150,8 @@ def plan_strong_for_question(
         log.warning("extract_keywords failed: %s", e)
         kws = []
 
+    kws = [k for k in (kws or []) if isinstance(k, str) and k.strip()]
+
     try:
         label = classify_keywords(kws or [])
     except Exception as e:
