@@ -2,7 +2,11 @@
 """
 plan_driver_strong.py —— 强提示版 planner 驱动（严格）
 流水线：关键词 → 类型 → 实体 → 关系抽取(hints=类型+实体) → 子图 → 计划 → linear
-不再把 schema NODE_TYPES 当提示塞给关系抽取器。
+
+改动要点：
+- 子图生成后，优先调用 build_plans_multi 得到候选计划集合；
+- 若候选>1，则调用 LLM 选择器（tot.planner.plan_selector_llm）甄选最佳；
+- 否则回退到旧的 build_plan。
 """
 
 from __future__ import annotations
@@ -10,11 +14,12 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
-from tot.planner.planner_builder import build_plan
+from tot.planner.planner_builder import build_plan, build_plans_multi
 from tot.planner.subgraph_builder import build_subgraph
 from tot.planner.extract_relations import extract_relations_ultra_simple
 from tot.planner.type_classifier import set_node_types, classify_keywords
 from tot.planner.entity_resolver import resolve_entities
+from tot.planner.plan_selector_llm import select_plan_with_llm  # NEW
 
 log = logging.getLogger("tot.planner.driver.strong")
 
@@ -45,26 +50,17 @@ def _uniq(xs: List[str]) -> List[str]:
     for x in xs:
         if not x or x in seen:
             continue
-        seen.add(x)
-        out.append(x)
+        seen.add(x); out.append(x)
     return out
 
 
-# --- 最小化“紧贴消除”函数：输入(原问题、实体识别结果、type classifier的types) → 输出清理后的types ---
 def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[str]) -> List[str]:
-    """
-    ents: resolve_entities 的返回（dict）。值可以是 list[str] 或 list[dict] 或 dict，函数会尽量抽取候选类型。
-    规则：若某 type 关键词与某实体在原句中“紧贴”（中间仅 \W*），
-         且该实体的候选类型集合里包含此 type（忽略大小写），则删除该 type。
-    不做硬编码；大小写不敏感；支持标点/破折号等作为间隔。
-    """
     if not types or not ents:
         return types
 
     def _norm(s: str) -> str:
         return s.casefold().strip() if isinstance(s, str) else ""
 
-    # 抽取：实体 -> 候选类型（规一化为 set）
     ent2types_norm: Dict[str, set] = {}
     try:
         items = ents.items()
@@ -91,10 +87,9 @@ def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[st
                 cand += list(v["types"])
             if v.get("type"):
                 cand.append(v["type"])
-        ent2types_norm[et] = { _norm(t) for t in cand if isinstance(t, str) }
+        ent2types_norm[et] = {_norm(t) for t in cand if isinstance(t, str)}
 
     q = question
-    # \bTYPE\b\W*\bENTITY\b 或 \bENTITY\b\W*\bTYPE\b 视为“紧贴”
     def _adjacent(type_txt: str, ent_txt: str) -> bool:
         pat1 = re.compile(rf"\b{re.escape(type_txt)}\b\W*\b{re.escape(ent_txt)}\b", re.IGNORECASE)
         pat2 = re.compile(rf"\b{re.escape(ent_txt)}\b\W*\b{re.escape(type_txt)}\b", re.IGNORECASE)
@@ -105,7 +100,7 @@ def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[st
         tn = _norm(t)
         remove = False
         for e, cset in ent2types_norm.items():
-            if not cset:  # 没有候选类型信息就不删（保守）
+            if not cset:
                 continue
             if _adjacent(t, e) and (tn in cset):
                 remove = True
@@ -118,17 +113,16 @@ def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[st
 def plan_strong_for_question(
     *,
     question: str,
-    agent,                 # GraphAgent（用到 llm / retriever / gfunc / temperature）
-    graph_cfg,             # 数据集 graph_config 模块（仅传给 build_subgraph / build_plan）
+    agent,                 # GraphAgent
+    graph_cfg,
     max_combo: int = 4048,
     max_hops: int = 8,
     temperature: Optional[float] = None,
 ) -> Dict[str, Any]:
     """严格强提示：只用『类型+实体』做关系抽取 hints，返回中间产物 bundle。"""
-    # 0) 关键词 → 类型 → 实体
     from tot.planner.keyword_extractor import extract_keywords
 
-    # Sync node types (real + feature/pseudo) for the classifier — do this per-question
+    # 同步类型集给 type classifier
     try:
         _real = list(getattr(graph_cfg, "NODE_TYPES", []))
         _feat = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()))
@@ -138,18 +132,14 @@ def plan_strong_for_question(
 
     try:
         kws = extract_keywords(
-            question,
-            agent.llm,
-            graph_cfg=graph_cfg,
-            temperature=agent.temperature if temperature is None else temperature,
-            max_retry=3,
+            question, agent.llm, graph_cfg=graph_cfg,
+            temperature=agent.temperature if temperature is None else temperature, max_retry=3,
         )
         if isinstance(kws, dict):
             kws = kws.get("biomedical_keywords", [])
     except Exception as e:
         log.warning("extract_keywords failed: %s", e)
         kws = []
-
     kws = [k for k in (kws or []) if isinstance(k, str) and k.strip()]
 
     try:
@@ -159,38 +149,25 @@ def plan_strong_for_question(
         label = {"types": [], "entities": []}
 
     try:
-        ents = resolve_entities(
-            label.get("entities", []),
-            agent.retriever,
-            question,
-            top_k=3,
-        ) or {}
+        ents = resolve_entities(label.get("entities", []), agent.retriever, question, top_k=3) or {}
     except Exception as e:
-        log.warning("resolve_entities failed: %s", e)
-        ents = {}
+        log.warning("resolve_entities failed: %s", e); ents = {}
 
-    # —— 在形成 hints 之前：对 node type 做“紧贴消除”，并用原变量名承载
     types = list(label.get("types", []) or [])
-    types_raw = types[:]  # 备份原始
+    types_raw = types[:]
     types = _clean_types_by_adjacent(question, ents, types)
     label["types_raw"] = types_raw
-    label["types"] = types  # 对外统一就是清理后的
+    label["types"] = types
 
-    # 1) 关系抽取提示：严格只用【清理后类型 + 实体名】（不拼 schema NODE_TYPES）
     hints = _uniq((types or []) + list(ents.keys()))
 
-    # 2) 关系抽取（强提示）
     try:
         rels_obj = extract_relations_ultra_simple(
-            question,
-            hints,
-            agent.llm,
-            graph_cfg=graph_cfg,
+            question, hints, agent.llm, graph_cfg=graph_cfg,
             temperature=agent.temperature if temperature is None else temperature,
         )
         relations_raw  = rels_obj.get("relations", [])
         relations_flat = _flatten_relations(rels_obj)
-        # 兜底：raw 里已是 [s,p,o]
         if (not relations_flat) and isinstance(relations_raw, list):
             if all(isinstance(r, (list, tuple)) and len(r) == 3 for r in relations_raw):
                 relations_flat = [list(r) for r in relations_raw]
@@ -198,7 +175,6 @@ def plan_strong_for_question(
         log.warning("extract_relations_ultra_simple failed: %s", e)
         relations_raw, relations_flat = [], []
 
-    # 3) 子图
     subgraph = build_subgraph(
         relations         = relations_flat,
         graph_cfg         = graph_cfg,
@@ -211,13 +187,23 @@ def plan_strong_for_question(
         max_combo         = max_combo,
     )
 
-    # 4) 计划
-    plan = build_plan(
-        subgraph=subgraph,
-        graph_cfg=graph_cfg,
-        question=question,
-        max_hops=max_hops,
+    # --- NEW: 先尝试多计划枚举，再决定是否需要 LLM 甄选
+    plan_candidates = build_plans_multi(
+        subgraph=subgraph, graph_cfg=graph_cfg, question=question,
+        max_hops=max_hops, max_joins_per_mid=512, max_variants=8
     )
+
+    if len(plan_candidates) >= 2:
+        sel = select_plan_with_llm(
+            question=question, plans=plan_candidates, agent=agent,
+            graph_cfg=graph_cfg, subgraph=subgraph, temperature=0.0
+        )
+        plan = sel["selected_plan"]
+        selection_meta = {"selected_index": sel["selected_index"], "llm_parsed": sel["parsed"]}
+    else:
+        plan = plan_candidates[0]["plan"]
+        selection_meta = {"selected_index": 1, "llm_parsed": {"auto": True}}
+
     linear = plan.get("linear") or []
     if not linear:
         for comp in plan.get("components", []) or []:
@@ -225,15 +211,17 @@ def plan_strong_for_question(
 
     return {
         "keywords": kws,
-        "label": label,                       # {"types": [...], "entities": [...]}
-        "resolved_entities": ents,            # 解析到的实体映射
-        "hints": hints,                       # 仅 类型+实体名
+        "label": label,
+        "resolved_entities": ents,
+        "hints": hints,
         "relations_raw": relations_raw,
         "relations_flat": relations_flat,
         "subgraph": subgraph,
         "plan": plan,
         "linear": linear,
         "uids": [s.get("uid") for s in linear],
+        "plan_candidates_n": len(plan_candidates),
+        "selection": selection_meta,
     }
 
 
@@ -245,7 +233,7 @@ def inject_boot_log(
     bundle: Dict[str, Any],
     extra: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """把强提示快照注入到 agent.debug_log 顶部。"""
+    """（保持原功能）把快照注入 debug_log 顶部。"""
     subgraph = bundle["subgraph"]
     linear   = bundle["linear"]
     uids     = bundle["uids"]
@@ -306,7 +294,7 @@ def inject_boot_log(
     inject.append(f"[INJECT] classified.types={label.get('types', [])}")
     inject.append(f"[INJECT] classified.entities={label.get('entities', [])}")
     inject.append(f"[INJECT] resolved_entities={list(ents.keys())}")
-    inject.append(f"[INJECT] hints={hints}")  # 只有 类型+实体名
+    inject.append(f"[INJECT] hints={hints}")
     inject.append(f"[INJECT] relations_raw={relations_raw}")
     inject.append(f"[INJECT] relations_flat={relations_flat}")
     inject.append(
@@ -317,7 +305,6 @@ def inject_boot_log(
     if extra:
         inject.append(f"[INJECT] args: {extra}")
 
-    # 合理性检查
     expected_objs = len({o for (_, _, o) in relations_flat}) if relations_flat else 0
     kinds = [s.get("kind") for s in linear]
     if expected_objs >= 2 and "postprocess" not in kinds:
@@ -329,3 +316,4 @@ def inject_boot_log(
         inject.append("[INJECT] " + line)
 
     agent.debug_log[:0] = inject
+
