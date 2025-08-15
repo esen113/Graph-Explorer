@@ -93,7 +93,7 @@ Observation format:
 2. Inspect the Observation (relations & features) that came back.  
 3. **Decide** your next step:  
 
-   • Explore neighbours with `Hop{…}`.  
+   • Explore neighbours with `Hop{…}` or extract feature with NodeFeature{}.  
    • If the Observation begins with  
    `ERROR: maybe_you_need_reverse`  
    → immediately retry the *same* Hop, toggling `"reverse"`.  
@@ -106,9 +106,7 @@ Observation format:
 ### Rules & Tips
 
  1. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
- 2. After a `RetrieveNode`, the **very next Action** must be a `Hop` **or** `NodeFeature`. Two consecutive retrieves are forbidden.
- 3. During the first Hop you must supply exactly **one** `src` ID.  
- 4. The `"rel"` you hop must appear in the past Observation; do not invent relations.  
+ 2. After a `RetrieveNode`, the **very next Action** must be a `Hop` **or** `NodeFeature`. Two consecutive retrieves are forbidden 
  5. `Hop{"k":…}` must be 1
  6. During a Hop chain you may also call `NodeFeature` on nodes shown in the latest Union/Candidates.
  7. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).
@@ -117,6 +115,8 @@ Observation format:
  If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.  
  Keep Thoughts concise; reserve JSON only for Action lines.
  Every `Hop`’s **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
+ – If the requested target appears under **Features** for the node → **do NOT Hop**; call **NodeFeature**.
+  – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **Hop**.
 
 """))
 
