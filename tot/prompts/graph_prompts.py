@@ -347,6 +347,26 @@ Action: {"name":"Finish","args":{"final answer":"Epower Mall"}}
 """))
 
 _raw_goodreads = escape_braces(dedent("""
+Example: when was a given book put into print (retrieve + feature)
+
+Question: When was the book The Night Circus put into print?
+
+Thought: Retrieve the book node, then read its publication_year feature.
+Action: {"name":"RetrieveNode","args":{"keyword":"The Night Circus"}}
+
+Observation:
+Candidates:
+[BK42142] node_type=Book relations=[author, publisher, series, similar_books]
+  features=[name:"The Night Circus", node_type:"Book", title, publication_year, url]
+
+Thought: Read the book’s publication_year feature.
+Action: {"name":"NodeFeature","args":{"id":"BK42142","attr":"publication_year"}}
+
+Observation:
+publication_year(BK42142) → 2011
+
+Thought: The publication year is 2011.
+Action: {"name":"Finish","args":{"final answer":"2011"}}
 
 ### Example: same author AND same publisher ###
 
