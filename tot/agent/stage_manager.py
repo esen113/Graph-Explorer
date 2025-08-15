@@ -104,9 +104,26 @@ class StageManager:
     def _refresh_backbone(self, stage: StageInfo):
         """Refresh dynamic log and auto switch stage via StageDetector."""
         node = stage.active_branches[stage.branch_idx]
+        # 仅追加相对（static_backbone + dynamic_log）的增量，避免把整条 scratchpad 再拼一遍
+        prefix_now = (stage.static_backbone or "") + (stage.dynamic_log or "")
+        scr = node.scratchpad or ""
+        # 计算两者最长公共前缀（LCP）
+        i = 0
+        lim = min(len(prefix_now), len(scr))
+        while i < lim and prefix_now[i] == scr[i]:
+            i += 1
+        if i < len(scr):
+            # 从“未覆盖的新内容”开始（不回退）
+            start = i
+            # 可选：若 i 落在行中间，小范围前看寻找下一个换行，避免截半行
+            k = scr.find("\n", i)
+            if k != -1 and (k - i) <= 2:
+                start = k + 1
+            tail = scr[start:]
+        else:
+            tail = ""
         stage.dynamic_log = self._cat_unique(
-            stage.dynamic_log,
-            node.scratchpad,
+            stage.dynamic_log, tail,
             limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
         )
 
@@ -145,19 +162,11 @@ class StageManager:
         st = getattr(cur_node, "state", None)
         base_ctx = self._cat_unique(
             stage.static_backbone,
-            cur_node.scratchpad if branch_point is not None else stage.dynamic_log,
+            (cur_node.scratchpad if branch_point is not None else stage.dynamic_log),
             limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
         )
-        prefix_full = stage.static_backbone
-        max_overlap = min(len(prefix_full), len(base_ctx))
-        overlap = 0
-        for k in range(max_overlap, 0, -1):
-            if base_ctx.startswith(prefix_full[-k:]):
-                overlap = k
-                break
-        prefix = base_ctx[:overlap]
-        delta = base_ctx[overlap:]
-        text = self.agent._render_prompt(prefix, delta, phase, st)
+        # 直接传完整上下文，避免无意义的前后缀拆分
+        text = self.agent._render_prompt("", base_ctx, phase, st)
         # PROMPT/BUILD 统计
         try:
             logger.debug(
@@ -249,9 +258,14 @@ class StageManager:
             prev_ctx = self.stack[-1].static_backbone
         else:
             prev_ctx = ""
+        # ventry.scratchpad 通常以 prev_ctx 为前缀，优先只拼增量
+        if ventry.scratchpad and prev_ctx and ventry.scratchpad.startswith(prev_ctx):
+            v_tail = ventry.scratchpad[len(prev_ctx) :]
+        else:
+            v_tail = ventry.scratchpad or ""
         merged_ctx = self._cat_unique(
             prev_ctx,
-            ventry.scratchpad,
+            v_tail,
             limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
         )
         # 合并后再打印一次完整的 STAGE/START 统计
