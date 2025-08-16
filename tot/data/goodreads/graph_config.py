@@ -25,13 +25,17 @@ assistant: {"relations": [
 ]}
 """.strip()
 
-KEYWORD_FEWSHOTS = (
-    'Q: "Are there any books by the same author and from the same publisher as '
-    'the book The Fires of Merlin (The Lost Years of Merlin, #3)?"\n'
-    'A: ["books", "author", "publisher", "The Fires of Merlin (The Lost Years of Merlin, #3)"]\n'
-    'Q: "Search for books authored by the same person and published by the same entity as the book L'uomo scomparso?"\n'
-    'A:[INJECT] keywords=['book', 'author', 'publisher', "L'uomo scomparso"]\n'
-)
+KEYWORD_FEWSHOTS = """
+Q: "Are there any books by the same author and from the same publisher as the book The Fires of Merlin (The Lost Years of Merlin, #3)?"
+A: ["books", "author", "publisher", "The Fires of Merlin (The Lost Years of Merlin, #3)"]
+Q: "Search for books authored by the same person and published by the same entity as the book L'uomo scomparso?"
+A: ["books", "author", "publisher", "L'uomo scomparso"]
+Q: "In what language is the book Call Me Cat (Call Me Cat Trilogy, #1) authored?"
+A: ["language_code", "Call Me Cat (Call Me Cat Trilogy, #1)"]
+Q: "What language is the book Goofy's Big Race (Walt Disney Fun-to-Read Library, #4) written in?"
+A: ["language_code", "Goofy's Big Race (Walt Disney Fun-to-Read Library, #4)"]
+""".strip()
+
 
 # --------------------------- Canonical node types ----------------------------
 # 必须与图里 features["node_type"] 一致（你的日志里显示为全小写）
