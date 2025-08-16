@@ -474,6 +474,30 @@ _raw_legal     = "Question: (placeholder)…"
 
 # ---- DBLP：邻接键 rel（author/venue/references/cited_by） ----
 _raw_dblp = escape_braces(dedent("""
+### Example: venue of a paper (retrieve + hop 'venue') ###
+
+Question: Where has the paper "On the evaluation of the Eigenvalues of a banded toeplitz block matrix" been published?
+
+Thought: Retrieve the paper by its title, then hop to its venue via 'venue'.
+Action: {"name":"RetrieveNode","args":{"keyword":"On the evaluation of the Eigenvalues of a banded toeplitz block matrix"}}
+
+Observation:
+Candidates:
+[P700123] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"On the evaluation of the Eigenvalues of a banded toeplitz block matrix", node_type:"Paper", abstract, keywords, lang, year]
+
+Thought: Hop from the paper to its venue.
+Action: {"name":"Hop","args":{"src":["P700123"],"rel":"venue","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=venue (reverse=False):
+✔ from P700123 → 1 hits ['V300010']
+Union:
+[V300010] node_type=Venue relations=[paper]
+         features=[name:"Journal of Complexity", node_type:"Venue"]
+
+Thought: The venue name is shown in the observation.
+Action: {"name":"Finish","args":{"final answer":"Journal of Complexity"}}
 
 ### Example: list authors of a paper (single hop) ###
 
