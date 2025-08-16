@@ -529,7 +529,16 @@ def _build_component_variants(
 
     # 没有变量节点的情况：退化组件
     if not var_types_sorted:
-        set_new = new_set_factory(comp.id2node.__hash__() & 1023)
+        # Build a stable seed for this component.
+        # dict.__hash__ is None (unhashable), so derive from immutable signatures.
+        try:
+            nodes_sig = tuple(sorted(comp.node_ids))
+            # undirected edge signature for stability
+            edges_sig = tuple(sorted((min(u, v), max(u, v)) for (u, v, _p) in comp.edges))
+            seed = (hash(nodes_sig) ^ hash(edges_sig)) & 1023
+        except Exception:
+            seed = (id(comp) & 1023)  # fallback, still stable within a run
+        set_new = new_set_factory(seed)
         plan_steps = []
         evidence_sets = []
         for tmid in sorted(A_by_mid.keys()):
