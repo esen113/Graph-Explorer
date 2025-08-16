@@ -2,13 +2,7 @@
 """
 plan_driver_strong.py —— 强提示版 planner 驱动（严格）
 流水线：关键词 → 类型 → 实体 → 关系抽取(hints=类型+实体) → 子图 → 计划 → linear
-
-改动要点：
-- 子图生成后，优先调用 build_plans_multi 得到候选计划集合；
-- 若候选>1，则调用 LLM 选择器（tot.planner.plan_selector_llm）甄选最佳；
-- 否则回退到旧的 build_plan。
 """
-
 from __future__ import annotations
 import logging
 import re
@@ -17,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from tot.planner.planner_builder import build_plan, build_plans_multi
 from tot.planner.subgraph_builder import build_subgraph
 from tot.planner.extract_relations import extract_relations_ultra_simple
-from tot.planner.type_classifier import set_node_types, classify_keywords
+from tot.planner.type_classifier import set_node_types, classify_keywords, set_feature_names  # <— NEW: set_feature_names
 from tot.planner.entity_resolver import resolve_entities
 from tot.planner.plan_selector_llm import select_plan_with_llm  # NEW
 
@@ -57,10 +51,8 @@ def _uniq(xs: List[str]) -> List[str]:
 def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[str]) -> List[str]:
     if not types or not ents:
         return types
-
     def _norm(s: str) -> str:
         return s.casefold().strip() if isinstance(s, str) else ""
-
     ent2types_norm: Dict[str, set] = {}
     try:
         items = ents.items()
@@ -122,14 +114,16 @@ def plan_strong_for_question(
     """严格强提示：只用『类型+实体』做关系抽取 hints，返回中间产物 bundle。"""
     from tot.planner.keyword_extractor import extract_keywords
 
-    # 同步类型集给 type classifier
+    # ---- 同步“真实类型 & 特征词表”给 type classifier（关键改动） ----
     try:
-        _real = list(getattr(graph_cfg, "NODE_TYPES", []))
-        _feat = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()))
-        set_node_types(sorted(set(_real + _feat)))
+        _real = list(getattr(graph_cfg, "NODE_TYPES", []))                 # 真实节点类型
+        _feat = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()))      # 特征词表
+        set_node_types(sorted(set(_real)))          # 仅注册真实类型
+        set_feature_names(sorted(set(_feat)))       # 单独注册特征
     except Exception as e:
-        log.warning("set_node_types failed: %s", e)
+        log.warning("set_node_types / set_feature_names failed: %s", e)
 
+    # ---- 关键词抽取 ----
     try:
         kws = extract_keywords(
             question, agent.llm, graph_cfg=graph_cfg,
@@ -142,12 +136,14 @@ def plan_strong_for_question(
         kws = []
     kws = [k for k in (kws or []) if isinstance(k, str) and k.strip()]
 
+    # ---- 类型/特征/实体 判别（已 feature-aware）----
     try:
         label = classify_keywords(kws or [])
     except Exception as e:
         log.warning("classify_keywords failed: %s", e)
         label = {"types": [], "entities": []}
 
+    # ---- 仅对“实体”做解析（类型+特征都不进 resolver）----
     try:
         ents = resolve_entities(label.get("entities", []), agent.retriever, question, top_k=3) or {}
     except Exception as e:
@@ -161,6 +157,7 @@ def plan_strong_for_question(
 
     hints = _uniq((types or []) + list(ents.keys()))
 
+    # ---- 关系抽取 ----
     try:
         rels_obj = extract_relations_ultra_simple(
             question, hints, agent.llm, graph_cfg=graph_cfg,
@@ -175,6 +172,7 @@ def plan_strong_for_question(
         log.warning("extract_relations_ultra_simple failed: %s", e)
         relations_raw, relations_flat = [], []
 
+    # ---- 子图/计划 ----
     subgraph = build_subgraph(
         relations         = relations_flat,
         graph_cfg         = graph_cfg,
@@ -187,7 +185,6 @@ def plan_strong_for_question(
         max_combo         = max_combo,
     )
 
-    # --- NEW: 先尝试多计划枚举，再决定是否需要 LLM 甄选
     plan_candidates = build_plans_multi(
         subgraph=subgraph, graph_cfg=graph_cfg, question=question,
         max_hops=max_hops, max_joins_per_mid=512, max_variants=8
@@ -233,7 +230,7 @@ def inject_boot_log(
     bundle: Dict[str, Any],
     extra: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """（保持原功能）把快照注入 debug_log 顶部。"""
+    """把快照注入 debug_log 顶部（原样保留）。"""
     subgraph = bundle["subgraph"]
     linear   = bundle["linear"]
     uids     = bundle["uids"]
@@ -316,4 +313,5 @@ def inject_boot_log(
         inject.append("[INJECT] " + line)
 
     agent.debug_log[:0] = inject
+
 
