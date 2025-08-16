@@ -1,132 +1,129 @@
 # -*- coding: utf-8 -*-
-"""Graph configuration for the amazon dataset.
+"""
+Graph configuration for the Amazon dataset (edge-key relations, no predicate strings).
 
-新增：
-- TRIPLE_CONSTRAINTS: (src_type, rel, dst_type)
-- RELATION_ALIASES: 补齐“also viewed / also bought / bought together / under brand/category”等同义表达
+要点：
+1) 关系名必须与 graph.json 的 neighbors 键严格一致：
+   - item → brand / also_viewed_item / buy_after_viewing_item / also_bought_item / bought_together_item
+   - brand → has_item（或 item，视构建脚本不同，二者都白名单）
+2) 节点类型与 features['node_type'] 一致（全部小写）：item / brand
+3) 可选：暴露 feature-as-pseudo-node，Planner 将“title/price”等改写为 NodeFeature 读取
 """
 
-# ---- (可选) few-shot：把自然语言关系短语映射到图里可用的关系名 ----
+# --------------------------- (Optional) few-shots ----------------------------
 RELATION_FEWSHOTS = """
 Example >>
-Query: Search for other items under the same brand and category as KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.
+Query: Search for other items under the same brand and category as "KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ".
 Tokens:
 - items
-- same brand
-- same category
-- KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.
+- brand
+- category
+- KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ
 assistant: {"relations": [
-  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.","under","brand"],
+  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ","under","brand"],
   ["items","under","brand"],
 
-  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.","under","category"],   # ← 特征，不是真正的边
-  ["items","under","category"]                                                                  # ← 规划期会被改写成 NodeFeature("category")
+  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ","under","category"],   # feature, not an edge
+  ["items","under","category"]
 ]}
 """.strip()
 
-# ---- (可选) 关键词 few-shot ----
 KEYWORD_FEWSHOTS = (
-    'Q: "Search for other items under the same brand and category as '
-    'KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ."\n'
-    'A: ["items", "brand", "category", "KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ"]\n'
+    'Q: "Find items customers also bought after viewing the item Apple EarPods."\n'
+    'A: ["items", "also_bought_item", "Apple EarPods"]\n'
 )
 
-# ---- 真实图里的节点类型（用于上游分类器；一般用大写规范名）----
+# --------------------------- Canonical node types ----------------------------
 NODE_TYPES = [
-    "Item",
-    "Brand",
+    "item",
+    "brand",
 ]
-
-# 这些词在用户Query里出现时，视作“类型词”，防止被当成检索关键字
 NODETYPE_KEYWORDS = {t.lower() for t in NODE_TYPES}
 
-# ---- 允许的关系（名字必须与 graph.json 的 neighbors 键一致！）----
+# ----------------------- Edge allow-list & direction -------------------------
 TYPE_CONSTRAINTS = {
-    # Item可以沿这些边出去
-    "Item": {
+    "item": {
         "brand",
         "also_viewed_item",
         "buy_after_viewing_item",
         "also_bought_item",
         "bought_together_item",
-
-        # （若你的图里关系键是无“_item”的短名，也一并列上以兼容不同构建版本）
+        # 有些构建使用短名：
         "also_viewed",
         "buy_after_viewing",
         "also_bought",
         "bought_together",
     },
-    # Brand可以连回它的商品（不同构建脚本可能叫 item 或 has_item；都列入白名单）
-    "Brand": {
-        "item",
-        "has_item",
-    },
+    "brand": {"has_item", "item"},
 }
 
-# ---- 新增：显式 (src_type, rel, dst_type) 三元组 ----
+# 显式 (src_type, rel, dst_type)
 TRIPLE_CONSTRAINTS = [
-    ("Item", "brand", "Brand"),
+    ("item", "brand", "brand"),
 
-    ("Item", "also_viewed_item", "Item"),
-    ("Item", "buy_after_viewing_item", "Item"),
-    ("Item", "also_bought_item", "Item"),
-    ("Item", "bought_together_item", "Item"),
-
-    # 兼容短名（不同构建版本）
-    ("Item", "also_viewed", "Item"),
-    ("Item", "buy_after_viewing", "Item"),
-    ("Item", "also_bought", "Item"),
-    ("Item", "bought_together", "Item"),
-
-    # Brand -> Item（若图里存在这些邻接键）
-    ("Brand", "item", "Item"),
-    ("Brand", "has_item", "Item"),
-]
-
-# ----（可选）方向合法性：声明“正向”的(src_type, dst_type)，以支持 reverse 检查 ----
-# 注意：键仍然必须是 neighbors 的实际关系名；这里我们同时覆盖了可能的别名。
-REVERSE_MAP = {
-    "brand": ("Item", "Brand"),
-
-    "also_viewed_item": ("Item", "Item"),
-    "buy_after_viewing_item": ("Item", "Item"),
-    "also_bought_item": ("Item", "Item"),
-    "bought_together_item": ("Item", "Item"),
+    ("item", "also_viewed_item", "item"),
+    ("item", "buy_after_viewing_item", "item"),
+    ("item", "also_bought_item", "item"),
+    ("item", "bought_together_item", "item"),
 
     # 兼容短名
-    "also_viewed": ("Item", "Item"),
-    "buy_after_viewing": ("Item", "Item"),
-    "also_bought": ("Item", "Item"),
-    "bought_together": ("Item", "Item"),
+    ("item", "also_viewed", "item"),
+    ("item", "buy_after_viewing", "item"),
+    ("item", "also_bought", "item"),
+    ("item", "bought_together", "item"),
 
-    # Brand → Item 的反向边（若图中存在）
-    "item": ("Brand", "Item"),
-    "has_item": ("Brand", "Item"),
+    ("brand", "has_item", "item"),
+    ("brand", "item", "item"),
+]
+
+# reverse 合法性（键用“正向关系名”）
+REVERSE_MAP = {
+    "brand": ("item", "brand"),
+
+    "also_viewed_item": ("item", "item"),
+    "buy_after_viewing_item": ("item", "item"),
+    "also_bought_item": ("item", "item"),
+    "bought_together_item": ("item", "item"),
+
+    # 短名
+    "also_viewed": ("item", "item"),
+    "buy_after_viewing": ("item", "item"),
+    "also_bought": ("item", "item"),
+    "bought_together": ("item", "item"),
+    # 注：brand→item 的反向边名在图中通常叫 "has_item" 或 "item"，
+    # 此处不需要把这俩写进 REVERSE_MAP；从 brand 起跳时用 rel="brand", reverse=True。
 }
 
-# ---------------------- (NEW) feature-as-pseudo-node -------------------------
-# 让“特征”在上游规划阶段看起来像节点类型，随后在运行时被改写为 NodeFeature 读取。
-FEATURE_NODE_TYPES = {"Title", "Description", "Price", "Img", "Category"}
+# （可选）自然语言 → 关系别名（帮助抽取器归一化；不影响执行）
+RELATION_ALIASES = {
+    "same brand": "brand",
+    "under brand": "brand",
+    "brand of": "brand",
+    "also viewed": "also_viewed_item",
+    "customers also viewed": "also_viewed_item",
+    "buy after viewing": "buy_after_viewing_item",
+    "also bought": "also_bought_item",
+    "bought together": "bought_together_item",
+}
 
-# 这些“伪类型”同样加入类型关键词集合，便于抽取器识别
+# ---------------------- (Optional) feature-as-pseudo-node --------------------
+FEATURE_NODE_TYPES = {"title", "description", "price", "img", "category"}
 NODETYPE_KEYWORDS |= {t.lower() for t in FEATURE_NODE_TYPES}
 
-# 声明“虚拟边”：真实类型 → 伪类型，并标注真实的属性键
-# 这些边不会出现在 TYPE_CONSTRAINTS/REVERSE_MAP；规划器看到它们会把 Hop 改写为 NodeFeature。
 FEATURE_EDGE_MAP = {
-    ("Item", "Title"):       {"rel": "Item-has_title-Title",               "attr": "title"},
-    ("Item", "Description"): {"rel": "Item-has_description-Description",   "attr": "description"},
-    ("Item", "Price"):       {"rel": "Item-has_price-Price",               "attr": "price"},
-    ("Item", "Img"):         {"rel": "Item-has_img-Img",                   "attr": "img"},
-    ("Item", "Category"):    {"rel": "Item-has_category-Category",         "attr": "category"},
+    ("item", "title"):       {"rel": "item-has_title-title",             "attr": "title"},
+    ("item", "description"): {"rel": "item-has_description-description", "attr": "description"},
+    ("item", "price"):       {"rel": "item-has_price-price",             "attr": "price"},
+    ("item", "img"):         {"rel": "item-has_img-img",                 "attr": "img"},
+    ("item", "category"):    {"rel": "item-has_category-category",       "attr": "category"},
 }
 
-# 反查：伪类型对应哪个真实类型、哪个属性（调试/提示用）
 FEATURE_OF = {
-    "Title":       {"base": "Item", "attr": "title"},
-    "Description": {"base": "Item", "attr": "description"},
-    "Price":       {"base": "Item", "attr": "price"},
-    "Img":         {"base": "Item", "attr": "img"},
-    "Category":    {"base": "Item", "attr": "category"},
+    "title":       {"base": "item", "attr": "title"},
+    "description": {"base": "item", "attr": "description"},
+    "price":       {"base": "item", "attr": "price"},
+    "img":         {"base": "item", "attr": "img"},
+    "category":    {"base": "item", "attr": "category"},
 }
+
 
