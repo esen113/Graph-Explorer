@@ -399,22 +399,24 @@ def make_linear(plan: Dict[str, Any],
         if flatten:
             global_linear.extend(comp_linear)
 
-    if include_combine and plan.get("combine"):
-        cb = plan["combine"]
-        reqs = list(cb.get("component_returns", []) or [])
-        requires_typed = [{"id": r, "type": _resolve_type(r)} for r in reqs]
-        produces_name = cb.get("bind_to")
-        produces_type = _resolve_type(reqs[0]) if reqs else None
-        global_linear.append({
-            "uid": "combine_0",
-            "kind": "postprocess",
-            "requires": reqs,
-            "requires_typed": requires_typed,
-            "produces": produces_name,
-            "postprocess": cb,
-            "component_id": None
-        })
-        produced_types[produces_name] = produces_type
+    # Top-level combine: only append if there are at least two component returns.
+    if include_combine:
+        cb = plan.get("combine") or None
+        if cb and len(list(cb.get("component_returns") or [])) >= 2:
+            reqs = list(cb.get("component_returns", []) or [])
+            requires_typed = [{"id": r, "type": _resolve_type(r)} for r in reqs]
+            produces_name = cb.get("bind_to")
+            produces_type = _resolve_type(reqs[0]) if reqs else None
+            global_linear.append({
+                "uid": "combine_0",
+                "kind": "postprocess",
+                "requires": reqs,
+                "requires_typed": requires_typed,
+                "produces": produces_name,
+                "postprocess": cb,
+                "component_id": None
+            })
+            produced_types[produces_name] = produces_type
 
     if flatten:
         global_linear = _dedup_steps(global_linear, id2node)
