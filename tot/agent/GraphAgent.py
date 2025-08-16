@@ -133,6 +133,49 @@ def _extract_json_block(txt: str) -> str | None:
     return None
 
 
+def _heal_action_json_braces(s: str) -> str:
+    """Try to make common 'double-brace' outputs JSON‑parsable without being too aggressive.
+    Only fixes a few safe patterns and small mismatches (≤ 2 braces)."""
+    if not isinstance(s, str):
+        return s
+    t = s.strip()
+
+    # 0) 去掉可能残留的 'Action:' 前缀（双重保险；_call_llm 已处理过）
+    t = re.sub(r'^\s*(Action|\u52A8\u4F5C)\s*:\s*', '', t, flags=re.I)
+
+    # 1) 针对 args 位置常见的 '{{' → '{'
+    t = re.sub(r'("args"\s*:\s*)\{\s*\{', r'\1{', t)
+    # 末尾 '}}' 紧跟逗号/右括号/行尾的 → 收敛成 '}'
+    t = re.sub(r'\}\s*\}\s*(?=(\s*[,}\]]|\s*$))', r'}', t)
+
+    # 2) 外层多一层：'{{ ... }}' → '{ ... }'（最多剥两层，防止过度）
+    for _ in range(2):
+        t_strip = t.strip()
+        if t_strip.startswith('{{') and t_strip.endswith('}}'):
+            t = t_strip[1:-1]
+        else:
+            break
+
+    # 3) 小范围配平（只在差值≤2时补/剥一侧，不做全局替换）
+    open_n = t.count('{')
+    close_n = t.count('}')
+    diff = open_n - close_n
+    if diff > 0 and diff <= 2:
+        t = t + ('}' * diff)
+    elif diff < 0 and -diff <= 2:
+        t = ('{' * (-diff)) + t
+
+    # 3.1) 配平后再检查一次外层双花括号（防止配平把 '}' 补回后又变成 '{{...}}'）
+    for _ in range(2):
+        t_strip = t.strip()
+        if t_strip.startswith('{{') and t_strip.endswith('}}'):
+            t = t_strip[1:-1]
+        else:
+            break
+
+    return t
+
+
 @dataclass
 class Node:
     id: str
@@ -710,19 +753,40 @@ class GraphAgent:
         return resp
 
     def _parse_action(self, line: str) -> dict:
-        # ☆ quick fix：清理不属于 json 的重叠花括号
-        line = re.sub(r'"args"\s*:\s*\{\{', '"args": {', line)
-        line = line.replace("{{{", "{{").replace("}}}", "}}")
-        obj = safe_json_loads(line)
-        if (
-            isinstance(obj, dict)
-            and len(obj) == 1
-            and next(iter(obj)).lower() == "action"
-        ):
-            self._log("parse", "unwrapped outer Action wrapper")
-            obj = next(iter(obj.values()))
+        # 0) 原始字符串
+        s = str(line).strip()
+
+        # 1) 先尝试按原样解析 —— 正常 JSON 直接通过，绝不动刀
+        obj = safe_json_loads(s)
+
+        # 2) 失败再做“温和修复”（含 args 双括号、外层多一层、局部配平等）
+        if not isinstance(obj, dict):
+            healed = _heal_action_json_braces(s)
+            try:
+                obj = safe_json_loads(healed)
+            except Exception:
+                obj = None
+
+            # 2.1 再不行，提取首个平衡 JSON 片段再试（兼容模型加了说明文字）
+            if not isinstance(obj, dict):
+                inner = _extract_json_block(healed)
+                if inner:
+                    try:
+                        obj = safe_json_loads(inner)
+                    except Exception:
+                        obj = None
+
         if not isinstance(obj, dict):
             raise ValueError("Action must be a dict")
+
+        # 3) 兼容 {"Action": {...}} 外层包装
+        if len(obj) == 1 and next(iter(obj)).lower() == "action":
+            self._log("parse", "unwrapped outer Action wrapper")
+            obj = next(iter(obj.values()))
+
+        if not isinstance(obj, dict):
+            raise ValueError("Action must be a dict")
+
         return obj
 
     def _build_observation(self, state):
