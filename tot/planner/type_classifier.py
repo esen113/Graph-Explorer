@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Classifies keyword tokens into NODE_TYPE vs ENTITY"""
+"""Classifies keyword tokens into NODE_TYPE vs ENTITY (with Feature-aware logic)"""
 # --------------------------------------------------
 import json
 import re
@@ -8,6 +8,7 @@ from typing import Dict, List, Tuple
 import logging
 from functools import lru_cache
 import numpy as np
+
 try:
     import sentence_transformers  # heavy dependency; may be missing in tests
 except ModuleNotFoundError:  # pragma: no cover - allow import without package
@@ -21,20 +22,20 @@ p = inflect.engine()
 _APOST_RE = re.compile(r"[’`ʼ′＇]")
 _ASCII_WORD_RE = re.compile(r"^[A-Za-z]+$")
 
-# ``NODE_TYPES`` is populated from dataset-specific ``graph_config``.
-# GraphAgent will call ``set_node_types`` during initialization.
+# -------------------- node-type registry --------------------
+# Populated from dataset-specific graph_config via set_node_types()
 NODE_TYPES: List[str] = []
+CANONICAL_NORM: Dict[str, str] = {}  # normalized -> canonical node-type
 
-# Mapping from normalized form to canonical node type
-CANONICAL_NORM: Dict[str, str] = {}
+# -------------------- feature-name registry (NEW) --------------------
+# Populated from graph_config.FEATURE_NODE_TYPES via set_feature_names()
+FEATURE_NAMES: List[str] = []
+CANONICAL_FEATURE_NORM: Dict[str, str] = {}  # normalized -> canonical feature-name
 
 
 def _normalize_for_keys(token: str) -> str | None:
     """Normalize token for dict keys: lowercase, NFKC, collapse spaces.
-
-    Only pure ASCII alphabetic tokens are singularized; others are returned
-    verbatim (apart from apostrophe and whitespace normalization).
-    Returns ``None`` for empty or missing tokens.
+    Only pure ASCII alphabetic tokens are singularized.
     """
     if token is None:
         return None
@@ -52,71 +53,104 @@ def _normalize_for_keys(token: str) -> str | None:
 
 
 def set_node_types(node_types: List[str]):
-    """Configure the global node-type list from dataset config."""
+    """Configure global node-type list from dataset config."""
     global NODE_TYPES, CANONICAL_NORM
-    NODE_TYPES = list(node_types)
+    NODE_TYPES = list(node_types or [])
     CANONICAL_NORM = {}
     for t in NODE_TYPES:
         key = _normalize_for_keys(t)
         if key:
             CANONICAL_NORM[key] = t
-    try:  # _load_sim_model may not be defined yet during import
+    try:
         _load_sim_model.cache_clear()
-    except NameError:  # pragma: no cover - harmless during early import
+    except NameError:
         pass
 
 
-# Default to biomedical dataset for backward compatibility in tests
+def set_feature_names(names: List[str]):
+    """(NEW) Configure global feature-name list from dataset config."""
+    global FEATURE_NAMES, CANONICAL_FEATURE_NORM
+    FEATURE_NAMES = list(dict.fromkeys(names or []))
+    CANONICAL_FEATURE_NORM = {}
+    for n in FEATURE_NAMES:
+        key = _normalize_for_keys(n)
+        if key:
+            CANONICAL_FEATURE_NORM[key] = n
+    try:
+        _load_feature_vecs.cache_clear()
+    except Exception:
+        pass
+
+
+# Default to biomedical dataset for backward compatibility in tests.
 try:  # pragma: no cover - best effort import
     from tot.data.biomedical.graph_config import NODE_TYPES as _DEFAULT_NODE_TYPES
-
     set_node_types(_DEFAULT_NODE_TYPES)
 except Exception:  # pragma: no cover
     set_node_types([])
 
-# ---- similarity-based type classifier (global model) ---------------------
+# ---- similarity-based encoders --------------------------------------
 _SIM_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
-_SIM_THRESHOLD = 0.65  # >= 判为 type
+_SIM_THRESHOLD = 0.65  # >= 判为真实“节点类型”
 
 
 @lru_cache(maxsize=1)
 def _load_sim_model():
-    """Load ST model once and encode the 11 node types.
-
-    If ``sentence_transformers`` is unavailable (e.g. during lightweight test
-    runs), a RuntimeError is raised when the model is actually required.
-    """
+    """Load ST model once and encode NODE_TYPES."""
     if sentence_transformers is None:
-        raise RuntimeError(
-            "sentence_transformers is required for type classification"
-        )
-
+        raise RuntimeError("sentence_transformers is required for type classification")
     model = sentence_transformers.SentenceTransformer(_SIM_MODEL_NAME)
-    vecs = model.encode(NODE_TYPES, normalize_embeddings=True)
+    vecs = model.encode(NODE_TYPES, normalize_embeddings=True) if NODE_TYPES else np.zeros((0, 768), dtype="float32")
+    return model, np.asarray(vecs, dtype="float32")
+
+
+@lru_cache(maxsize=1)
+def _load_feature_vecs():
+    """(NEW) Encode FEATURE_NAMES with the same model."""
+    model, _ = _load_sim_model()
+    vecs = model.encode(FEATURE_NAMES, normalize_embeddings=True) if FEATURE_NAMES else np.zeros((0, 768), dtype="float32")
     return model, np.asarray(vecs, dtype="float32")
 
 
 def _normalize(token: str) -> str | None:
-    """Deprecated wrapper for backward-compatibility.
-
-    Uses :func:`_normalize_for_keys` internally.
-    """
+    """Deprecated wrapper for backward-compatibility."""
     return _normalize_for_keys(token)
 
 
 # ------ canonical normalization ------
 
 def as_canonical(word: str) -> str | None:
-    """Normalize ``word`` and return its canonical node type if known."""
+    """Normalize and return canonical node type if known."""
     n = _normalize_for_keys(word)
     return CANONICAL_NORM.get(n)
 
 
+# -------------------- lexical matching (NEW) --------------------
 
+_WORD_SPLIT_RE = re.compile(r"[_\-\s]+")
+
+def _tokenize_words(s: str) -> List[str]:
+    s = unicodedata.normalize("NFKC", s).casefold().strip().replace("’", "'")
+    return [w for w in _WORD_SPLIT_RE.split(s) if w]
+
+def _lexical_match_score(query: str, target: str) -> float:
+    """General-purpose lexical score using token Jaccard / subset / edit similarity."""
+    q = _tokenize_words(query)
+    t = _tokenize_words(target)
+    if not q or not t:
+        return 0.0
+    set_q, set_t = set(q), set(t)
+    jacc = len(set_q & set_t) / len(set_q | set_t)
+    contain = 1.0 if set_q <= set_t else 0.0
+    from difflib import SequenceMatcher
+    s = SequenceMatcher(a=" ".join(q), b=" ".join(t)).ratio()
+    return max(jacc, contain, s)
+
+
+# -------------------- LLM fallback (unchanged) --------------------
 
 def _build_prompt(keywords: List[str], N: int) -> str:
     few_shot = """
-
 Example >>
 keywords: ["liver", "Anatomies", "TP53"]
 assistant: {"types":["Anatomy"],"entities":["liver","TP53"]}
@@ -144,8 +178,7 @@ Output JSON **only**, no extra commentary.
 
 
 def _classify_lowconf_with_llm(low_kw: List[str], llm, *, temperature: float, max_retry: int) -> Dict[str, List[str]]:
-    """Fallback to LLM for low-confidence keywords."""
-
+    """LLM fallback for legacy tests (kept as-is)."""
     norm_set = {_normalize_for_keys(k) for k in low_kw if _normalize_for_keys(k)}
 
     def _validate_v2(raw: dict, kw_orig: set[str]) -> Tuple[dict | None, str]:
@@ -214,67 +247,86 @@ def _classify_lowconf_with_llm(low_kw: List[str], llm, *, temperature: float, ma
     return {"types": [], "entities": low_kw}
 
 
-def classify_keywords(
-    keywords: List[str],
-) -> Dict[str, List[str]]:
-    """One-pass classification with similarity first and LLM fallback.
+# -------------------- main classifier (Feature-aware) --------------------
 
-    Each keyword is put into exactly one bucket (types or entities) while
-    preserving the order in ``keywords``. ``types`` remains a simple list of the
-    11 canonical node types for compatibility with ``entity_resolver``.
+def classify_keywords(keywords: List[str]) -> Dict[str, List[str]]:
+    """One-pass classification with Type + Feature support.
+
+    Output stays backward-compatible:
+      - "types": includes both real node-types and feature-names
+      - "entities": everything else
     """
-
     model, type_vecs = _load_sim_model()
+    f_model, feat_vecs = _load_feature_vecs()
 
-    # ``types_map`` records the canonical node-type for each keyword.  Using a
-    # dict avoids duplications when different keywords map to the same type.
     types_map: Dict[str, str] = {}
+    features_map: Dict[str, str] = {}
     entities: List[str] = []
 
-    # ---- step 1: process keywords sequentially --------------------------------
+    T_TYPE = 0.65  # 与旧阈值一致：更像“节点类型”才进 types
+    T_FEAT = 0.52  # 特征相对宽松一些（配合词法匹配）
+    MARGIN = 0.05  # 特征相比类型的额外优势
+
+    n_types = int(type_vecs.shape[0]) if isinstance(type_vecs, np.ndarray) else 0
+    n_feats = int(feat_vecs.shape[0]) if isinstance(feat_vecs, np.ndarray) else 0
+
     for kw in keywords:
         kw_key = _normalize_for_keys(kw)
-        if not kw_key:  # skip empty or invalid tokens
+        if not kw_key:
             continue
 
-        # (a) direct literal match against the 11 node types
-        can_t = CANONICAL_NORM.get(kw_key)
-        if can_t:
-            types_map[kw] = can_t
+        # 1) 直接规范化匹配（类型 / 特征）
+        if kw_key in CANONICAL_NORM:
+            types_map[kw] = CANONICAL_NORM[kw_key]
+            continue
+        if kw_key in CANONICAL_FEATURE_NORM:
+            features_map[kw] = CANONICAL_FEATURE_NORM[kw_key]
             continue
 
-        # (b) similarity-based guess using original token for encoding
+        # 2) 语义匹配（类型 & 特征）
         v = model.encode(kw, normalize_embeddings=True)
-        sims = type_vecs @ v
-        best_idx = int(np.argmax(sims))
-        best_sim = float(sims[best_idx])
-        best_type = NODE_TYPES[best_idx]
-        if best_sim >= _SIM_THRESHOLD:
-            types_map[kw] = best_type
-        else:
-            entities.append(kw)
+        t_sim, best_t = 0.0, None
+        if n_types:
+            sims = type_vecs @ v
+            idx = int(np.argmax(sims))
+            t_sim = float(sims[idx])
+            best_t = NODE_TYPES[idx]
 
+        # 对特征用同一模型；如同一实例，直接复用 v
+        fv = v if (f_model is model) else f_model.encode(kw, normalize_embeddings=True)
+        f_sim, best_f = 0.0, None
+        if n_feats:
+            fsims = feat_vecs @ fv
+            fidx = int(np.argmax(fsims))
+            f_sim = float(fsims[fidx])
+            best_f = FEATURE_NAMES[fidx]
 
+        # 3) 词法兜底（仅特征侧）
+        f_lex, f_lex_best = 0.0, None
+        if n_feats:
+            scores = [(nm, _lexical_match_score(kw, nm)) for nm in FEATURE_NAMES]
+            if scores:
+                f_lex_best, f_lex = max(scores, key=lambda x: x[1])
 
-    # ---- step 3: collate results and remove duplicates -----------------------
-    # ``types_map`` may map multiple keywords to the same canonical node type.
-    # ``canon_type_set`` holds the normalized form of all mapped types so we can
-    # drop exact node-type names from the entity list, preserving old behaviour.
-    canon_type_set = {_normalize_for_keys(t) for t in types_map.values() if t}
-    # keep track of keywords that have been classified as a type so they do not
-    # appear in the entity output
-    typed_kw_set = {k for k in types_map}
+        # 4) 判定：优先给“特征”一个通道（语义 or 词法）
+        if ((f_sim >= T_FEAT and (f_sim >= t_sim + MARGIN)) or (f_lex >= 0.60)) and (best_f or f_lex_best):
+            features_map[kw] = best_f if (f_sim >= T_FEAT and f_sim >= f_lex and best_f) else (f_lex_best or best_f)
+            continue
 
-    out_types = sorted(set(types_map.values()))
-    out_entities = sorted(
-        {
-            e
-            for e in entities
-            if (_normalize_for_keys(e) not in canon_type_set)
-            and (e not in typed_kw_set)
-        }
-    )
+        # 其次看是否像“节点类型”
+        if t_sim >= T_TYPE and best_t:
+            types_map[kw] = best_t
+            continue
+
+        # 否则落入实体
+        entities.append(kw)
+
+    # ---- collate outputs ----
+    out_types = sorted(set(list(types_map.values()) + list(features_map.values())))
+    canon_type_set = {_normalize_for_keys(t) for t in out_types if t}
+    out_entities = [e for e in entities if _normalize_for_keys(e) not in canon_type_set]
 
     return {"types": out_types, "entities": out_entities}
+
 
 
