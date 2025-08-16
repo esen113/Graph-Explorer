@@ -29,6 +29,8 @@ KEYWORD_FEWSHOTS = (
     'Q: "Are there any books by the same author and from the same publisher as '
     'the book The Fires of Merlin (The Lost Years of Merlin, #3)?"\n'
     'A: ["books", "author", "publisher", "The Fires of Merlin (The Lost Years of Merlin, #3)"]\n'
+    'Q: "Search for books authored by the same person and published by the same entity as the book L'uomo scomparso?"\n'
+    'A:[INJECT] keywords=['book', 'author', 'publisher', "L'uomo scomparso"]\n'
 )
 
 # --------------------------- Canonical node types ----------------------------
