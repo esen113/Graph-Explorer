@@ -155,7 +155,7 @@ def plan_strong_for_question(
 
     types = list(label.get("types", []) or [])
     types_raw = types[:]
-    types = _clean_types_by_adjacent(question, ents, types)
+    #types = _clean_types_by_adjacent(question, ents, types)
     label["types_raw"] = types_raw
     label["types"] = types
 
