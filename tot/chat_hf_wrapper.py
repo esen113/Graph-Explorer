@@ -54,7 +54,7 @@ def _safe_load_model(model_path: str, **kw):
 
 
 class ChatHFWrapper:
-    """Hugging Face 模型的对话版 Wrapper（基于 chat_template），内置 24k 软截断与 FA2 自动选择。"""
+    """Hugging Face 模型的对话版 Wrapper（基于 chat_template），内置【可配置滑窗软截断，默认 16k】与 FA2 自动选择。"""
 
     def __init__(
         self,
@@ -228,10 +228,10 @@ class ChatHFWrapper:
 
     def _clip_input_ids(self, ids: torch.Tensor, mdl, guard_tokens: int) -> torch.Tensor:
         """
-        在 'ids' 层面做 24k 软截断：保留前 TOT_CLIP_HEAD + 末尾剩余，确保总长 ≤ 预算。
+        在 'ids' 层面做滑窗软截断（默认 16k）：保留前 TOT_CLIP_HEAD + 末尾剩余，确保总长 ≤ 预算。
         - 预算 = min(TOT_CLIP_PROMPT_TOKENS, 模型ctx) - guard_tokens
         环境变量：
-          * TOT_CLIP_PROMPT_TOKENS  (默认 24000)
+          * TOT_CLIP_PROMPT_TOKENS  (默认 16384)
           * TOT_CLIP_HEAD           (默认 2048；最多占预算一半)
           * TOT_GEN_GUARD_TOKENS    (默认 max_new_tokens + 64)
         """
@@ -240,7 +240,7 @@ class ChatHFWrapper:
         except Exception:
             return ids
 
-        budget_env = int(os.getenv("TOT_CLIP_PROMPT_TOKENS", "24000"))
+        budget_env = int(os.getenv("TOT_CLIP_PROMPT_TOKENS", "16384"))
         model_ctx = self._model_ctx_len(mdl)
         budget_total = max(1024, min(budget_env, model_ctx))
         max_prompt_tokens = max(512, budget_total - max(0, int(guard_tokens)))
@@ -314,7 +314,7 @@ class ChatHFWrapper:
         p = self._as_int_token_id(p)
         gen["pad_token_id"] = p if p is not None else self.pad_id
 
-        # ===== 24k 软截断（head+tail）=====
+        # ===== 滑窗软截断（head+tail, 默认 16k）=====
         guard_tokens = int(os.getenv(
             "TOT_GEN_GUARD_TOKENS",
             str(int(gen.get("max_new_tokens", self.max_new_tokens)) + 64)
@@ -353,4 +353,5 @@ class ChatHFWrapper:
         # 显式释放局部对象
         del ids, attn_mask, out
         return reply
+
 
