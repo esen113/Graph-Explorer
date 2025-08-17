@@ -1,5 +1,6 @@
 # tot/run.py —— 只使用预构建索引 (flatip.index + meta.pkl)
 import os
+import time  # ← TIMER
 
 # 仅当外部未设置时，给个稳妥默认；别强行覆盖
 os.environ.setdefault(
@@ -102,6 +103,10 @@ def main():
 
     args = ap.parse_args()
 
+    # ===== TIMER: 启动计时 =====
+    t0 = time.time()
+    logging.info("TIMER start")
+
     # 数据根
     if args.path is None:
         base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -157,6 +162,9 @@ def main():
     # === 注入“只读索引”检索器 ===
     from tot.agent.retriever import Retriever as IndexRetriever
     assert os.path.isdir(args.index_dir), f"--index_dir 不存在: {args.index_dir}"
+
+    # TIMER: 读 FAISS
+    t1 = time.time()
     retriever = IndexRetriever(
         index_dir=args.index_dir,
         graph=graph,
@@ -164,10 +172,23 @@ def main():
         faiss_gpu=args.faiss_gpu,
         metric=args.index_metric,
     )
+    logging.info("TIMER faiss.Index load: %.1fs", time.time() - t1)
+
+    # TIMER: 首次检索预热
+    t2 = time.time()
+    try:
+        _ = retriever.search_and_filter("warmup", k=1)
+    except Exception as e:
+        logging.debug("warmup search failed: %s", e)
+    logging.info("TIMER first search: %.1fs", time.time() - t2)
+
     if hasattr(agent, "set_retriever"):
         agent.set_retriever(retriever)
     else:
         setattr(agent, "retriever", retriever)
+
+    # 总初始化耗时
+    logging.info("TIMER total init: %.1fs", time.time() - t0)
 
     # Planner logger 绑定
     planner_logger = logging.getLogger("tot.planner")
@@ -195,6 +216,9 @@ def main():
         list_handler = ListHandler(agent.debug_log)
         planner_logger.addHandler(list_handler)
 
+        # TIMER: 记录“第一次 LLM 调用”耗时（以计划阶段为准）
+        if idx == 0:
+            t3 = time.time()
         bundle = plan_strong_for_question(
             question=question,
             agent=agent,
@@ -203,6 +227,8 @@ def main():
             max_hops=args.max_hops,
             temperature=agent.temperature,
         )
+        if idx == 0:
+            logging.info("TIMER first LLM call: %.1fs", time.time() - t3)
 
         agent.plan_linear = bundle["linear"]
         agent.entity_hint = bundle.get("resolved_entities", {}) or {}
@@ -315,5 +341,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
