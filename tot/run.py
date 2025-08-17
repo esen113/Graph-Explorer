@@ -7,8 +7,12 @@ os.environ.setdefault(
     "expandable_segments:True,max_split_size_mb:256,garbage_collection_threshold:0.8",
 )
 
-# === 24k 截断的默认环境参数（可被外部覆盖） ===
-os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "24000")  # 总上下文预算
+# === 默认开启：题目级自适应清理 ===
+# auto：仅当碎片 > 6GB 或 碎片率 > 40% 时清理
+os.environ.setdefault("TOT_CUDA_GC", "auto")
+
+# === 16k 滑窗软截断的默认环境参数（可被外部覆盖） ===
+os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")  # 总上下文预算（原 24000 → 16384）
 os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 # 生成余量默认留给 wrapper 根据 max_new_tokens 动态确定；如要固定可解开下一行：
 # os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")
@@ -311,4 +315,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
