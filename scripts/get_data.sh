@@ -8,7 +8,7 @@ DATASET=""
 OUT_ROOT="tot/data"
 COSINE=0                # 0=点积(与你分片一致)；1=余弦(合并时做L2归一化)
 KEEP_SHARDS=0           # 1=合并后保留分片
-HF_REPO=""             # 可选：手动指定 HF 仓库（默认按 dataset 映射）
+HF_REPO=""              # 可选：手动指定 HF 仓库（默认按 dataset 映射）
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -41,6 +41,13 @@ DATA_DIR="${OUT_ROOT}/${DATASET}"
 INDEX_DIR="${DATA_DIR}/index"
 SHARDS_DIR="${DATA_DIR}/shards"
 mkdir -p "${DATA_DIR}" "${INDEX_DIR}" "${SHARDS_DIR}"
+
+echo "[i] DATASET=${DATASET}"
+echo "[i] HF_REPO=${HF_REPO}"
+echo "[i] DATA_DIR=${DATA_DIR}"
+echo "[i] INDEX_DIR=${INDEX_DIR}"
+echo "[i] SHARDS_DIR=${SHARDS_DIR}"
+echo "[i] COSINE_MODE=$([[ ${COSINE} -eq 1 ]] && echo 'ON' || echo 'OFF')"
 
 # --- 依赖（huggingface_hub + faiss + numpy）---
 python - <<'PY'
@@ -76,7 +83,6 @@ def download_graph():
         except Exception as e:
             tried.append((cand, str(e)))
             continue
-    # 如果需要，你也可以在这里兼容 graph/*.zst 的图分块；当前仓库已是 graph.json，先不扩展
     raise SystemExit(f"graph.json 未找到，尝试过：{tried}")
 
 def download_shards():
@@ -93,16 +99,33 @@ download_graph()
 download_shards()
 PY
 
-# --- 合并分片为索引（无 manifest 也能跑；自动推断 dim）---
-python - "${SHARDS_DIR}" "${INDEX_DIR}" "${COSINE}" <<'PY'
+# --- 合并分片为索引（按图过滤未知 ID；无 manifest 也能跑；自动推断 dim）---
+python - "${SHARDS_DIR}" "${INDEX_DIR}" "${COSINE}" "${DATA_DIR}" "${HF_REPO}" <<'PY'
 import sys, os, json, pickle, glob
 import numpy as np, faiss
 
-src   = sys.argv[1]
-outd  = sys.argv[2]
+src     = sys.argv[1]   # shards_dir
+outd    = sys.argv[2]   # index_dir
 use_cos = (sys.argv[3] == "1")
+data_d  = sys.argv[4]   # DATA_DIR (含 graph.json)
+repo_id = sys.argv[5]   # HF repo id (记录到 meta)
 
-# 1) 先找 manifest.json（根或子目录）
+# 0) 读取 graph.json，构建图中合法 ID 集合（兼容两种结构）
+graph_path = os.path.join(data_d, "graph.json")
+with open(graph_path, "r", encoding="utf-8") as f:
+    graph = json.load(f)
+
+graph_ids = set()
+for k, v in graph.items():
+    if isinstance(v, dict) and "neighbors" in v:
+        # 顶层就是 {node_id: {...}}
+        graph_ids.add(str(k))
+    elif isinstance(v, dict):
+        # 顶层是 {type_nodes: {node_id: {...}}}
+        for nid in v.keys():
+            graph_ids.add(str(nid))
+
+# 1) 找 manifest.json（根或子目录）
 cands = glob.glob(os.path.join(src, "**", "manifest.json"), recursive=True)
 shard_files, dim, metric, normalize = [], None, "ip", False
 if cands:
@@ -115,10 +138,9 @@ if cands:
         if s.endswith(".pkl"):
             shard_files.append(os.path.join(base, s))
 
-# 2) 没有 manifest 就直接收集所有 *.pkl
+# 2) 无 manifest 就直接收集所有 *.pkl
 if not shard_files:
     shard_files = sorted(glob.glob(os.path.join(src, "**", "*.pkl"), recursive=True))
-
 if not shard_files:
     raise SystemExit("未找到任何 .pkl 分片")
 
@@ -127,29 +149,66 @@ if dim is None:
     arr, _, _ = pickle.load(open(shard_files[0], "rb"))
     dim = int(arr.shape[1])
 
-# 4) 选择度量（点积 / 余弦）
+# 4) 选择度量（点积 / 余弦）。三处之一为真则归一化：命令行 --cosine / manifest.metric=cosine / manifest.normalize=True
 normalize_before_add = False
 if use_cos or normalize or metric == "cosine":
-    # 余弦：合并时做 L2 归一化 + IP 检索
     normalize_before_add = True
 index = faiss.IndexFlatIP(dim)
 
 all_ids, all_types = [], []
 added = 0
+dropped_total = 0
+
 for p in shard_files:
     vecs, ids, types = pickle.load(open(p, "rb"))
-    vecs = vecs.astype("float32", copy=False)
-    if normalize_before_add:
-        faiss.normalize_L2(vecs)
-    index.add(vecs)
-    all_ids.extend(ids); all_types.extend(types)
-    added += vecs.shape[0]
-    print(f"[+] {os.path.basename(p)} -> {vecs.shape}")
+    ids = [str(x) for x in ids]
+    vecs = np.asarray(vecs, dtype="float32", copy=False)
+
+    # 过滤掉“不在图中的 ID”
+    keep_mask = np.array([i in graph_ids for i in ids], dtype=bool)
+    dropped = int((~keep_mask).sum())
+    dropped_total += dropped
+
+    if keep_mask.any():
+        vecs_keep = vecs[keep_mask]
+        ids_keep  = [ids[i]   for i, k in enumerate(keep_mask) if k]
+        typ_keep  = [types[i] for i, k in enumerate(keep_mask) if k]
+
+        if normalize_before_add:
+            faiss.normalize_L2(vecs_keep)
+
+        index.add(vecs_keep)
+        all_ids.extend(ids_keep)
+        all_types.extend(typ_keep)
+        added += vecs_keep.shape[0]
+        print(f"[+] {os.path.basename(p)} -> kept {vecs_keep.shape}  dropped {dropped}")
+    else:
+        print(f"[!] {os.path.basename(p)} -> all dropped ({dropped})")
 
 os.makedirs(outd, exist_ok=True)
 faiss.write_index(index, os.path.join(outd, "flatip.index"))
 pickle.dump((all_ids, all_types), open(os.path.join(outd, "meta.pkl"), "wb"))
-print(f"[✓] 写出 {outd}/flatip.index 与 meta.pkl（{added} 向量, dim={dim}）")
+
+total = added + dropped_total
+drop_rate = (dropped_total / total) * 100 if total else 0.0
+print(f"[✓] 写出 {outd}/flatip.index 与 meta.pkl（kept={added}, dim={dim}, dropped={dropped_total}, drop_rate={drop_rate:.2f}%）")
+
+# 同时写出索引配置元数据，供运行阶段校验/复用
+meta = {
+    "metric": "cosine" if normalize_before_add else "ip",  # 运行时 --index_metric 需与此一致
+    "dim": dim,
+    "normalized": bool(normalize_before_add),
+    "graph_node_count": len(graph_ids),
+    "total_vectors_kept": int(added),
+    "dropped_out_of_graph": int(dropped_total),
+    "shard_count": len(shard_files),
+    "source_repo": repo_id,
+    "manifest_metric": metric,
+    "manifest_normalize": bool(normalize),
+}
+with open(os.path.join(outd, "index_meta.json"), "w", encoding="utf-8") as f:
+    json.dump(meta, f, ensure_ascii=False, indent=2)
+print(f"[i] 写出 {outd}/index_meta.json -> {meta}")
 PY
 
 # --- 可选：清理分片
@@ -159,5 +218,6 @@ if [[ "${KEEP_SHARDS}" -eq 0 ]]; then
 fi
 
 echo "[DONE] ${DATASET} -> ${DATA_DIR}"
+
 
 
