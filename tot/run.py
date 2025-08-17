@@ -1,6 +1,18 @@
-# run.py  —— 只使用预构建索引 (flatip.index + meta.pkl)
+# tot/run.py —— 只使用预构建索引 (flatip.index + meta.pkl)
 import os
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,max_split_size_mb:32"
+
+# 仅当外部未设置时，给个稳妥默认；别强行覆盖
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "expandable_segments:True,max_split_size_mb:256,garbage_collection_threshold:0.8",
+)
+
+# === 24k 截断的默认环境参数（可被外部覆盖） ===
+os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "24000")  # 总上下文预算
+os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
+# 生成余量默认留给 wrapper 根据 max_new_tokens 动态确定；如要固定可解开下一行：
+# os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")
+
 import json
 import argparse
 import logging
@@ -22,6 +34,7 @@ class ListHandler(logging.Handler):
         super().__init__(level=logging.DEBUG)
         self.target_list = target_list
         self.setFormatter(logging.Formatter("%(asctime)s  [planner]  %(message)s"))
+
     def emit(self, record):
         try:
             self.target_list.append(self.format(record))
@@ -124,6 +137,12 @@ def main():
     log_dir = os.path.join(out_dir, "logs")
     os.makedirs(log_dir, exist_ok=True)
 
+    # （可选）把日志落盘
+    fh = logging.FileHandler(os.path.join(out_dir, "agent.log"))
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s"))
+    logging.getLogger().addHandler(fh)
+
     # Prompt
     prompt_tmpl = graph_agent_prompt_zeroshot if args.zero_shot else graph_agent_prompt
 
@@ -132,7 +151,6 @@ def main():
     agent._log_dir = log_dir
 
     # === 注入“只读索引”检索器 ===
-    # 核心改动：从 tot.agent.retriever 导入
     from tot.agent.retriever import Retriever as IndexRetriever
     assert os.path.isdir(args.index_dir), f"--index_dir 不存在: {args.index_dir}"
     retriever = IndexRetriever(
@@ -145,7 +163,6 @@ def main():
     if hasattr(agent, "set_retriever"):
         agent.set_retriever(retriever)
     else:
-        # 通用兜底：大多数实现都用 agent.retriever
         setattr(agent, "retriever", retriever)
 
     # Planner logger 绑定
@@ -214,6 +231,27 @@ def main():
             except Exception:
                 pass
 
+        # ===== 补丁 A：题目级显存清理（稳定长跑） =====
+        try:
+            import torch as _torch, gc as _gc  # 局部导入，避免无 CUDA 环境报错
+            flag = os.getenv("TOT_CUDA_GC", "0").lower()
+            if flag == "1":
+                _torch.cuda.empty_cache()
+                _torch.cuda.reset_peak_memory_stats()
+                _gc.collect()
+            elif flag == "auto":
+                if _torch.cuda.is_available():
+                    alloc = _torch.cuda.memory_allocated()
+                    reserv = _torch.cuda.memory_reserved()
+                    frag = reserv - alloc
+                    # 碎片 > 6GB 或 碎片比例 > 40% 时清理
+                    if frag > 6 * 1024**3 or (reserv > 0 and frag / reserv > 0.40):
+                        _torch.cuda.empty_cache()
+                        _torch.cuda.reset_peak_memory_stats()
+                        _gc.collect()
+        except Exception:
+            pass
+
         # 保存日志
         if not hasattr(agent, "root") or agent.root is None:
             raise RuntimeError("agent has no root node; ensure agent.run(...) sets self.root")
@@ -273,5 +311,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
