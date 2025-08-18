@@ -1,22 +1,211 @@
 # -*- coding: utf-8 -*-
 """
-plan_driver_strong.py —— 强提示版 planner 驱动（严格）
+plan_driver_strong.py —— 强提示版 planner 驱动（严格，带全量可追踪日志）
 流水线：关键词 → 类型 → 实体 → 关系抽取(hints=类型+实体) → 子图 → 计划 → linear
+
+新增：
+  - _dlog / _DebugLogHandler / mirror_logs_to_agent：把 tot.planner 日志镜像进 agent.debug_log
+  - LLMSpy：记录所有 LLM 调用的 prompt + 响应（关键词/关系/计划选择）
+  - RetrieverSpy：记录每次 Sentence-Transformers/FAISS 检索的相似度与候选详情
+  - plan_strong_for_question 流程自动写入 debug_log，并（一次性）注入 [BOOT/INJECT] 快照
 """
+
 from __future__ import annotations
 import logging
 import re
-from typing import Any, Dict, List, Optional
+import json
+from contextlib import contextmanager
+from typing import Any, Dict, List, Optional, Tuple
 
 from tot.planner.planner_builder import build_plan, build_plans_multi
 from tot.planner.subgraph_builder import build_subgraph
 from tot.planner.extract_relations import extract_relations_ultra_simple
-from tot.planner.type_classifier import set_node_types, classify_keywords, set_feature_names  # <— NEW: set_feature_names
+from tot.planner.type_classifier import (
+    set_node_types, classify_keywords, set_feature_names  # <— NEW
+)
 from tot.planner.entity_resolver import resolve_entities
 from tot.planner.plan_selector_llm import select_plan_with_llm  # NEW
 
-log = logging.getLogger("tot.planner.driver.strong")
+# 用上层命名空间便于被 run.py 的 handler 捕获
+log = logging.getLogger("tot.planner")
 
+
+# ================= 工具：把日志灌进 agent.debug_log =================
+
+def _dlog(agent, text: str) -> None:
+    """安全追加到 agent.debug_log。"""
+    if agent is None:
+        return
+    try:
+        agent.debug_log.append(text)
+    except Exception:
+        pass
+
+
+class _DebugLogHandler(logging.Handler):
+    """把 logging 记录镜像写入 agent.debug_log。"""
+    def __init__(self, agent, level=logging.DEBUG):
+        super().__init__(level=level)
+        self.agent = agent
+        self.setFormatter(logging.Formatter("%(asctime)s  [planner]  %(message)s"))
+
+    def emit(self, record):
+        try:
+            _dlog(self.agent, self.format(record))
+        except Exception:
+            self.handleError(record)
+
+
+@contextmanager
+def mirror_logs_to_agent(agent, logger_name: str = "tot.planner"):
+    """上下文：把 logger 的输出镜像到 agent.debug_log。"""
+    if agent is None:
+        yield
+        return
+    lg = logging.getLogger(logger_name)
+    h = _DebugLogHandler(agent, level=logging.DEBUG)
+    lg.addHandler(h)
+    try:
+        yield
+    finally:
+        try:
+            lg.removeHandler(h)
+        except Exception:
+            pass
+
+
+# ================= Spy：LLM / Retriever =================
+
+class LLMSpy:
+    """
+    透明包装 llm.invoke(...)：
+      - 打印 label、温度/参数、prompt 全文、token 粗略估计
+      - 打印响应（string 或 JSON）
+      - 写入 agent.debug_log
+    """
+    def __init__(self, base_llm, *, agent, label: str):
+        self.base = base_llm
+        self.agent = agent
+        self.label = label
+        self.call_idx = 0
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def _tok_count(self, text: str) -> Optional[int]:
+        try:
+            enc = getattr(self.base, "enc", None)
+            if enc:
+                return len(enc.encode(text))
+        except Exception:
+            pass
+        return None
+
+    def invoke(self, prompt: str, temperature: Optional[float] = None,
+               expect_json: bool = False, **kw):
+        self.call_idx += 1
+        t = temperature if temperature is not None else getattr(self.base, "temperature", None)
+        tok_n = self._tok_count(prompt)
+        _dlog(self.agent, f"\n[LLM:{self.label}#{self.call_idx}] temperature={t} expect_json={expect_json} extra={kw or {}}")
+        _dlog(self.agent, f"[LLM:{self.label}#{self.call_idx}] PROMPT (len={len(prompt)} chars{', ~'+str(tok_n)+' tok' if tok_n is not None else ''}):\n{prompt}")
+
+        resp = self.base.invoke(prompt, temperature=t, expect_json=expect_json, **kw)
+
+        if isinstance(resp, (dict, list)):
+            _dlog(self.agent, f"[LLM:{self.label}#{self.call_idx}] RESPONSE(JSON): {json.dumps(resp, ensure_ascii=False)}")
+        else:
+            _dlog(self.agent, f"[LLM:{self.label}#{self.call_idx}] RESPONSE(str): {str(resp)}")
+        return resp
+
+
+class RetrieverSpy:
+    """
+    透明包装 Retriever：
+      - 打印每次查询、k、阈值、度量(metric)、模型名
+      - 打印返回候选（id/type/name）与相似度
+      - 写入 agent.debug_log
+    """
+    def __init__(self, base_retriever, *, agent, label: str):
+        self.base = base_retriever
+        self.agent = agent
+        self.label = label
+        self.call_idx = 0
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def _pick_name(self, node: Dict[str, Any]) -> str:
+        nid = str(node.get("id", ""))
+        ntype = str(node.get("type", ""))
+        g = getattr(self.base, "graph", {}) or {}
+        info = (g.get(f"{ntype}_nodes", {}) or {}).get(nid, {}) or {}
+        feats = info.get("features", {}) or {}
+        return (info.get("name") or feats.get("name") or info.get("title")
+                or (feats.get("title") if isinstance(feats.get("title"), str) else "") or "")
+
+    def _embed_info(self, query_text: str) -> Dict[str, Any]:
+        out = {}
+        try:
+            if hasattr(self.base, "_embed_query"):
+                vec = self.base._embed_query(query_text)
+                if vec is not None:
+                    import numpy as np
+                    arr = np.array(vec).reshape(-1)
+                    out["dim"] = int(arr.shape[0])
+                    try:
+                        out["l2_norm"] = float(np.linalg.norm(arr))
+                    except Exception:
+                        pass
+                    out["head"] = [float(x) for x in arr[:8]]
+        except Exception:
+            pass
+        return out
+
+    def _log_results(self, q: str, results: List[Tuple[float, Dict[str, Any]]], k: int, min_score: Optional[float]):
+        self.call_idx += 1
+        metric = getattr(self.base, "metric", None)
+        model  = getattr(self.base, "query_model", None)
+        model_name = getattr(model, "name_or_path", None) or getattr(model, "model_card", None) or str(model)
+        emb = self._embed_info(q)
+
+        _dlog(self.agent, f"\n[RET:{self.label}#{self.call_idx}] metric={metric} model={model_name} k={k} min_score={min_score}")
+        if emb:
+            _dlog(self.agent, f"[RET:{self.label}#{self.call_idx}] query_embed: dim={emb.get('dim')} l2_norm={emb.get('l2_norm')} head8={emb.get('head')}")
+        _dlog(self.agent, f"[RET:{self.label}#{self.call_idx}] QUERY: {q!r}")
+
+        table = []
+        for i, (score, node) in enumerate(results, 1):
+            nid, ntype = node.get("id"), node.get("type")
+            name = node.get("name") or self._pick_name(node)
+            table.append({"rank": i, "score": float(score), "id": nid, "type": ntype, "name": name})
+        _dlog(self.agent, f"[RET:{self.label}#{self.call_idx}] RESULTS: {json.dumps(table, ensure_ascii=False)}")
+
+    # 包装 3 个入口
+    def search_many_score(self, query_text: str, k: int = 4):
+        out = self.base.search_many_score(query_text, k)
+        self._log_results(query_text, out, k, min_score=None)
+        return out
+
+    def search_and_filter(self, query_text: str, k: int = 4, min_score: float = 0.50):
+        pairs = self.base.search_and_filter(query_text, k=k, min_score=min_score)
+        self._log_results(query_text, pairs, k, min_score)
+        return pairs
+
+    def search_single_score(self, query_text: str, top_k: int = 1):
+        score, node = self.base.search_single_score(query_text, top_k)
+        pairs = [] if node is None else [(score, node)]
+        self._log_results(query_text, pairs, top_k, min_score=None)
+        return score, node
+
+    # 兼容旧 API
+    def search_many(self, query_text: str, k: int = 4):
+        return self.base.search_many(query_text, k)
+
+    def search_single(self, query_text: str, top_k: int = 1):
+        return self.base.search_single(query_text, top_k)
+
+
+# ================== 辅助 ==================
 
 def _flatten_relations(relations_obj: Dict[str, Any]) -> List[List[str]]:
     out: List[List[str]] = []
@@ -83,8 +272,9 @@ def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[st
 
     q = question
     def _adjacent(type_txt: str, ent_txt: str) -> bool:
-        pat1 = re.compile(rf"\b{re.escape(type_txt)}\b\W*\b{re.escape(ent_txt)}\b", re.IGNORECASE)
-        pat2 = re.compile(rf"\b{re.escape(ent_txt)}\b\W*\b{re.escape(type_txt)}\b", re.IGNORECASE)
+        import re as _re
+        pat1 = _re.compile(rf"\b{_re.escape(type_txt)}\b\W*\b{_re.escape(ent_txt)}\b", _re.IGNORECASE)
+        pat2 = _re.compile(rf"\b{_re.escape(ent_txt)}\b\W*\b{_re.escape(type_txt)}\b", _re.IGNORECASE)
         return bool(pat1.search(q) or pat2.search(q))
 
     keep: List[str] = []
@@ -102,6 +292,8 @@ def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[st
     return keep
 
 
+# ================== 主流程 ==================
+
 def plan_strong_for_question(
     *,
     question: str,
@@ -111,116 +303,174 @@ def plan_strong_for_question(
     max_hops: int = 8,
     temperature: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """严格强提示：只用『类型+实体』做关系抽取 hints，返回中间产物 bundle。"""
+    """严格强提示：只用『类型+实体』做关系抽取 hints，返回中间产物 bundle，并把关键日志写入 agent.debug_log。"""
     from tot.planner.keyword_extractor import extract_keywords
 
-    # ---- 同步“真实类型 & 特征词表”给 type classifier（关键改动） ----
-    try:
-        _real = list(getattr(graph_cfg, "NODE_TYPES", []))                 # 真实节点类型
-        _feat = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()))      # 特征词表
-        set_node_types(sorted(set(_real)))          # 仅注册真实类型
-        set_feature_names(sorted(set(_feat)))       # 单独注册特征
-    except Exception as e:
-        log.warning("set_node_types / set_feature_names failed: %s", e)
+    qid = getattr(agent, "_qid", "NA")
 
-    # ---- 关键词抽取 ----
-    try:
-        kws = extract_keywords(
-            question, agent.llm, graph_cfg=graph_cfg,
-            temperature=agent.temperature if temperature is None else temperature, max_retry=3,
+    # ---- 用 context manager 把 tot.planner 日志镜像进 agent.debug_log ----
+    with mirror_logs_to_agent(agent):
+        # ---- 同步“真实类型 & 特征词表”给 type classifier（关键改动） ----
+        try:
+            _real = list(getattr(graph_cfg, "NODE_TYPES", []))                 # 真实节点类型
+            _feat = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()))      # 特征词表
+            set_node_types(sorted(set(_real)))          # 仅注册真实类型
+            set_feature_names(sorted(set(_feat)))       # 单独注册特征
+        except Exception as e:
+            log.warning("set_node_types / set_feature_names failed: %s", e)
+
+        # ---- Spies ----
+        kws_llm = LLMSpy(agent.llm, agent=agent, label="extract_keywords") if getattr(agent, "llm", None) else None
+        rel_llm = LLMSpy(agent.llm, agent=agent, label="extract_relations") if getattr(agent, "llm", None) else None
+        sel_llm = LLMSpy(agent.llm, agent=agent, label="plan_selector")     if getattr(agent, "llm", None) else None
+        retr    = RetrieverSpy(agent.retriever, agent=agent, label="resolver+subgraph") if getattr(agent, "retriever", None) else None
+
+        # ---- 关键词抽取 ----
+        try:
+            kws = extract_keywords(
+                question, kws_llm or agent.llm, graph_cfg=graph_cfg,
+                temperature=agent.temperature if temperature is None else temperature, max_retry=3,
+            )
+            if isinstance(kws, dict):
+                kws = kws.get("biomedical_keywords", [])
+        except Exception as e:
+            log.warning("extract_keywords failed: %s", e)
+            kws = []
+        kws = [k for k in (kws or []) if isinstance(k, str) and k.strip()]
+        _dlog(agent, f"[KW] keywords: {kws}")
+
+        # ---- 类型/特征/实体 判别（已 feature-aware）----
+        try:
+            label = classify_keywords(kws or [])
+        except Exception as e:
+            log.warning("classify_keywords failed: %s", e)
+            label = {"types": [], "entities": []}
+        _dlog(agent, f"[TYPE] classified: {json.dumps(label, ensure_ascii=False)}")
+
+        # ---- 仅对“实体”做解析（类型+特征都不进 resolver）----
+        try:
+            ents = resolve_entities(label.get("entities", []), retr or agent.retriever, question, top_k=3) or {}
+        except Exception as e:
+            log.warning("resolve_entities failed: %s", e)
+            ents = {}
+        _dlog(agent, f"[ENT] resolved_entities: {list(ents.keys())}")
+
+        types = list(label.get("types", []) or [])
+        types_raw = types[:]
+        types = _clean_types_by_adjacent(question, ents, types)
+        label["types_raw"] = types_raw
+        label["types"] = types
+
+        hints = _uniq((types or []) + list(ents.keys()))
+        _dlog(agent, f"[HINTS] tokens for relation extractor: {hints}")
+
+        # ---- 关系抽取 ----
+        try:
+            rels_obj = extract_relations_ultra_simple(
+                question, hints, rel_llm or agent.llm, graph_cfg=graph_cfg,
+                temperature=agent.temperature if temperature is None else temperature,
+            )
+            relations_raw  = rels_obj.get("relations", [])
+            relations_flat = _flatten_relations(rels_obj)
+            if (not relations_flat) and isinstance(relations_raw, list):
+                if all(isinstance(r, (list, tuple)) and len(r) == 3 for r in relations_raw):
+                    relations_flat = [list(r) for r in relations_raw]
+        except Exception as e:
+            log.warning("extract_relations_ultra_simple failed: %s", e)
+            relations_raw, relations_flat = [], []
+
+        _dlog(agent, f"[REL] raw: {json.dumps(relations_raw, ensure_ascii=False)}")
+        _dlog(agent, f"[REL] flat: {json.dumps(relations_flat, ensure_ascii=False)}")
+
+        # ---- 子图/计划 ----
+        subgraph = build_subgraph(
+            relations         = relations_flat,
+            graph_cfg         = graph_cfg,
+            type_classifier   = classify_keywords,
+            entity_resolver   = lambda ents_, retriever=None, question="": resolve_entities(
+                ents_, retr or agent.retriever, question, top_k=3
+            ),
+            retriever         = retr or agent.retriever,
+            original_question = question,
+            max_combo         = max_combo,
         )
-        if isinstance(kws, dict):
-            kws = kws.get("biomedical_keywords", [])
-    except Exception as e:
-        log.warning("extract_keywords failed: %s", e)
-        kws = []
-    kws = [k for k in (kws or []) if isinstance(k, str) and k.strip()]
+        _dlog(agent, f"[SUBGRAPH] anchors: {subgraph.get('anchors', [])}")
+        _dlog(agent, f"[SUBGRAPH] size: {{'nodes': {len(subgraph.get('nodes', []))}, 'edges': {len(subgraph.get('edges', []))}}}")
 
-    # ---- 类型/特征/实体 判别（已 feature-aware）----
-    try:
-        label = classify_keywords(kws or [])
-    except Exception as e:
-        log.warning("classify_keywords failed: %s", e)
-        label = {"types": [], "entities": []}
+        try:
+            plan_candidates = build_plans_multi(
+                subgraph=subgraph, graph_cfg=graph_cfg, question=question,
+                max_hops=max_hops, max_joins_per_mid=512, max_variants=8
+            )
+        except Exception as e:
+            log.error("build_plans_multi failed: %s", e)
+            plan_candidates = []
+        _dlog(agent, f"[PLAN] candidates_n: {len(plan_candidates)}")
 
-    # ---- 仅对“实体”做解析（类型+特征都不进 resolver）----
-    try:
-        ents = resolve_entities(label.get("entities", []), agent.retriever, question, top_k=3) or {}
-    except Exception as e:
-        log.warning("resolve_entities failed: %s", e); ents = {}
+        if not plan_candidates:
+            bundle = {
+                "keywords": kws, "label": label, "resolved_entities": ents, "hints": hints,
+                "relations_raw": relations_raw, "relations_flat": relations_flat,
+                "subgraph": subgraph, "plan": {"components": [], "combine": None, "linear": []},
+                "linear": [], "uids": []
+            }
+        else:
+            if len(plan_candidates) >= 2 and sel_llm is not None:
+                try:
+                    # 暂时切换 agent.llm 以便记录 plan 选择的 prompt/响应
+                    orig_llm = agent.llm
+                    agent.llm = sel_llm
+                    sel = select_plan_with_llm(
+                        question=question, plans=plan_candidates, agent=agent,
+                        graph_cfg=graph_cfg, subgraph=subgraph, temperature=0.0
+                    )
+                    plan = sel["selected_plan"]
+                    _dlog(agent, f"[PLAN] selected_index: {sel.get('selected_index')}")
+                except Exception as e:
+                    log.warning("select_plan_with_llm failed: %s", e)
+                    plan = plan_candidates[0]["plan"]
+                finally:
+                    agent.llm = orig_llm
+            else:
+                plan = plan_candidates[0]["plan"]
 
-    types = list(label.get("types", []) or [])
-    types_raw = types[:]
-    types = _clean_types_by_adjacent(question, ents, types)
-    label["types_raw"] = types_raw
-    label["types"] = types
+            linear = plan.get("linear") or []
+            if not linear:
+                for comp in plan.get("components", []) or []:
+                    linear.extend(comp.get("linear", []) or [])
 
-    hints = _uniq((types or []) + list(ents.keys()))
+            _dlog(agent, f"[PLAN] linear.len: {len(linear)}")
+            _dlog(agent, f"[PLAN] uids: {[s.get('uid') for s in linear]}")
 
-    # ---- 关系抽取 ----
-    try:
-        rels_obj = extract_relations_ultra_simple(
-            question, hints, agent.llm, graph_cfg=graph_cfg,
-            temperature=agent.temperature if temperature is None else temperature,
-        )
-        relations_raw  = rels_obj.get("relations", [])
-        relations_flat = _flatten_relations(rels_obj)
-        if (not relations_flat) and isinstance(relations_raw, list):
-            if all(isinstance(r, (list, tuple)) and len(r) == 3 for r in relations_raw):
-                relations_flat = [list(r) for r in relations_raw]
-    except Exception as e:
-        log.warning("extract_relations_ultra_simple failed: %s", e)
-        relations_raw, relations_flat = [], []
+            bundle = {
+                "keywords": kws,
+                "label": label,
+                "resolved_entities": ents,
+                "hints": hints,
+                "relations_raw": relations_raw,
+                "relations_flat": relations_flat,
+                "subgraph": subgraph,
+                "plan": plan,
+                "linear": linear,
+                "uids": [s.get("uid") for s in linear],
+                "plan_candidates_n": len(plan_candidates),
+            }
 
-    # ---- 子图/计划 ----
-    subgraph = build_subgraph(
-        relations         = relations_flat,
-        graph_cfg         = graph_cfg,
-        type_classifier   = classify_keywords,
-        entity_resolver   = lambda ents_, retriever=None, question="": resolve_entities(
-            ents_, agent.retriever, question, top_k=3
-        ),
-        retriever         = agent.retriever,
-        original_question = question,
-        max_combo         = max_combo,
-    )
+        # 在 driver 内部也尝试注入一次 [BOOT/INJECT]（若 run.py 已注入，会跳过）
+        try:
+            if agent is not None and not getattr(agent, "_planner_injected", False):
+                inject_boot_log(
+                    agent=agent, qid=str(qid), question=question,
+                    bundle=bundle, extra={"max_combo": max_combo, "max_hops": max_hops}
+                )
+                setattr(agent, "_planner_injected", True)
+        except Exception:
+            pass
 
-    plan_candidates = build_plans_multi(
-        subgraph=subgraph, graph_cfg=graph_cfg, question=question,
-        max_hops=max_hops, max_joins_per_mid=512, max_variants=8
-    )
+        return bundle
 
-    if len(plan_candidates) >= 2:
-        sel = select_plan_with_llm(
-            question=question, plans=plan_candidates, agent=agent,
-            graph_cfg=graph_cfg, subgraph=subgraph, temperature=0.0
-        )
-        plan = sel["selected_plan"]
-        selection_meta = {"selected_index": sel["selected_index"], "llm_parsed": sel["parsed"]}
-    else:
-        plan = plan_candidates[0]["plan"]
-        selection_meta = {"selected_index": 1, "llm_parsed": {"auto": True}}
 
-    linear = plan.get("linear") or []
-    if not linear:
-        for comp in plan.get("components", []) or []:
-            linear.extend(comp.get("linear", []) or [])
-
-    return {
-        "keywords": kws,
-        "label": label,
-        "resolved_entities": ents,
-        "hints": hints,
-        "relations_raw": relations_raw,
-        "relations_flat": relations_flat,
-        "subgraph": subgraph,
-        "plan": plan,
-        "linear": linear,
-        "uids": [s.get("uid") for s in linear],
-        "plan_candidates_n": len(plan_candidates),
-        "selection": selection_meta,
-    }
-
+# ================== 注入 [BOOT/INJECT] ==================
 
 def inject_boot_log(
     *,
@@ -233,9 +483,9 @@ def inject_boot_log(
     """把快照注入 debug_log 顶部（原样保留）。"""
     subgraph = bundle["subgraph"]
     linear   = bundle["linear"]
-    uids     = bundle["uids"]
-    relations_raw  = bundle["relations_raw"]
-    relations_flat = bundle["relations_flat"]
+    uids     = bundle.get("uids", [])
+    relations_raw  = bundle.get("relations_raw", [])
+    relations_flat = bundle.get("relations_flat", [])
     hints          = bundle.get("hints", [])
     kws            = bundle.get("keywords", [])
     label          = bundle.get("label", {})
@@ -243,7 +493,7 @@ def inject_boot_log(
 
     def _brief_plan(linear_steps):
         lines = []
-        for s in linear_steps:
+        for s in linear_steps or []:
             kind = s.get("kind")
             uid  = s.get("uid")
             if kind == "retrieve":
@@ -297,21 +547,24 @@ def inject_boot_log(
     inject.append(
         f"[INJECT] subgraph: anchors={anchors_show}  nodes={len(subgraph.get('nodes', []))}  edges={len(subgraph.get('edges', []))}"
     )
-    inject.append(f"[INJECT] plan_linear.len={len(linear)}  uids={uids}")
+    inject.append(f"[INJECT] plan_linear.len={len(linear or [])}  uids={uids}")
     inject.append(f"[INJECT] anchors_readable={[f'{a}({_safe_name(a)})' for a in (anchors_show or [])]}")
     if extra:
         inject.append(f"[INJECT] args: {extra}")
 
     expected_objs = len({o for (_, _, o) in relations_flat}) if relations_flat else 0
-    kinds = [s.get("kind") for s in linear]
+    kinds = [s.get("kind") for s in (linear or [])]
     if expected_objs >= 2 and "postprocess" not in kinds:
         inject.append("[INJECT][WARN] no postprocess (INTERSECT) despite multi-target relations")
     if isinstance(anchors_show, list) and len(anchors_show) < expected_objs:
         inject.append(f"[INJECT][WARN] fewer anchors ({len(anchors_show)}) than relation objects ({expected_objs})")
 
-    for line in _brief_plan(linear):
+    for line in _brief_plan(linear or []):
         inject.append("[INJECT] " + line)
 
-    agent.debug_log[:0] = inject
+    # 头部注入；避免重复
+    if not getattr(agent, "_planner_injected", False):
+        agent.debug_log[:0] = inject
+
 
 
