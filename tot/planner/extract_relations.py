@@ -53,7 +53,7 @@ def extract_relations_ultra_simple(
     """
     system_prompt = (
     "You are an extraction agent.\n"
-    "Only use the EXACT entity names below (case-insensitive ok).\n"
+    "Only use the Tokens below and find they relations with each other.\n"
     "Return ONE JSON with key \"relations\" and nothing else.\n"
     "Each relation = [Subject, Predicate, ObjectOrList].\n"
     "Predicate must be a short verb or prepositional phrase copied from the question"
