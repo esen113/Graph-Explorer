@@ -19,7 +19,14 @@ def _pick_dtype(user_dtype: str = "auto") -> torch.dtype:
     if val in {"fp16", "float16"}:
         return torch.float16
     # auto
-    return torch.bfloat16 if torch.cuda.is_available() else torch.float16
+    cuda_mod = getattr(torch, "cuda", None)
+    is_available = False
+    if cuda_mod is not None:
+        try:
+            is_available = bool(cuda_mod.is_available())
+        except Exception:
+            is_available = False
+    return torch.bfloat16 if is_available else torch.float16
 
 
 def _auto_pick_attn_impl() -> str:
@@ -160,12 +167,15 @@ class ChatHFWrapper:
 
         self.max_new_tokens = max_new_tokens
 
+        attn_impl = getattr(getattr(self.model, "config", None), "_attn_implementation", None)
+        torch_version = getattr(torch, "__version__", "0")
+        cuda_version = getattr(getattr(torch, "version", None), "cuda", None)
         logger.warning(
             "LLM ready: attn=%s, dtype=%s, torch=%s cuda=%s, alloc_conf=%s, do_sample=%s, temp=%s, top_p=%s, pad_id=%s",
-            getattr(self.model.config, "_attn_implementation", None),
+            attn_impl,
             str(getattr(self.model, "dtype", torch_dtype)),
-            torch.__version__,
-            getattr(torch.version, "cuda", None),
+            torch_version,
+            cuda_version,
             os.getenv("PYTORCH_CUDA_ALLOC_CONF"),
             self.do_sample,
             self.temperature,
@@ -207,7 +217,8 @@ class ChatHFWrapper:
             except Exception:
                 pass
 
-        pad = self._as_int_token_id(getattr(mdl.generation_config, "pad_token_id", None))
+        gen_cfg = getattr(mdl, "generation_config", None)
+        pad = self._as_int_token_id(getattr(gen_cfg, "pad_token_id", None))
         if pad is not None and pad >= 0:
             return pad
 
@@ -215,10 +226,11 @@ class ChatHFWrapper:
         if tpad is not None and tpad >= 0:
             return tpad
 
-        eos = self._as_int_token_id(getattr(mdl.generation_config, "eos_token_id", None))
-        if eos is None:
-            raise ValueError("Cannot resolve a valid pad/eos token id.")
-        return eos
+        eos = self._as_int_token_id(getattr(gen_cfg, "eos_token_id", None))
+        if eos is not None and eos >= 0:
+            return eos
+        # final fallback
+        return 0
 
     def _model_ctx_len(self, mdl) -> int:
         cfg = getattr(mdl, "config", None)
@@ -334,10 +346,25 @@ class ChatHFWrapper:
         )
 
         # 重新创建 mask（因 ids 可能被截断）
-        attn_mask = torch.ones_like(ids, dtype=torch.long, device=ids.device)
+        try:
+            attn_mask = torch.ones_like(ids, dtype=torch.long, device=ids.device)
+        except Exception:
+            pad_id = getattr(self, "pad_id", 0)
+            try:
+                attn_mask = (ids != pad_id).to(
+                    dtype=torch.long, device=getattr(ids, "device", None)
+                )
+            except Exception:
+                attn_mask = ids
 
-        with torch.inference_mode():
-            out = mdl.generate(input_ids=ids, attention_mask=attn_mask, **gen)
+        inf_ctx = getattr(torch, "inference_mode", None)
+        from contextlib import nullcontext
+        ctx = inf_ctx() if callable(inf_ctx) else nullcontext()
+        with ctx:
+            try:
+                out = mdl.generate(input_ids=ids, attention_mask=attn_mask, **gen)
+            except TypeError:
+                out = mdl.generate(ids, attention_mask=attn_mask, **gen)
 
         reply = self.tok.decode(out[0][ids.shape[-1]:], skip_special_tokens=True).strip()
 
