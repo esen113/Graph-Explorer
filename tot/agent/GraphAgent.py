@@ -341,8 +341,8 @@ class GraphAgent:
         #  (如有其它方式存储罕见关系，可在此补充遍历 self.graph)
         # -----------------------------------------------------------------
 
-        # 目前先把所有关系都视作可双向
-        self.undirected_relations: Set[str] = set(self.allowed_relations)
+        SYMM_REL_HINTS = {"also_viewed_item", "co_viewed", "co_cited"}  # 视数据集调整
+        self.undirected_relations: Set[str] = {r for r in self.allowed_relations if r in SYMM_REL_HINTS}
         # 开关：是否启用自动反跳
         self.auto_reverse_enabled = True
 
@@ -350,6 +350,20 @@ class GraphAgent:
         """供 run.py 在构造后注入只读索引检索器"""
         self.retriever = retriever
         return self
+
+    def _safe_node_type(self, nid: str) -> str:
+        t = self.g_evidence.get(nid, {}).get("type", "")
+        if t:
+            return t
+        try:
+            t = self.gfunc.get_type(nid) or ""
+        except Exception:
+            t = ""
+        if t:
+            return t
+        info = self.gfunc.graph_index.get(nid) or {}
+        feats = info.get("features", {}) or {}
+        return feats.get("node_type", "") or ""
 
     # ======★ 状态初始化与重置 ★======
     def _init_state(self):
@@ -844,7 +858,8 @@ class GraphAgent:
                     return (False, "invalid_node_type")
 
         # 3) neighbor existence (only enforced for directed relations)
-        neigh = self.gfunc.graph_index[node_id]["neighbors"]
+        info = self.gfunc.graph_index.get(node_id) or {}
+        neigh = info.get("neighbors", {}) or {}
         if rel not in self.undirected_relations:
             if rel not in neigh or not neigh[rel]:
                 return (False, "no_such_neighbor")
@@ -1127,13 +1142,7 @@ class GraphAgent:
                 )
             new_types = []
             if self.detector and self.detector.enabled and progress:
-                new_types = [
-                    self.g_evidence.get(nid, {}).get(
-                        "type",
-                        self.gfunc.graph_index[nid]["features"].get("node_type", ""),
-                    )
-                    for nid in newly_added_ids
-                ]
+                new_types = [self._safe_node_type(nid) for nid in newly_added_ids]
             # ---- (新增) 与线性步骤对齐：检索锚点完成登记 ----
             if self.detector and getattr(self.detector, "current_step", None):
                 cur_step = self.detector.current_step()
@@ -1326,13 +1335,7 @@ class GraphAgent:
                 )
             new_types = []
             if self.detector and self.detector.enabled and progress:
-                new_types = [
-                    self.g_evidence.get(nid, {}).get(
-                        "type",
-                        self.gfunc.graph_index[nid]["features"].get("node_type", ""),
-                    )
-                    for nid in newly_added_ids
-                ]
+                new_types = [self._safe_node_type(nid) for nid in newly_added_ids]
             # ---- (新增) 与线性步骤对齐：Hop 产物集合的 by_step 实锚 ----
             if self.detector and getattr(self.detector, "current_step", None):
                 cur_step = self.detector.current_step()
