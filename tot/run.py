@@ -13,10 +13,9 @@ os.environ.setdefault(
 os.environ.setdefault("TOT_CUDA_GC", "auto")
 
 # === 16k 滑窗软截断的默认环境参数（可被外部覆盖） ===
-os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")  # 总上下文预算（原 24000 → 16384）
+os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")  # 总上下文预算
 os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
-# 生成余量默认留给 wrapper 根据 max_new_tokens 动态确定；如要固定可解开下一行：
-# os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")
+# os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")   # 若需固定可开启
 
 import json
 import argparse
@@ -79,7 +78,7 @@ def main():
     ap.add_argument("--llm_version", default="gpt-3.5-turbo")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max_steps", type=int, default=10)
-    ap.add_argument("--zero_shot", action="store_true")
+    ap.add_argument("--zero_shot", action="true" if os.getenv("TOT_ZERO_SHOT","0")=="1" else "store_true")
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--save_file", required=True)
 
@@ -212,6 +211,9 @@ def main():
         agent._qid = qid
 
         agent._hard_reset()
+        # 每题清掉「已注入」标记
+        if hasattr(agent, "_planner_injected"):
+            delattr(agent, "_planner_injected")
 
         list_handler = ListHandler(agent.debug_log)
         planner_logger.addHandler(list_handler)
@@ -221,7 +223,7 @@ def main():
             t3 = time.time()
         bundle = plan_strong_for_question(
             question=question,
-            agent=agent,
+            agent=agent,         # ★ 把 GraphAgent 传入
             graph_cfg=graph_cfg,
             max_combo=args.max_combo,
             max_hops=args.max_hops,
@@ -230,13 +232,17 @@ def main():
         if idx == 0:
             logging.info("TIMER first LLM call: %.1fs", time.time() - t3)
 
-        agent.plan_linear = bundle["linear"]
+        # 把 planner 结果喂给 agent
+        agent.plan_linear = bundle.get("linear", [])
         agent.entity_hint = bundle.get("resolved_entities", {}) or {}
 
-        inject_boot_log(
-            agent=agent, qid=qid, question=question,
-            bundle=bundle, extra={"max_combo": args.max_combo, "max_hops": args.max_hops}
-        )
+        # 在 driver 里已尝试注入；此处仅在尚未注入时再注入一次（去重）
+        if not getattr(agent, "_planner_injected", False):
+            inject_boot_log(
+                agent=agent, qid=qid, question=question,
+                bundle=bundle, extra={"max_combo": args.max_combo, "max_hops": args.max_hops}
+            )
+            setattr(agent, "_planner_injected", True)
 
         try:
             agent.run(question, gt_answer)
@@ -261,9 +267,9 @@ def main():
             except Exception:
                 pass
 
-        # ===== 补丁 A：题目级显存清理（稳定长跑） =====
+        # ===== 题目级显存清理（稳定长跑） =====
         try:
-            import torch as _torch, gc as _gc  # 局部导入，避免无 CUDA 环境报错
+            import torch as _torch, gc as _gc
             flag = os.getenv("TOT_CUDA_GC", "0").lower()
             if flag == "1":
                 _torch.cuda.empty_cache()
@@ -274,7 +280,6 @@ def main():
                     alloc = _torch.cuda.memory_allocated()
                     reserv = _torch.cuda.memory_reserved()
                     frag = reserv - alloc
-                    # 碎片 > 6GB 或 碎片比例 > 40% 时清理
                     if frag > 6 * 1024**3 or (reserv > 0 and frag / reserv > 0.40):
                         _torch.cuda.empty_cache()
                         _torch.cuda.reset_peak_memory_stats()
@@ -282,7 +287,7 @@ def main():
         except Exception:
             pass
 
-        # 保存日志
+        # 保存链路与日志
         if not hasattr(agent, "root") or agent.root is None:
             raise RuntimeError("agent has no root node; ensure agent.run(...) sets self.root")
 
