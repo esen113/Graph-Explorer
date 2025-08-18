@@ -22,8 +22,7 @@ Tokens:
 assistant: {"relations": [
   ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ","under","brand"],
   ["items","under","brand"],
-
-  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ","under","category"],   # feature, not an edge
+  ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ","under","category"], 
   ["items","under","category"]
 ]}
 """.strip()
