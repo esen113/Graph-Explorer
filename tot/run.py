@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 # tot/run.py —— 只使用预构建索引 (flatip.index + meta.pkl)
 import os
 import time  # ← TIMER
@@ -64,6 +65,14 @@ def _trace_single_chain(root_node):
     return chain
 
 
+# NEW: 本地简易 dlog（与 planner 里的 _dlog 一致语义）
+def _dlog(agent, text: str) -> None:
+    try:
+        agent.debug_log.append(text)
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser("Run Single-line TOT with Reflection (GraphAgent)")
     ap.add_argument("--dataset", "--data", dest="dataset", default="biomedical",
@@ -78,7 +87,9 @@ def main():
     ap.add_argument("--llm_version", default="gpt-3.5-turbo")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max_steps", type=int, default=10)
-    ap.add_argument("--zero_shot", action="true" if os.getenv("TOT_ZERO_SHOT","0")=="1" else "store_true")
+    # 修复 action 写法，允许通过环境变量控制默认值
+    ap.add_argument("--zero_shot", action="store_true",
+                    default=(os.getenv("TOT_ZERO_SHOT", "0") == "1"))
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--save_file", required=True)
 
@@ -218,9 +229,10 @@ def main():
         list_handler = ListHandler(agent.debug_log)
         planner_logger.addHandler(list_handler)
 
-        # TIMER: 记录“第一次 LLM 调用”耗时（以计划阶段为准）
+        # ===== Planner 阶段 =====
         if idx == 0:
             t3 = time.time()
+
         bundle = plan_strong_for_question(
             question=question,
             agent=agent,         # ★ 把 GraphAgent 传入
@@ -229,6 +241,7 @@ def main():
             max_hops=args.max_hops,
             temperature=agent.temperature,
         )
+
         if idx == 0:
             logging.info("TIMER first LLM call: %.1fs", time.time() - t3)
 
@@ -243,6 +256,9 @@ def main():
                 bundle=bundle, extra={"max_combo": args.max_combo, "max_hops": args.max_hops}
             )
             setattr(agent, "_planner_injected", True)
+
+        # 分隔线：切换到 Agent 执行段
+        _dlog(agent, "\n---------- [SWITCH → AGENT/RUN BEGIN] ----------")
 
         try:
             agent.run(question, gt_answer)
@@ -262,6 +278,8 @@ def main():
                 planner_logger.removeHandler(list_handler)
                 raise
         finally:
+            # 分隔线：Agent 执行段结束
+            _dlog(agent, "---------- [AGENT/RUN END] ----------")
             try:
                 planner_logger.removeHandler(list_handler)
             except Exception:
@@ -346,6 +364,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
