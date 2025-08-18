@@ -24,6 +24,7 @@ assistant: {"relations": [
   ["items","under","brand"],
   ["KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ","under","category"], 
   ["items","under","category"]
+  ]}
 Example >>
 Query: What is the most popular category name of the bought-together items with "TrailPro WM62 MTB Shoes - Women's"?
 Tokens:
@@ -33,8 +34,7 @@ Tokens:
 assistant: {"relations": [
   ["TrailPro WM62 MTB Shoes - Women's","bought_together_item","item"],
   ["items","under","category"]
-]}
-]}
+  ]}
 """.strip()
 
 KEYWORD_FEWSHOTS = (
