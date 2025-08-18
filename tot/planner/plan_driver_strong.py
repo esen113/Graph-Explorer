@@ -7,6 +7,7 @@ plan_driver_strong.py —— 强提示版 planner 驱动（严格，带全量可
   - _dlog / _DebugLogHandler / mirror_logs_to_agent：把 tot.planner 日志镜像进 agent.debug_log
   - LLMSpy：记录所有 LLM 调用的 prompt + 响应（关键词/关系/计划选择）
   - RetrieverSpy：记录每次 Sentence-Transformers/FAISS 检索的相似度与候选详情
+  - [NEW] _log_type_similarity：记录 “关键词 ↔ 类型名(NODE_TYPES)” 的向量相似度矩阵 (基于 retriever 的嵌入)
   - plan_strong_for_question 流程自动写入 debug_log，并（一次性）注入 [BOOT/INJECT] 快照
 """
 
@@ -16,6 +17,8 @@ import re
 import json
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np  # NEW: 用于相似度计算
 
 from tot.planner.planner_builder import build_plan, build_plans_multi
 from tot.planner.subgraph_builder import build_subgraph
@@ -149,7 +152,6 @@ class RetrieverSpy:
             if hasattr(self.base, "_embed_query"):
                 vec = self.base._embed_query(query_text)
                 if vec is not None:
-                    import numpy as np
                     arr = np.array(vec).reshape(-1)
                     out["dim"] = int(arr.shape[0])
                     try:
@@ -292,6 +294,67 @@ def _clean_types_by_adjacent(question: str, ents: Dict[str, Any], types: List[st
     return keep
 
 
+# ================== NEW：Type ↔ Keyword 相似度日志 ==================
+
+def _log_type_similarity(
+    *,
+    agent,
+    retriever,
+    graph_cfg,
+    keywords: List[str],
+    topn: int = 5
+) -> None:
+    """
+    使用 retriever 的嵌入模型，对每个 keyword 与每个 NODE_TYPES 类型名做相似度。
+    将 TopN 结果写入 agent.debug_log，便于解释 type classifier 的判定依据。
+    """
+    try:
+        if retriever is None or not hasattr(retriever, "_embed_query"):
+            _dlog(agent, "[TYPE/SIM] disabled: retriever has no _embed_query")
+            return
+
+        types_all = list(getattr(graph_cfg, "NODE_TYPES", []) or [])
+        if not types_all:
+            _dlog(agent, "[TYPE/SIM] skipped: graph_cfg.NODE_TYPES is empty")
+            return
+
+        metric = getattr(retriever, "metric", "ip")
+        model  = getattr(retriever, "query_model", None)
+        model_name = getattr(model, "name_or_path", None) or getattr(model, "model_card", None) or str(model)
+
+        _dlog(agent, f"[TYPE/SIM] using retriever embedding model={model_name} metric={metric}")
+        # 预嵌入类型名
+        type_vecs: Dict[str, np.ndarray] = {}
+        for t in types_all:
+            vec = retriever._embed_query(t)
+            if vec is None:
+                continue
+            arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+            n = float(np.linalg.norm(arr)) + 1e-12
+            type_vecs[t] = arr / n
+
+        for kw in keywords or []:
+            try:
+                vkw = retriever._embed_query(kw)
+                if vkw is None:
+                    continue
+                vkw = np.asarray(vkw, dtype=np.float32).reshape(-1)
+                vkw = vkw / (float(np.linalg.norm(vkw)) + 1e-12)
+
+                scores: List[Tuple[str, float]] = []
+                for t, vt in type_vecs.items():
+                    # Normalize 后内积即 Cosine，相容 "ip"/"cosine"
+                    s = float(np.dot(vkw, vt))
+                    scores.append((t, s))
+                scores.sort(key=lambda x: x[1], reverse=True)
+                tops = ", ".join(f"{t}:{s:.3f}" for t, s in scores[:topn])
+                _dlog(agent, f"[TYPE/SIM] {kw!r}  →  {tops}")
+            except Exception as _:
+                pass
+    except Exception as e:
+        _dlog(agent, f"[TYPE/SIM] failed: {e}")
+
+
 # ================== 主流程 ==================
 
 def plan_strong_for_question(
@@ -307,6 +370,9 @@ def plan_strong_for_question(
     from tot.planner.keyword_extractor import extract_keywords
 
     qid = getattr(agent, "_qid", "NA")
+
+    # 明确分段：Planner 日志开始
+    _dlog(agent, "\n========== [PLANNER/BEGIN] ==========")
 
     # ---- 用 context manager 把 tot.planner 日志镜像进 agent.debug_log ----
     with mirror_logs_to_agent(agent):
@@ -338,6 +404,13 @@ def plan_strong_for_question(
             kws = []
         kws = [k for k in (kws or []) if isinstance(k, str) and k.strip()]
         _dlog(agent, f"[KW] keywords: {kws}")
+
+        # ---- NEW: 记录 “关键词 ↔ 类型名” 相似度证据 ----
+        try:
+            _log_type_similarity(agent=agent, retriever=retr or agent.retriever,
+                                 graph_cfg=graph_cfg, keywords=kws)
+        except Exception:
+            pass
 
         # ---- 类型/特征/实体 判别（已 feature-aware）----
         try:
@@ -467,6 +540,9 @@ def plan_strong_for_question(
         except Exception:
             pass
 
+        # 明确分段：Planner 日志结束
+        _dlog(agent, "========== [PLANNER/END] ==========")
+
         return bundle
 
 
@@ -565,6 +641,7 @@ def inject_boot_log(
     # 头部注入；避免重复
     if not getattr(agent, "_planner_injected", False):
         agent.debug_log[:0] = inject
+
 
 
 
