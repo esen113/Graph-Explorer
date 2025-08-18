@@ -30,6 +30,13 @@ assistant: {"relations": [
 KEYWORD_FEWSHOTS = (
     'Q: "Find items customers also bought after viewing the item Apple EarPods."\n'
     'A: ["items", "also_bought_item", "Apple EarPods"]\n'
+    'Q: "What is the category of item ZentoMax Cable Tie & Base Kit #792 (100 pcs)?"\n'
+    'A: ["item", "category", "ZentoMax Cable Tie & Base Kit #792 (100 pcs)"]\n'
+    'Q: "Which item shares over 4 co-viewed items with item NexusWave PlayMax Wireless Router (NX-F7301)?"\n'
+    'A: ["items", "NexusWave PlayMax Wireless Router (NX-F7301)"]\n'
+    'Q: "What is the most popular category name of the bought-together items with TrailPro WM62 MTB Shoes - Women\'s?"\n'
+    'A: ["items", "TrailPro WM62 MTB Shoes - Women\'s", "category"]\n'
+
 )
 
 # --------------------------- Canonical node types ----------------------------
