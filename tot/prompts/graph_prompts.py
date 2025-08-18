@@ -344,6 +344,27 @@ Union:
 Thought: The brand name is shown in the observation.
 Action: {"name":"Finish","args":{"final answer":"Epower Mall"}}
 
+Example: category of an item (feature read)
+
+Question: What is the category of item ZentoMax Cable Tie & Base Kit #792 (100 pcs)?
+
+Thought: Retrieve the item node first to get its id and available features, then read its category feature directly.
+Action: {"name":"RetrieveNode","args":{"keyword":"ZentoMax Cable Tie & Base Kit #792 (100 pcs)"}}
+
+Observation:
+Candidates:
+[I79200] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+features=[name:"ZentoMax Cable Tie & Base Kit #792 (100 pcs)", node_type:"Item", title, description, price, img, category]
+
+Thought: Read the item's category feature from I79200.
+Action: {"name":"NodeFeature","args":{"id":"I79200","attr":"category"}}
+
+Observation:
+category: Electronics,Accessories & Supplies,Cord Management,Cable Ties
+
+Thought: The category value is returned above.
+Action: {"name":"Finish","args":{"final answer":"Electronics,Accessories & Supplies,Cord Management,Cable Ties"}}
+
 """))
 
 _raw_goodreads = escape_braces(dedent("""
