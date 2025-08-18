@@ -13,13 +13,6 @@ Graph configuration for the DBLP dataset (edge-key relations, no predicate strin
 
 # ========================= Few-shots（可选） =========================
 RELATION_FEWSHOTS = """
-Example 1 >>
-Query: What is the number of papers cited by the paper "The roofline model for oceanic climate applications"?
-Tokens:
-- paper
-- The roofline model for oceanic climate applications
-assistant: {"relations": [["The roofline model for oceanic climate applications","cited by","paper"]]}
-
 Example 2 >>
 Query: What is the most frequently cited paper written by Amanda Minter at Harvard TH Chan Sch Publ Hlth?
 Tokens:
@@ -32,18 +25,32 @@ assistant: {"relations": [
   ["paper","cited by","paper"]
 ]}
 
-Example 3 >>
-Query: The most quoted paper of Anna Bogacka in School of English & Center for Speech and Language Processing is what?
+Example 4 >>
+Query: Who has written both the "Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems" and "Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC" papers?
 Tokens:
-- paper
-- Anna Bogacka
-- School of English & Center for Speech and Language Processing
+- author
+- Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems
+- Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC
 assistant: {"relations": [
-  ["Anna Bogacka","in","School of English & Center for Speech and Language Processing"],
-  ["Anna Bogacka","writes","paper"],
-  ["paper","cited by","paper"]
+  ["Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems","written by","author"],
+  ["Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC","written by","author"]
+]}
+
+Example 5 >>
+Query: Who within Dept. of Electrical & Computer Engineering, University of Toronto has the highest number of collaborations with author Elena Petrova?
+Tokens:
+- author
+- organization
+- Elena Petrova
+- Dept. of Electrical & Computer Engineering, University of Toronto
+assistant: {"relations": [
+  ["Elena Petrova","in","Dept. of Electrical & Computer Engineering, University of Toronto"],
+  ["author","in","Dept. of Electrical & Computer Engineering, University of Toronto"],
+  ["Elena Petrova","writes","paper"],
+  ["author","writes","paper"]
 ]}
 """.strip()
+
 
 KEYWORD_FEWSHOTS = """
 Q: "Where has the paper 'On the evaluation of the Eigenvalues of a banded toeplitz block matrix' been published?"
@@ -51,6 +58,14 @@ A: ["paper", "venue", "On the evaluation of the Eigenvalues of a banded toeplitz
 
 Q: "Can you tell me the affiliation of the researcher Coke Ferreiro?"
 A: ["author", "organization", "Coke Ferreiro"]
+
+Q: "Who has written both the \\"Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems\\" and \\"Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC\\" papers?"
+A: ["paper", "paper", "author", "Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems", "Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC"]
+
+Q: "Who within Dept. of Electrical & Computer Engineering, University of Toronto has the highest number of collaborations with author Elena Petrova?"
+A: ["author", "organization", "Elena Petrova", "Dept. of Electrical & Computer Engineering, University of Toronto"]
+
+
 """.strip()
 
 # ========================= Graph schema =========================
