@@ -118,12 +118,6 @@ RELATION_ALIASES = {
     "references": "references",
     "cited by": "cited_by",
     "quoted by": "cited_by",
-
-    # affiliation（feature，而非边）
-    "affiliation": "organization",
-    "works at": "organization",
-    "at organization": "organization",
-    "in": "organization",
 }
 
 # ========================= Feature-as-pseudo-node =========================
