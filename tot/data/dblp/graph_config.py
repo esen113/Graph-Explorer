@@ -127,7 +127,7 @@ RELATION_ALIASES = {
 }
 
 # ========================= Feature-as-pseudo-node =========================
-FEATURE_NODE_TYPES = {"abstract", "keywords", "lang", "year", "organization"}
+FEATURE_NODE_TYPES = {"abstract", "keywords", "lang", "year"}
 NODETYPE_KEYWORDS |= {t.lower() for t in FEATURE_NODE_TYPES}
 
 FEATURE_EDGE_MAP = {
@@ -135,7 +135,6 @@ FEATURE_EDGE_MAP = {
     ("paper", "keywords"): {"rel": "paper-has_keywords-keywords", "attr": "keywords"},
     ("paper", "lang"):     {"rel": "paper-has_lang-lang",         "attr": "lang"},
     ("paper", "year"):     {"rel": "paper-has_year-year",         "attr": "year"},
-    ("author", "organization"): {"rel": "author-has_organization-organization", "attr": "organization"},
 }
 
 FEATURE_OF = {
@@ -143,7 +142,6 @@ FEATURE_OF = {
     "keywords": {"base": "paper", "attr": "keywords"},
     "lang":     {"base": "paper", "attr": "lang"},
     "year":     {"base": "paper", "attr": "year"},
-    "organization": {"base": "author", "attr": "organization"},
 }
 
 
