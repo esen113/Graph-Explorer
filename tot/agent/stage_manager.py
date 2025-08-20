@@ -133,11 +133,15 @@ class StageManager:
             # advance detector before starting the new stage
             finished_uid = det.next_milestone()
             if finished_uid:
-                det.feed_types([finished_uid])
+                try:
+                    det.feed_types([finished_uid])
+                except Exception:
+                    pass
             nxt = det.current()
-            if not self.stack or self.stack[-1].milestone.get("idx") != nxt["idx"]:
-                self.agent._log("stage", f"auto_switch \u2192 idx={nxt['idx']} {nxt['nxt']}")
-                self.start_stage(node, milestone=nxt)
+            if isinstance(nxt, dict) and ("idx" in nxt):
+                if (not self.stack) or ((self.stack[-1].milestone or {}).get("idx") != nxt.get("idx")):
+                    self.agent._log("stage", f"auto_switch \u2192 idx={nxt.get('idx')} {nxt.get('nxt')}")
+                    self.start_stage(node, milestone=nxt)
         # 无论是否切换，都刷新一次 hint 以便下一轮提示更准确
         if det and det.enabled:
             stage.stage_hint = (det.hint() or "").strip()
@@ -311,8 +315,21 @@ class StageManager:
         if cur.branch_budget[node] == self.EXHAUSTED:
             return self.EXHAUSTED
 
-        # B. 正常扣 1
+        # B. 正常扣 1（打点：预算前后）
+        logger.debug(
+            "STAGE/TICK",
+            extra={
+                "stage_k": cur.k,
+                "branch_idx": cur.branch_idx,
+                "node_id": id(node),
+                "budget_before": cur.branch_budget.get(node),
+            },
+        )
         cur.branch_budget[node] -= 1
+        logger.debug(
+            "STAGE/TICK",
+            extra={"node_id": id(node), "budget_after": cur.branch_budget.get(node)},
+        )
 
         # C. 刚好扣到 0 ——> 立刻多分枝（仅首次）
         if cur.branch_budget[node] == 0 and not cur.spawned:
@@ -376,9 +393,13 @@ class StageManager:
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
             stage.stage_hint = (self.agent.detector.hint() or "").strip()
 
-        prompt = build_branch_gen_prompt(
-            self.agent, stage, ctx_chars=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS)
-        )
+        try:
+            prompt = build_branch_gen_prompt(
+                self.agent, stage, ctx_chars=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS)
+            )
+        except Exception as e:
+            self.agent._log("stage", f"branch_prompt_fail: {e}")
+            prompt = ""
 
         # ==== DEBUG: 记录分支生成 prompt ====
         # 避免过长占日志，这里截到 1200 字符，可自行调
@@ -429,7 +450,7 @@ class StageManager:
                 node = SearchNode(
                     new_state,
                     delta=delta,
-                    depth=stage.ventry_node.depth,
+                    depth=stage.ventry_node.depth + 1,
                     parent=stage.ventry_node,
                     backbone_log=stage.static_backbone,
                 )
@@ -438,8 +459,15 @@ class StageManager:
                 node.answer = ans
                 # 新分支一律满额预算，不区分是否已执行 Action
                 stage.branch_budget[node] = self.agent.stage_budget
+                self.agent._log(
+                    "stage",
+                    f"spawned branch depth={node.depth} finished={node.finished} bud={stage.branch_budget.get(node)}",
+                )
             else:
-                tri = (spec["keyword"], spec["rel"], spec["reverse"])
+                kw = spec.get("keyword", "")
+                rel = spec.get("rel", "")
+                rev = bool(spec.get("reverse", False))
+                tri = (str(kw), str(rel), bool(rev))
                 if tri in stage.past_fail_specs:
                     continue
                 stage.past_fail_specs.add(tri)
@@ -448,11 +476,15 @@ class StageManager:
                 node = SearchNode(
                     new_state,
                     delta="",
-                    depth=stage.ventry_node.depth,
+                    depth=stage.ventry_node.depth + 1,
                     parent=stage.ventry_node,
                     backbone_log=stage.static_backbone,
                 )
                 stage.branch_budget[node] = self.agent.stage_budget
+                self.agent._log(
+                    "stage",
+                    f"spawned branch depth={node.depth} finished={node.finished} bud={stage.branch_budget.get(node)}",
+                )
             branches.append(node)
 
         return branches or [stage.ventry_node]

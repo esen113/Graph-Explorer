@@ -860,7 +860,8 @@ class GraphAgent:
         # 3) neighbor existence (only enforced for directed relations)
         info = self.gfunc.graph_index.get(node_id) or {}
         neigh = info.get("neighbors", {}) or {}
-        if rel not in self.undirected_relations:
+        # 仅在【有向 + 非反向】时做正向邻接表存在性检查；反向交给实际 hop 执行判定
+        if rel not in self.undirected_relations and not is_reverse:
             if rel not in neigh or not neigh[rel]:
                 return (False, "no_such_neighbor")
 
@@ -1670,6 +1671,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
 
             # (2) Action —— **永远**重新发 Action prompt，让模型在 JSON 约束下输出
             parsing_failed = False
+            child = None
             try:
                 aline = self._call_llm(
                     self._prompt(
@@ -1684,21 +1686,21 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 else:
                     # ② 只有字符串才需要兜底解析
                     aobj = self._parse_action(aline)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError) as e:
                 parsing_failed = True
                 ob = "parse error: Could not parse your JSON."
                 stage = self.stage_mgr.stack[-1]
+                raw_line = str(aline) if "aline" in locals() else "<unavailable>"
                 child = SearchNode(
                     copy.deepcopy(current.state),
                     current.delta
-                    + f"\nThought: {t}\nAction: {aline}\nObservation: {ob}",
+                    + f"\nThought: {t}\nAction: {raw_line}\nObservation: {ob}",
                     current.depth + 1,
                     current,
                     backbone_log=stage.static_backbone + stage.dynamic_log,
                 )
                 child.failed = True
-                current.children.append(child)
-                fail_action = {"_raw_aline": aline}
+                fail_action = {"_raw_aline": raw_line, "_error": str(e)}
                 refc = self._reflection_and_retry(
                     current, fail_action, ob, max_ref=self.max_steps
                 )
