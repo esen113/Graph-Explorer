@@ -69,7 +69,7 @@ _ERROR_MESSAGES = {
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
     "repeated_keyword": "repeated_keyword: The keyword was already used.",
-    "duplicate_action": "ERROR: duplicate_action: This action was executed before. Please rethink the next step.",
+    "duplicate_action": "ERROR: duplicate_action: This action was executed before. Summarize what has been done and plan the next step.",
     "duplicate_thought": "ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.",
 }
 
@@ -1405,6 +1405,11 @@ class GraphAgent:
             "Write **two lines only**:\n"
             "1. Summarize what you\u2019ve done so far and explain why the last action failed. "
             "Then think about one action that would move the problem\u2011solving process forward.\n"
+            "[What you CAN do next]\n"
+            "• Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
+            "• Hop: k=1; use relations with count>0 first.\n"
+            "• NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
+            "• Do NOT repeat any past action signature.\n\n"
             "If the information you already have is enough to answer the question, call Finish and give the answer in\n"
             "2. ONE corrected Action JSON (change only what is necessary).\n\n"
         )
