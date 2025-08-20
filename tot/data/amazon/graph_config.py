@@ -38,12 +38,23 @@ assistant: {"relations": [
 """.strip()
 
 KEYWORD_FEWSHOTS = (
-    'Q: "Find items customers also bought after viewing the item Apple EarPods."\n'
-    'A: ["items", "also_bought_item", "Apple EarPods"]\n'
-    'Q: "What is the category of item ZentoMax Cable Tie & Base Kit #792 (100 pcs)?"\n'
-    'A: ["item", "category", "ZentoMax Cable Tie & Base Kit #792 (100 pcs)"]\n'
-    'Q: "What is the most popular category name of the bought-together items with TrailPro WM62 MTB Shoes - Women\'s?"\n'
-    'A: ["items", "TrailPro WM62 MTB Shoes - Women\'s", "category"]\n'
+  'Q: "What is the brand of item Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio?"\n'
+  'A: ["brand","brand","Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio"]\n'
+
+  'Q: "What is the average price of items bought together with Tribest BPA Free Personal Blender, Compact Package (PB-150)?"\n'
+  'A: ["items","Tribest BPA Free Personal Blender, Compact Package (PB-150)","price"]\n'
+
+  'Q: "What is the most popular category name of the bought‑together items with Shimano SH‑WM62 Mountain Bike Shoes - Women\'s?"\n'
+  'A: ["items","Shimano SH-WM62 Mountain Bike Shoes - Women\'s","category"]\n'
+
+  'Q: "Find items under the same brand and category as KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ."\n'
+  'A: ["items","brand","category","KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ."]\n'
+
+  'Q: "Under which category is the item The Honest Kitchen Keen Dehydrated Dog Food classified?"\n'
+  'A: ["The Honest Kitchen Keen Dehydrated Dog Food classified","category"]\n'
+
+   
+
 
 )
 
