@@ -256,6 +256,46 @@ Action: {"name":"Finish","args":{"final answer":"Hippocampal sclerosis"}}
 """))
 
 _raw_amazon = escape_braces(dedent("""
+### Example: most popular category of bought‑together items (multi‑id NodeFeature) ###
+
+Question: What is the most popular category name of the bought-together items with "TrailPro WM62 MTB Shoes - Women's"?
+
+Thought: Retrieve the seed item to get its id and relations, especially 'bought_together_item'.
+Action: {"name":"RetrieveNode","args":{"keyword":"TrailPro WM62 MTB Shoes - Women's"}}
+
+Observation:
+Candidates:
+[I87200] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item, buy_after_viewing_item]
+         features=[name:"TrailPro WM62 MTB Shoes - Women's", node_type:"Item", title, description, price, img, category]
+
+Thought: Hop from the seed item via 'bought_together_item' to collect the co-purchased items.
+Action: {"name":"Hop","args":{"src":["I87200"],"rel":"bought_together_item","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=bought_together_item (reverse=False):
+✔ from I87200 → 4 hits ['I87210','I87211','I87212','I87213']
+Union:
+[I87210] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"TrailPro SPD Cleats Set", node_type:"Item", title, description, price, img, category]
+[I87211] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"TrailPro Merino Cycling Socks (2‑Pack)", node_type:"Item", title, description, price, img, category]
+[I87212] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"TrailPro Compression Cycling Socks", node_type:"Item", title, description, price, img, category]
+[I87213] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"TrailPro Lightweight Cycling Socks", node_type:"Item", title, description, price, img, category]
+
+Thought: Read the category feature for all bought‑together items in a single call.
+Action: {"name":"NodeFeature","args":{"ids":["I87210","I87211","I87212","I87213"],"attr":"category"}}
+
+Observation:
+NodeFeature results:
+[I87210] category: Sports & Outdoors > Cycling > Pedals & Cleats
+[I87211] category: Sports & Outdoors > Cycling > Footwear > Socks
+[I87212] category: Sports & Outdoors > Cycling > Footwear > Socks
+[I87213] category: Sports & Outdoors > Cycling > Footwear > Socks
+
+Thought: The most frequent category among these is "Sports & Outdoors > Cycling > Footwear > Socks" (appears 3 times).
+Action: {"name":"Finish","args":{"final answer":"Sports & Outdoors > Cycling > Footwear > Socks"}}
 
 ### Example: same-brand & same-category items (use NodeFeature with multiple ids) ###
 
