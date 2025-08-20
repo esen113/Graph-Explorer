@@ -13,14 +13,14 @@ Graph configuration for the DBLP dataset (edge-key relations, no predicate strin
 
 # ========================= Few-shots（可选） =========================
 RELATION_FEWSHOTS = """
+
+
 Example 2 >>
 Query: What is the most frequently cited paper written by Amanda Minter at Harvard TH Chan Sch Publ Hlth?
 Tokens:
 - paper
 - Amanda Minter
-- Harvard TH Chan Sch Publ Hlth
 assistant: {"relations": [
-  ["Amanda Minter","in","Harvard TH Chan Sch Publ Hlth"],
   ["Amanda Minter","writes","paper"],
   ["paper","cited by","paper"]
 ]}
@@ -36,31 +36,16 @@ assistant: {"relations": [
   ["Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC","written by","author"]
 ]}
 
-Example 5 >>
-Query: Who within Dept. of Electrical & Computer Engineering, University of Toronto has the highest number of collaborations with author Elena Petrova?
-Tokens:
-- author
-- organization
-- Elena Petrova
-- Dept. of Electrical & Computer Engineering, University of Toronto
-assistant: {"relations": [
-  ["Elena Petrova","in","Dept. of Electrical & Computer Engineering, University of Toronto"],
-  ["author","in","Dept. of Electrical & Computer Engineering, University of Toronto"],
-  ["Elena Petrova","writes","paper"],
-  ["author","writes","paper"]
-]}
+
 """.strip()
 
 
 KEYWORD_FEWSHOTS = """
 Q: "Where has the paper 'On the evaluation of the Eigenvalues of a banded toeplitz block matrix' been published?"
-A: ["paper", "venue", "On the evaluation of the Eigenvalues of a banded toeplitz block matrix"]
-
-Q: "Can you tell me the affiliation of the researcher Coke Ferreiro?"
-A: ["author", "organization", "Coke Ferreiro"]
+A: ["paper", "published On", "the evaluation of the Eigenvalues of a banded toeplitz block matrix"]
 
 Q: "Who has written both the \\"Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems\\" and \\"Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC\\" papers?"
-A: ["paper", "paper", "author", "Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems", "Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC"]
+A: ["author", "Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems", "Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC"]
 
 Q: "Who within Dept. of Electrical & Computer Engineering, University of Toronto has the highest number of collaborations with author Elena Petrova?"
 A: ["author", "organization", "Elena Petrova", "Dept. of Electrical & Computer Engineering, University of Toronto"]
