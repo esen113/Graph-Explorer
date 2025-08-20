@@ -489,7 +489,12 @@ class GraphAgent:
         """
         lines = ["Candidates:"]
         for n in nodes[-max_show:]:
-            rel_show = ", ".join(sorted(n.relations))
+            try:
+                counts = self.gfunc.list_relations_with_counts(n.id) or {}
+                items = sorted(counts.items(), key=lambda kv: (kv[1] == 0, kv[0]))
+                rel_show = ", ".join(f"{r}({c})" for r, c in items)
+            except AttributeError:
+                rel_show = ", ".join(sorted(n.relations))
             node_name = (
                 n.name
                 or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("name", "")

@@ -126,6 +126,29 @@ class graph_funcs:
         nbrs = info.get("neighbors", {})
         return sorted(nbrs.keys()) if isinstance(nbrs, dict) else []
 
+    def list_relations_with_counts(self, node_id: str) -> Dict[str, int]:
+        """Return mapping of ``relation -> neighbor count`` for ``node_id``.
+
+        Missing nodes or malformed neighbor structures yield an empty dict, and
+        any ``None`` neighbor lists are treated as empty. The helper tolerates a
+        few basic container types (list/tuple/set) and integer counts.
+        """
+        info = self.graph_index.get(str(node_id)) or {}
+        nbrs = info.get("neighbors", {})
+        if not isinstance(nbrs, dict):
+            return {}
+
+        def _count(v):
+            if v is None:
+                return 0
+            if isinstance(v, (list, tuple, set)):
+                return len(v)
+            if isinstance(v, int):
+                return v
+            return 0
+
+        return {r: _count(v) for r, v in nbrs.items()}
+
     def list_features(self, node_id):
         """
         Safe version: return [] if node_id is not in the graph.
