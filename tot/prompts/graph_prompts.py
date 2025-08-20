@@ -319,30 +319,6 @@ category: Beauty > Body Lotion
 Thought: The other items under the same brand AND same category (excluding the seed) are I43211 and I43300.
 Action: {"name":"Finish","args":{"final answer":"KIM KARDASHIAN GOLD Body Lotion 6.8 OZ; KIM KARDASHIAN Body Lotion 3.4 OZ"}}
 
-### Example: brand of an item (single hop) ###
-
-Question: What is the brand of item Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio?
-
-Thought: Retrieve the item to get its id and relations, then hop to its brand node.
-Action: {"name":"RetrieveNode","args":{"keyword":"Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio"}}
-
-Observation:
-Candidates:
-[I20500] node_type=Item relations=[brand, also_viewed_item, also_bought_item]
-         features=[name:"Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio", node_type:"Item", title, description, price, img, category]
-
-Thought: Hop from the item to its brand via 'brand'.
-Action: {"name":"Hop","args":{"src":["I20500"],"rel":"brand","k":1,"reverse":false}}
-
-Observation:
-Hop results via rel=brand (reverse=False):
-✔ from I20500 → 1 hit ['B88001']
-Union:
-[B88001] node_type=Brand relations=[has_item]
-         features=[name:"Epower Mall", node_type:"Brand"]
-
-Thought: The brand name is shown in the observation.
-Action: {"name":"Finish","args":{"final answer":"Epower Mall"}}
 
 Example: category of an item (feature read)
 
@@ -520,36 +496,37 @@ Union:
 Thought: The venue name is shown in the observation.
 Action: {"name":"Finish","args":{"final answer":"Journal of Complexity"}}
 
-### Example: list authors of a paper (single hop) ###
+### Example: co-authors of a paper (exclude a given author) ###
 
-Question: Could you tell me the authors of the paper "Robust assembly line balancing with heterogeneous workers?"
+Question: Who teamed up with author Elena Novak at Vienna Univ Technol, Inst Mech & Mechatron, Div Control & Proc Automat, A-1040 Vienna, Austria to write the paper "Neural-network estimation of molecular weight distribution of cis-polyisoprene melts from dielectric loss spectra"?
 
-Thought: Retrieve the paper by its title, then hop to its authors via 'author'.
-Action: {"name":"RetrieveNode","args":{"keyword":"Robust assembly line balancing with heterogeneous workers"}}
+Thought: Retrieve the paper by its full title, then hop to its authors.
+Action: {"name":"RetrieveNode","args":{"keyword":"Neural-network estimation of molecular weight distribution of cis-polyisoprene melts from dielectric loss spectra"}}
 
 Observation:
 Candidates:
-[P900099] node_type=Paper relations=[author, venue, references, cited_by]
-         features=[name:"Robust assembly line balancing with heterogeneous workers", node_type:"Paper", abstract, keywords, lang, year]
+[P201001] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"Neural-network estimation of molecular weight distribution of cis-polyisoprene melts from dielectric loss spectra", node_type:"Paper", abstract, keywords, lang, year]
 
 Thought: Hop from the paper to its author nodes.
-Action: {"name":"Hop","args":{"src":["P900099"],"rel":"author","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["P201001"],"rel":"author","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=author (reverse=False):
-✔ from P900099 → 4 hits ['AU91001','AU91002','AU91003','AU91004']
+✔ from P201001 → 3 hits ['AU50100','AU50101','AU50102']
 Union:
-[AU91001] node_type=Author relations=[paper]
-         features=[name:"Jean-François Cordeau", node_type:"Author", organization]
-[AU91002] node_type=Author relations=[paper]
-         features=[name:"Gilbert Laporte", node_type:"Author", organization]
-[AU91003] node_type=Author relations=[paper]
-         features=[name:"Mayron César O. Moreira", node_type:"Author", organization]
-[AU91004] node_type=Author relations=[paper]
-         features=[name:"Alysson M. Costa", node_type:"Author", organization]
+[AU50100] node_type=Author relations=[paper]
+         features=[name:"Elena Novak", node_type:"Author", organization]
+[AU50101] node_type=Author relations=[paper]
+         features=[name:"Denis Miklau", node_type:"Author", organization]
+[AU50102] node_type=Author relations=[paper]
+         features=[name:"H. Peter Jörgl", node_type:"Author", organization]
 
-Thought: The observation shows the four authors.
-Action: {"name":"Finish","args":{"final answer":"Jean-François Cordeau; Gilbert Laporte; Mayron César O. Moreira; Alysson M. Costa"}}
+Thought: Exclude Elena Novak; the remaining co-authors are Denis Miklau and H. Peter Jörgl.
+Action: {"name":"Finish","args":{"final answer":"Denis Miklau; H. Peter Jörgl"}}
+
+
+
 
 """))
 
