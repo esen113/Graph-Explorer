@@ -17,6 +17,7 @@ import re
 import json
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
+import os  # NEW: env switches
 
 import numpy as np  # NEW: 用于相似度计算
 
@@ -430,11 +431,21 @@ def plan_strong_for_question(
 
         types = list(label.get("types", []) or [])
         types_raw = types[:]
-        types = _clean_types_by_adjacent(question, ents, types)
+        # NEW: default DISABLED; enable only if env says so
+        DISABLE_ADJ_FILTER = os.getenv("PLANNER_DISABLE_ADJACENT_TYPE_FILTER", "1").lower() in {"1","true","yes"}
+        if DISABLE_ADJ_FILTER:
+            _dlog(agent, "[TYPE] adjacent-type-filter DISABLED (default; set PLANNER_DISABLE_ADJACENT_TYPE_FILTER=0 to enable)")
+        else:
+            types = _clean_types_by_adjacent(question, ents, types)
         label["types_raw"] = types_raw
         label["types"] = types
 
-        hints = _uniq((types or []) + list(ents.keys()))
+        # NEW: optional env switch to keep duplicate hints (no de-dup)
+        DEDUP_HINTS = os.getenv("PLANNER_DEDUP_HINTS", "1").lower() not in {"0","false","no"}
+        hints_seq = (types or []) + list(ents.keys())
+        hints = _uniq(hints_seq) if DEDUP_HINTS else hints_seq
+        if not DEDUP_HINTS:
+            _dlog(agent, "[HINTS] de-duplication DISABLED by env PLANNER_DEDUP_HINTS")
         _dlog(agent, f"[HINTS] tokens for relation extractor: {hints}")
 
         # ---- 关系抽取 ----
