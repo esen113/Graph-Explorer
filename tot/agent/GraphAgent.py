@@ -941,17 +941,39 @@ class GraphAgent:
             return (True, "", val_extra)
 
         if fn == "NodeFeature":
-            args["id"] = str(args.get("id", ""))
-            if args["id"] not in st["retrieved"]:
+            # 允许 id 或 ids；统一成列表
+            ids_raw = args.get("ids", args.get("id", []))
+            if not isinstance(ids_raw, (list, tuple)):
+                ids = [str(ids_raw)]
+            else:
+                ids = [str(x) for x in ids_raw]
+            if not ids:
                 return (False, "id_not_retrieved", val_extra)
             fmap = st.get("last_features_map") or {}
             attr = self._clean_key(str(args.get("attr", "")))
             args["attr"] = attr
-            keys = fmap.get(args["id"])
-            if not keys:
-                return (False, "features_unknown", val_extra)
-            if attr not in keys:
-                return (False, "attr_invalid", val_extra)
+            ok_ids, bad_ids = [], []
+            for nid in ids:
+                if nid not in st["retrieved"]:
+                    bad_ids.append((nid, "id_not_retrieved"))
+                    continue
+                keys = fmap.get(nid)
+                if not keys:
+                    bad_ids.append((nid, "features_unknown"))
+                    continue
+                if attr not in keys:
+                    bad_ids.append((nid, "attr_invalid"))
+                    continue
+                ok_ids.append(nid)
+            val_extra["ok_ids"] = ok_ids
+            val_extra["bad_ids"] = bad_ids
+            if not ok_ids:
+                # 全部失败，优先返回第一个具体错误
+                return (
+                    False,
+                    (bad_ids[0][1] if bad_ids else "id_not_retrieved"),
+                    val_extra,
+                )
             return (True, "", val_extra)
 
         if fn == "Hop":
@@ -1007,7 +1029,13 @@ class GraphAgent:
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args", {}))
         if fn == "NodeFeature":
-            args_local["id"] = str(args_local.get("id", ""))
+            ids_raw = args_local.get("ids", args_local.get("id", []))
+            if not isinstance(ids_raw, (list, tuple)):
+                ids = [str(ids_raw)]
+            else:
+                ids = [str(x) for x in ids_raw]
+            args_local["ids"] = ids
+            args_local.pop("id", None)
             args_local["attr"] = self._clean_key(str(args_local.get("attr", "")))
 
         if fn == "Hop":
@@ -1355,16 +1383,31 @@ class GraphAgent:
             return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":
-            nid = str(args_local.get("id", ""))
-            clean_attr = str(args_local.get("attr", ""))
-            raw_map = st.get("last_features_raw_map", {}).get(nid, {}) or {}
-            raw_attr = raw_map.get(clean_attr, clean_attr)
-            val = self.gfunc.get_feature(nid, raw_attr)
-            if val is None or val == "":
-                obs_text = self._error("value_missing")
+            clean_attr = self._clean_key(str(args_local.get("attr", "")))
+            ids_raw = args_local.get("ids", args_local.get("id", []))
+            ids = [str(ids_raw)] if not isinstance(ids_raw, (list, tuple)) else [str(x) for x in ids_raw]
+            # raw_attr 需要基于每个 id 的 raw_map 回译
+            lines, ok_cnt = [], 0
+            for nid in ids:
+                raw_map = st.get("last_features_raw_map", {}).get(nid, {}) or {}
+                raw_attr = raw_map.get(clean_attr, clean_attr)
+                val = self.gfunc.get_feature(nid, raw_attr)
+                if val is None or val == "":
+                    lines.append(f"[{nid}] {raw_attr}: <MISSING>")
+                    continue
+                lines.append(f"[{nid}] {raw_attr}: {val}")
+                ok_cnt += 1
+            if ok_cnt == 0:
                 st["last_err_code"] = "value_missing"
-                return (obs_text, False, None, 0, False, [])
-            obs_text = f"{raw_attr}: {val}"
+                return (
+                    "ERROR: value_missing\n" + "\n".join(lines),
+                    False,
+                    None,
+                    0,
+                    False,
+                    [],
+                )
+            obs_text = "NodeFeature results:\n" + "\n".join(lines)
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
