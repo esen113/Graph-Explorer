@@ -91,14 +91,14 @@ def test_nodefeature_multi_ids():
     st = copy.deepcopy(ag.root_state_tpl)
     ag._exec_single({"name": "RetrieveNode", "args": {"keyword": "item"}}, st)
     obs, *_ = ag._exec_single(
-        {"name": "NodeFeature", "args": {"id": ["A1", "A2"], "attr": "price"}},
+        {"name": "NodeFeature", "args": {"ids": ["A1", "A2"], "attr": "price"}},
         st,
     )
     assert "[A1] price: 10" in obs
     assert "[A2] price: 20" in obs
 
     obs2, *_ = ag._exec_single(
-        {"name": "NodeFeature", "args": {"id": ["A1", "B3"], "attr": "price"}},
+        {"name": "NodeFeature", "args": {"ids": ["A1", "B3"], "attr": "price"}},
         st,
     )
     assert "[A1] price: 10" in obs2
