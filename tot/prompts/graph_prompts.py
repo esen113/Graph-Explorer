@@ -526,6 +526,59 @@ Thought: Exclude Elena Novak; the remaining co-authors are Denis Miklau and H. P
 Action: {"name":"Finish","args":{"final answer":"Denis Miklau; H. Peter Jörgl"}}
 
 
+### Example: common author across two papers (retrieve + hop + retrieve + hop + intersect) ###
+
+Question: Who has written both the "Design of Hybrid ΣΔ Converters for Wideband Receivers" and "A Tunable‑Notch RF‑to‑Digital CT ΣΔ with Raised‑Cosine FIR Feedback" papers?
+
+Thought: Retrieve the first paper by its title, then hop to its authors.
+Action: {"name":"RetrieveNode","args":{"keyword":"Design of Hybrid ΣΔ Converters for Wideband Receivers"}}
+
+Observation:
+Candidates:
+[P710001] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"Design of Hybrid ΣΔ Converters for Wideband Receivers", node_type:"Paper", abstract, keywords, lang, year]
+
+Thought: Hop from this paper to its author nodes.
+Action: {"name":"Hop","args":{"src":["P710001"],"rel":"author","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=author (reverse=False):
+✔ from P710001 → 3 hits ['AU80010','AU80011','AU80012']
+Union:
+[AU80010] node_type=Author relations=[paper]
+         features=[name:"Clara Rossi", node_type:"Author", organization]
+[AU80011] node_type=Author relations=[paper]
+         features=[name:"Miguel Alvarez", node_type:"Author", organization]
+[AU80012] node_type=Author relations=[paper]
+         features=[name:"Ben Wang", node_type:"Author", organization]
+
+Thought: Now retrieve the second paper and list its authors as well.
+Action: {"name":"RetrieveNode","args":{"keyword":"A Tunable‑Notch RF‑to‑Digital CT ΣΔ with Raised‑Cosine FIR Feedback"}}
+
+Observation:
+Candidates:
+[P710099] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"A Tunable‑Notch RF‑to‑Digital CT ΣΔ with Raised‑Cosine FIR Feedback", node_type:"Paper", abstract, keywords, lang, year]
+
+Thought: Hop from the second paper to its author nodes.
+Action: {"name":"Hop","args":{"src":["P710099"],"rel":"author","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=author (reverse=False):
+✔ from P710099 → 3 hits ['AU80011','AU80020','AU80021']
+Union:
+[AU80011] node_type=Author relations=[paper]
+         features=[name:"Miguel Alvarez", node_type:"Author", organization]
+[AU80020] node_type=Author relations=[paper]
+         features=[name:"Sofia Petrov", node_type:"Author", organization]
+[AU80021] node_type=Author relations=[paper]
+         features=[name:"Liam O'Connor", node_type:"Author", organization]
+
+Thought: Intersect the two author sets; the common author is AU80011 → Miguel Alvarez.
+Action: {"name":"Finish","args":{"final answer":"Miguel Alvarez"}}
+
+
+
 
 
 """))
