@@ -74,8 +74,10 @@ Currently you can use **Four** graph functions
 2. Hop{"src":[ids], "rel":"REL", "k":1, "reverse":false}
      if "reverse":true, it tries the inverse direction
 
-3. NodeFeature{"id":"...", "attr":"<feature_key>"}
-   ↔ return the value of that feature for the node
+3. NodeFeature{"id":"...", "attr":"<feature_key>"}  **or**  NodeFeature{"ids":[...], "attr":"<feature_key>"}
+   ↔ return the value of that feature for the node(s).
+   When multiple ids are provided, the Observation prints:
+   `NodeFeature results:\n[ID] <feature_key>: <value>` (missing values show as `<MISSING>`).
 
 4. Finish{"final answer":"..."}
    ↔ output the answer and stop.
@@ -138,7 +140,8 @@ Thought: I need the abstract of this compound.
 Action: {"name":"NodeFeature","args":{"id":"DB00945","attr":"abstract"}}
 
 Observation:
-abstract: Aspirin is ...
+NodeFeature results:
+[DB00945] abstract: Aspirin is ...
 
 Thought: Use this info to answer.
 Action: {"name":"Finish","args":{"final answer":"..."}}
@@ -254,70 +257,62 @@ Action: {"name":"Finish","args":{"final answer":"Hippocampal sclerosis"}}
 
 _raw_amazon = escape_braces(dedent("""
 
-### Example: same-brand & same-category items ###
+### Example: same-brand & same-category items (use NodeFeature with multiple ids) ###
 
-Question: Search for other items under the same brand and category as KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.
+Question: Search for other items under the same brand and category as SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ.
 
 Thought: Retrieve the target item to get its node id, relations and available features (especially brand and category).
-Action: {"name":"RetrieveNode","args":{"keyword":"KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ."}}
+Action: {"name":"RetrieveNode","args":{"keyword":"SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ."}}
 
 Observation:
 Candidates:
-[I43210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
+[I54210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
 
-Thought: I need the seed item category and its brand. First, read the category feature from the item.
-Action: {"name":"NodeFeature","args":{"id":"I43210","attr":"category"}}
+Thought: Read the seed item category.
+Action: {"name":"NodeFeature","args":{"id":"I54210","attr":"category"}}
 
 Observation:
-category: Beauty > Body Lotion
+NodeFeature results:
+[I54210] category: Beauty > Body Lotion
 
 Thought: Now hop from the item to its brand node.
-Action: {"name":"Hop","args":{"src":["I43210"],"rel":"brand","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["I54210"],"rel":"brand","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=brand (reverse=False):
-✔ from I43210 → 1 hits ['B99876']
+✔ from I54210 → 1 hits ['B77888']
 Union:
-[B99876] node_type=Brand relations=[has_item]
-         features=[name:"Kim Kardashian", node_type:"Brand"]
+[B77888] node_type=Brand relations=[has_item]
+         features=[name:"Aurora", node_type:"Brand"]
 
 Thought: Get all items under this brand, then filter by the same category; exclude the seed item.
-Action: {"name":"Hop","args":{"src":["B99876"],"rel":"has_item","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["B77888"],"rel":"has_item","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=has_item (reverse=False):
-✔ from B99876 → 4 hits ['I43210','I43211','I43212','I43300']
+✔ from B77888 → 4 hits ['I54210','I54211','I54212','I54300']
 Union:
-[I43210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"KIM KARDASHIAN GOLD by Kim Kardashian for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
-[I43211] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"KIM KARDASHIAN GOLD Body Lotion 6.8 OZ", node_type:"Item", title, description, price, img, category]
-[I43212] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"KIM KARDASHIAN GOLD Shower Gel 3.4 OZ", node_type:"Item", title, description, price, img, category]
-[I43300] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"KIM KARDASHIAN Body Lotion 3.4 OZ", node_type:"Item", title, description, price, img, category]
+[I54210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
+[I54211] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"SUNSET BLOOM Body Lotion 6.8 OZ", node_type:"Item", title, description, price, img, category]
+[I54212] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"SUNSET BLOOM Shower Gel 3.4 OZ", node_type:"Item", title, description, price, img, category]
+[I54300] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"AURORA Body Lotion 3.4 OZ", node_type:"Item", title, description, price, img, category]
 
-Thought: Check categories of the candidate items to match "Beauty > Body Lotion".
-Action: {"name":"NodeFeature","args":{"id":"I43211","attr":"category"}}
-
-Observation:
-category: Beauty > Body Lotion
-
-Thought: I43211 matches. Check I43212 next.
-Action: {"name":"NodeFeature","args":{"id":"I43212","attr":"category"}}
+Thought: Use a single NodeFeature call to read categories for all candidates (except the seed).
+Action: {"name":"NodeFeature","args":{"ids":["I54211","I54212","I54300"],"attr":"category"}}
 
 Observation:
-category: Beauty > Shower Gel
+NodeFeature results:
+[I54211] category: Beauty > Body Lotion
+[I54212] category: Beauty > Shower Gel
+[I54300] category: Beauty > Body Lotion
 
-Thought: I43212 does not match. Check I43300.
-Action: {"name":"NodeFeature","args":{"id":"I43300","attr":"category"}}
-
-Observation:
-category: Beauty > Body Lotion
-
-Thought: The other items under the same brand AND same category (excluding the seed) are I43211 and I43300.
-Action: {"name":"Finish","args":{"final answer":"KIM KARDASHIAN GOLD Body Lotion 6.8 OZ; KIM KARDASHIAN Body Lotion 3.4 OZ"}}
+Thought: Items matching the same brand AND category (excluding the seed) are I54211 and I54300.
+Action: {"name":"Finish","args":{"final answer":"SUNSET BLOOM Body Lotion 6.8 OZ; AURORA Body Lotion 3.4 OZ"}}
 
 
 Example: category of an item (feature read)
@@ -336,7 +331,8 @@ Thought: Read the item's category feature from I79200.
 Action: {"name":"NodeFeature","args":{"id":"I79200","attr":"category"}}
 
 Observation:
-category: Electronics,Accessories & Supplies,Cord Management,Cable Ties
+NodeFeature results:
+[I79200] category: Electronics,Accessories & Supplies,Cord Management,Cable Ties
 
 Thought: The category value is returned above.
 Action: {"name":"Finish","args":{"final answer":"Electronics,Accessories & Supplies,Cord Management,Cable Ties"}}
@@ -360,7 +356,8 @@ Thought: Read the book’s publication_year feature.
 Action: {"name":"NodeFeature","args":{"id":"BK42142","attr":"publication_year"}}
 
 Observation:
-publication_year(BK42142) → 2011
+NodeFeature results:
+[BK42142] publication_year: 2011
 
 Thought: The publication year is 2011.
 Action: {"name":"Finish","args":{"final answer":"2011"}}
