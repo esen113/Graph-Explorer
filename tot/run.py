@@ -19,6 +19,7 @@ os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 # os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")   # 若需固定可开启
 
 import json
+from typing import Tuple, Dict, Any
 import argparse
 import logging
 import jsonlines
@@ -71,6 +72,41 @@ def _dlog(agent, text: str) -> None:
         agent.debug_log.append(text)
     except Exception:
         pass
+
+# === 增量/恢复：读取已存在的 jsonl 结果 ===
+def _load_existing(save_path: str) -> Tuple[set, Dict[str, Any]]:
+    done_qids = set()
+    records: Dict[str, Any] = {}
+    try:
+        if os.path.isfile(save_path):
+            with jsonlines.open(save_path, "r") as r:
+                for obj in r:
+                    qid = obj.get("qid")
+                    if qid is not None:
+                        done_qids.add(qid)
+                        records[qid] = obj
+    except Exception as e:
+        logging.warning("Resume: failed to read existing results from %s: %s", save_path, e)
+    return done_qids, records
+
+# === 增量/恢复：原子 upsert（以 qid 去重） ===
+def _upsert_jsonl_atomic(save_path: str, new_obj: Dict[str, Any]) -> None:
+    existing: Dict[str, Any] = {}
+    try:
+        if os.path.isfile(save_path):
+            with jsonlines.open(save_path, "r") as r:
+                for obj in r:
+                    qid = obj.get("qid")
+                    if qid is not None:
+                        existing[qid] = obj
+    except Exception as e:
+        logging.warning("Upsert: failed to read existing %s: %s (will recreate)", save_path, e)
+    existing[new_obj.get("qid")] = new_obj
+    tmp_path = save_path + ".tmp"
+    with jsonlines.open(tmp_path, "w") as w:
+        for obj in existing.values():
+            w.write(obj)
+    os.replace(tmp_path, save_path)
 
 
 def main():
@@ -207,6 +243,15 @@ def main():
     stats = {"score_sum": 0.0, "halted": 0}
     outputs = []
 
+    # === 恢复模式：如果 save_file 已存在，跳过已完成的 qid ===
+    done_qids, _existing_records = _load_existing(args.save_file)
+    if done_qids:
+        logger.info(
+            "Resume mode: %d records already exist in %s; will skip them.",
+            len(done_qids),
+            args.save_file,
+        )
+
     # === 读取 graph_config.py（按原流程）===
     cfg_path = os.path.join(args.path, "graph_config.py")
     spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
@@ -217,6 +262,9 @@ def main():
 
     for idx, qa in tqdm(enumerate(qa_pairs), desc="Running TOT", total=len(qa_pairs)):
         qid = qa.get("qid", f"item_{idx}")
+        if qid in done_qids:
+            logger.info("Skip existing qid=%s", qid)
+            continue
         question = qa["question"]
         gt_answer = qa["answer"]
         agent._qid = qid
@@ -267,13 +315,21 @@ def main():
             if "context length" in msg or "prompt too long" in msg:
                 logger.warning("Skip qid=%s : prompt too long (%s)", qid, e)
                 stats["halted"] += 1
-                outputs.append({
+                err_result = {
                     "qid": qid, "question": question,
                     "model_answer": None, "gt_answer": gt_answer,
                     "finished": False, "error": "context_length_exceeded",
                     "gpt4_score": 0.0,
-                })
+                    "rouge_l": 0.0,
+                }
+                outputs.append(err_result)
                 stats["score_sum"] += 0.0
+                # === 增量写入（异常场景也立即原子 upsert 并跳过后续流程） ===
+                try:
+                    _upsert_jsonl_atomic(args.save_file, err_result)
+                except Exception as e2:
+                    logger.error("Upsert to %s failed for qid=%s: %s", args.save_file, qid, e2)
+                continue
             else:
                 planner_logger.removeHandler(list_handler)
                 raise
@@ -338,7 +394,7 @@ def main():
             rouge = 0.0
         gpt4s = agent.get_score()
 
-        outputs.append({
+        result = {
             "qid": qid,
             "question": question,
             "model_answer": agent.answer,
@@ -346,10 +402,16 @@ def main():
             "finished": agent.is_finished(),
             "gpt4_score": gpt4s,
             "rouge_l": rouge,
-        })
+        }
+        outputs.append(result)
 
-    with jsonlines.open(args.save_file, "w") as w:
-        w.write_all(outputs)
+        # === 增量写入：每题完成即原子 upsert（qid 去重） ===
+        try:
+            _upsert_jsonl_atomic(args.save_file, result)
+        except Exception as e:
+            logger.error("Upsert to %s failed for qid=%s: %s", args.save_file, qid, e)
+
+    # 不再在末尾整体覆盖写文件；结果已在循环中逐条落盘
 
     N = len(outputs)
     print("===== Statistics =====")
