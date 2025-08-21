@@ -50,6 +50,16 @@ A: ["author", "Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wi
 Q: "Who within Dept. of Electrical & Computer Engineering, University of Toronto has the highest number of collaborations with author Elena Petrova?"
 A: ["author", "organization", "Elena Petrova", "Dept. of Electrical & Computer Engineering, University of Toronto"]
 
+Q: "Who co-authored \"Learning‑based RF‑IC Calibration (Part II): Algorithms\" with Jörg Müller at \"ETH Zürich, Dept. of Information Technology and Electrical Engineering\"?"
+A: ["author", "Learning‑based RF‑IC Calibration (Part II): Algorithms"]
+
+Q: "Which authors at \"CNRS/Université Grenoble Alpes\" cited the paper \"Neural‑network estimation of molecular weight distribution of cis‑polyisoprene melts from dielectric loss spectra\" between 2011 and 2015?"
+A: ["author", "Neural‑network estimation of molecular weight distribution of cis‑polyisoprene melts from dielectric loss spectra", "year"]
+
+Q: "Who is the common co‑author of \"Fast α‑expansion for Multi‑label Cuts\" and \"On the β‑skeleton of planar point sets\" from the \"Dept. of Computer Science, University of Toronto\"?"
+A: ["author", "Fast α‑expansion for Multi‑label Cuts", "On the β‑skeleton of planar point sets"]
+
+
 
 """.strip()
 
