@@ -36,7 +36,7 @@ Rules:
 4. Output MUST be a pure JSON array of strings, nothing else.
 Output formatting is STRICT and MUST be followed:
 • The **top-level** MUST be a JSON **array** (e.g., ["items","bought_together_item","<seed>","category","count"]).
-• NEVER return a JSON object/dictionary — no top-level braces `{}`. The following is **INVALID**: {"items": "..."}.
+• NEVER return a JSON object/dictionary — no top-level braces `{{}}`. The following is **INVALID**: {{"items": "..."}}.
 • NEVER use a colon `:` to assign values. Commas **`,`** separate array elements. Colons may appear **only inside quotes** as part of a title/seed string.
 • Do not add explanations, comments, or extra text before/after the array.
 """.strip()
