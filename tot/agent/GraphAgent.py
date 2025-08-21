@@ -875,6 +875,9 @@ class GraphAgent:
     def _validate_one_src(self, node_id: str, rel: str, kval: int, rev: bool, st: dict):
         """Validate a single node in Hop, return (ok, reason)."""
         node_id = str(node_id)  # ==== NEW ====
+        # 额外：源节点必须存在于图中
+        if node_id not in self.gfunc.graph_index:
+            return (False, "not_found")
         if node_id not in st["retrieved"]:
             return (False, "id_not_retrieved")
 
@@ -1210,21 +1213,17 @@ class GraphAgent:
                     and (rel in self.undirected_relations)
                 ):
                     alt_rev = not rev
-                    node_type = self.g_evidence.get(nid, {}).get(
-                        "type"
-                    ) or self.gfunc.graph_index[nid]["features"].get("node_type", "")
+                    node_type = self._safe_node_type(nid)
                     ok_dir, _ = self._check_hop_direction(
                         node_type, rel, alt_rev, nid, st
                     )
-                    if ok_dir:
+                    tried_auto_reverse = True
+                    if ok_dir and (nid in self.gfunc.graph_index):
                         results = list(
                             self.gfunc.hop_k([nid], rel, k=kval, reverse=alt_rev)
                         )
-                        tried_auto_reverse = True
-                        if not results:
-                            auto_reverse_fail = True
+                        auto_reverse_fail = not bool(results)
                     else:
-                        tried_auto_reverse = True
                         auto_reverse_fail = True
 
                 union_results.update(results)
