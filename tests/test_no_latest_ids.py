@@ -138,5 +138,5 @@ def test_still_blocks_unknown_id():
         {"src": ["Z"], "rel": "Gene-interacts-Gene", "k": 1, "reverse": False},
         st,
     )
-    assert not ok and err == "id_not_retrieved"
+    assert not ok and err == "not_found"
 
