@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Minimal, faithful RL environment wrapper of ToT GraphAgent.
+Faithful RL wrapper for ToT GraphAgent with exact behavior mirroring GraphAgent.run.
 
-- 完全复用 GraphAgent / Planner / StageDetector / StageManager / 反思 / 多分支 逻辑
-- Observation = 当前 Action 阶段完整 prompt（含最新 Thought 与上下文）
-- Action = 模型输出的 JSON 字符串（环境用 GraphAgent._parse_action 解析并执行）
-- Reward = 默认仅终局 Exact-Match（与 run 保持一致）；可选每次进入新 stage 给予中间奖励（默认 0）
-- 兼容 HuggingFace TRL（字符串 prompt -> 生成 JSON -> 环境 step -> 奖励）
+Fixes:
+- Use GraphAgent._norm for duplicate Thought detection (no local _norm drift).
+- _next_action_prompt_after_internal_thought returns (obs, done, extra_reward) to bubble up reflection-finish.
+- Stage reward is computed against prev→cur stage index after ANY internal ops (incl. _swap_branch auto switch).
+- Implemented _info() to avoid runtime errors and provide useful diagnostics.
 
-用法举例见文件底部 docstring。
+Observation = Action-phase prompt (string).
+Action      = JSON string (policy output).
+Reward      = final EM (or GPT-4 score) + optional stage_reward on stage changes within this step.
 """
 
 import os
@@ -17,99 +19,77 @@ import copy
 import importlib.util
 from typing import Any, Dict, Optional, Tuple, List
 
-# === 复用现有 ToT 模块（不要复制逻辑） ===
-from tot.agent.GraphAgent import GraphAgent, EM  # EM: exact match helper（项目里已有）
+# === Import ToT modules (do NOT re-implement logic) ===
+import tot.agent.GraphAgent as GA              # <-- for GA._norm (module-level)
+from tot.agent.GraphAgent import GraphAgent, EM
 from tot.agent.search_node import SearchNode
 from tot.agent.stage_detector import StageDetectorSteps
 from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
 
-# 可选语义评分（不要求一定存在）
 try:
     from gpt4_eval import gpt4_score
 except Exception:
     gpt4_score = None
 
-# 可选：索引检索器（若你的 GraphAgent 在构造时未自动注入）
 try:
     from tot.agent.retriever import Retriever as IndexRetriever
 except Exception:
     IndexRetriever = None
 
 
-def _norm(s: str) -> str:
-    """与 EM 一致的宽松标准化（兜底）。优先用项目自带 EM 进行最终比较。"""
-    if s is None:
-        return ""
-    return " ".join(str(s).lower().split())
-
-
 class TotEnv:
     """
-    完整复刻 GraphAgent.run 的强化学习环境封装。
-    - 支持从数据集随机抽题，或外部传入 question/answer
-    - 严格复用 GraphAgent 的 prompt/解析/执行/反思/阶段管理/分支切换
-    - 每个 step 等价于： (内部先生成 Thought) -> 等待外部 Action(JSON) -> 执行 -> 反思/分支/阶段推进 -> 返回下一个 Action prompt
+    完全复刻 GraphAgent.run 的强化学习环境封装（最小侵入、无硬编码路径）。
+
+    - reset(): _hard_reset -> Planner(可选) -> StageDetector -> start_stage -> 生成 Thought -> 返回 Action prompt
+    - step(action_json): 解析 -> _exec_single -> 反思/分支/阶段推进 -> 生成下一步 Thought -> 返回下一个 Action prompt
+    - 所有去重/错误码/阶段与分支/反思逻辑均调用 GraphAgent 现有方法。
     """
 
     def __init__(
         self,
         dataset_name: Optional[str] = None,
         path: Optional[str] = None,
-        # LLM：优先接收外部已构造的 llm；否则用 llm_config 走你仓库的 llm_factory
         llm: Optional[Any] = None,
         llm_config: Optional[Dict[str, Any]] = None,
-        # GraphAgent args（与 CLI 保持一致；这里不给默认硬编码，全部可传入）
         args: Optional[Any] = None,
-        # prompt 模板：从项目 prompts 取，zero_shot=True 用零样例模板
         zero_shot: bool = False,
-        # 是否在 reset() 时运行 Planner 并注入日志（与 run.py 一致）
         use_planner: bool = True,
-        # 评估模式：exact / gpt4
         eval_mode: str = "exact",
-        # 可选中间奖励：每进入新 stage 的奖励值；默认 0 以完全等价原 run 行为
         stage_reward: float = 0.0,
-        # 当你需要外部自定义数据（不走 data.json）
         qa_override: Optional[List[Dict[str, str]]] = None,
     ):
-        # --- 路径与数据集 ---
+        # 路径与数据集
         self.dataset_name = dataset_name
         if path is None and dataset_name is not None:
-            # 默认路径：tot/data/<dataset_name>
             base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             path = os.path.join(base_dir, "data", dataset_name)
         self.data_path = path
 
-        # --- LLM 初始化：优先用传入 llm，其次用 llm_config 调 llm_factory（llama 3.1） ---
+        # LLM：优先外部 llm；否则用 llm_factory（例如 llama 3.1 预设）
         if llm is None:
             if llm_config is None:
                 llm_config = {}
-            # 约定：你的 llm_factory 支持 "llama31" 预设，不做硬编码路径
             from tot.llm_factory import get_llm
             preset = llm_config.get("preset", "llama31")
             llm = get_llm(preset, **{k: v for k, v in llm_config.items() if k != "preset"})
 
-        # --- prompt 模板 ---
+        # prompt 模板
         from tot.prompts.graph_prompts import graph_agent_prompt, graph_agent_prompt_zeroshot
         prompt_tmpl = graph_agent_prompt_zeroshot if zero_shot else graph_agent_prompt
 
-        # --- GraphAgent 参数：不硬编码，优先用外部 args；否则最小化填充 ---
+        # GraphAgent args：不硬编码，外部可传；仅补 eval_mode
         if args is None:
-            class _Args:  # 简单 Namespace；只放 GraphAgent 必需参数
-                pass
+            class _Args: pass
             args = _Args()
             setattr(args, "dataset", dataset_name or "")
             setattr(args, "path", self.data_path or "")
-            setattr(args, "eval_mode", eval_mode)
-            # 以下不给死值，若调用方需要，可在外部构造 args 传进来
-            # 例如：max_steps / stage_budget / temperature / max_combo / max_hops 等
-
-        # 写回 eval_mode（便于后续奖励计算）
         setattr(args, "eval_mode", eval_mode)
 
-        # --- 构造 GraphAgent（内部会加载 graph.json / 初始化 StageManager 等）---
+        # 构造 GraphAgent（内部加载 graph.json / 初始化 StageManager 等）
         self.agent = GraphAgent(llm, args, prompt_tmpl)
 
-        # --- 如需注入检索器（若你的 GraphAgent 未自动注入）---
+        # 检索器（若未注入且 index 存在）
         if IndexRetriever is not None and getattr(self.agent, "retriever", None) is None and self.data_path:
             index_dir = os.path.join(self.data_path, "index")
             if os.path.isdir(index_dir):
@@ -120,10 +100,9 @@ class TotEnv:
                     else:
                         self.agent.retriever = retriever
                 except Exception:
-                    # 索引缺失时允许继续（RetrieveNode 将给出错误观测，保持与原逻辑一致）
                     pass
 
-        # --- 数据集加载（如未提供 qa_override）---
+        # 数据集（可外部覆盖）
         self.dataset: List[Dict[str, str]] = []
         if qa_override is not None:
             self.dataset = qa_override
@@ -136,22 +115,25 @@ class TotEnv:
                         for obj in reader:
                             self.dataset.append(obj)
                 except Exception:
-                    # 兼容原始 JSONL 文本
                     with open(data_file, "r", encoding="utf-8") as f:
                         for line in f:
                             line = line.strip()
                             if line:
                                 self.dataset.append(json.loads(line))
 
-        # --- 运行时变量 ---
+        # 运行时变量
+        self.use_planner = bool(use_planner)
+        self.eval_mode = eval_mode
+        self.stage_reward = float(stage_reward)
         self.current_node: Optional[SearchNode] = None
         self.last_thought: str = ""
         self.cur_question: str = ""
         self.cur_answer: str = ""
-        self.stage_reward = float(stage_reward)
-        self._prev_stage_idx: Optional[int] = None  # 用于判断是否进入新 stage
 
-    # ========== 外部接口：reset / step / close ==========
+        # 用 GraphAgent 模块内的 _norm，避免重复判定漂移
+        self._norm = getattr(GA, "_norm")
+
+    # ---------------- 外部接口 ----------------
 
     def reset(
         self,
@@ -159,34 +141,27 @@ class TotEnv:
         answer: Optional[str] = None,
         sample: str = "random",
     ) -> Tuple[str, float, bool, Dict[str, Any]]:
-        """
-        开启新 episode。返回 (observation_prompt, reward=0.0, done=False, info)
-        - 若提供 question/answer，则直接用；否则从数据集采样（random/sequence）
-        - 内部严格走：_hard_reset -> Planner -> StageDetector -> start_stage -> Thought -> Action prompt
-        """
-        # --- 采样题目 ---
+        """开启新 episode，返回 (Action prompt, 0.0, False, info)。"""
+        # 采样题目
         if question is None or answer is None:
             if not self.dataset:
                 raise RuntimeError("No QA available. Provide question/answer or prepare dataset.")
             if sample == "sequence":
-                qa = self.dataset.pop(0)
-                self.dataset.append(qa)
+                qa = self.dataset.pop(0); self.dataset.append(qa)
             else:
-                import random
-                qa = random.choice(self.dataset)
-            question = qa.get("question", "")
-            answer = qa.get("answer", "")
+                import random; qa = random.choice(self.dataset)
+            question, answer = qa.get("question", ""), qa.get("answer", "")
 
         self.cur_question, self.cur_answer = question, answer
 
-        # --- 确保与 GraphAgent.run 一致：硬重置内部状态 ---
+        # 硬重置，写入 Q/GroundTruth（对齐 GraphAgent.run）
         self.agent._hard_reset()
         self.agent.question = question
         self.agent.key = answer
 
-        # --- Planner（可选，默认启用，与 run.py 一致）---
+        # Planner（可选；与 run.py 一致）
         plan_steps = []
-        if self._bool(use_planner := True) and self._bool(getattr(self, "use_planner", True)):
+        if self.use_planner:
             graph_cfg = self._load_graph_cfg(self.data_path)
             bundle = plan_strong_for_question(
                 question=question,
@@ -209,7 +184,7 @@ class TotEnv:
                 )
                 setattr(self.agent, "_planner_injected", True)
 
-        # --- 阶段探测器 & 根节点 & 开启 stage0 ---
+        # StageDetector + root + start_stage
         self.agent.plan_linear = list(plan_steps)
         self.agent.detector = StageDetectorSteps(self.agent.plan_linear, log_fn=self.agent._log)
         self.agent.detector.agent = self.agent
@@ -219,19 +194,18 @@ class TotEnv:
         root = SearchNode(root_state, delta="", depth=0, parent=None, backbone_log="")
         self.agent.root = root
 
-        first_milestone = self.agent.detector.current() if (self.agent.detector and self.agent.detector.enabled) else None
-        self.agent.stage_mgr.start_stage(root, milestone=first_milestone)
+        first_ms = self.agent.detector.current() if (self.agent.detector and self.agent.detector.enabled) else None
+        self.agent.stage_mgr.start_stage(root, milestone=first_ms)
         self.current_node = root
-        self._prev_stage_idx = self._cur_stage_idx()
 
-        # --- 生成首个 Thought（与 GraphAgent.run 首轮一致）---
+        # 生成首个 Thought（与 GraphAgent.run 一致）
         thought = self.agent._call_llm(
             self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
             phase="thought",
         )
-        t_norm = _norm(thought)
+        t_norm = self._norm(thought)
         if t_norm in self.agent.executed_thoughts:
-            # 极少见：起手就重复 Thought，按 GraphAgent 处理：标错 + 反思
+            # 起手极少见：重复 Thought -> 标错并反思
             self.current_node.state["last_err_code"] = "duplicate_thought"
             err_obs = self._safe_error("duplicate_thought")
             failed = SearchNode(copy.deepcopy(self.current_node.state),
@@ -242,16 +216,19 @@ class TotEnv:
             failed.failed = True
             self.current_node.children.append(failed)
 
-            ref = self.agent._reflection_and_retry(self.current_node,
-                                                   {"name": "Thought", "args": {"text": str(thought)}},
-                                                   err_obs,
-                                                   max_ref=getattr(self.agent, "max_steps", 8))
+            ref = self.agent._reflection_and_retry(
+                self.current_node,
+                {"name": "Thought", "args": {"text": str(thought)}},
+                err_obs,
+                max_ref=getattr(self.agent, "max_steps", 8),
+            )
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
-                    # 直接终局（罕见）
-                    r = self._final_reward(getattr(ref, "answer", ""))
-                    return "Final answer: " + (getattr(ref, "answer", "") or ""), r, True, self._info()
+                    r_final = self._final_reward(getattr(ref, "answer", ""))
+                    # 启动阶段的变化也给中间奖励（如果开启）
+                    r_final += self._stage_reward_delta(None)
+                    return "Final answer: " + (getattr(ref, "answer", "") or ""), r_final, True, self._info()
                 # 否则继续 Thought
                 thought = self.agent._call_llm(
                     self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
@@ -261,33 +238,29 @@ class TotEnv:
                 return "No valid thought. Terminated.", 0.0, True, self._info()
 
         # 记录 thought
-        self.agent.executed_thoughts.add(_norm(thought))
+        self.agent.executed_thoughts.add(self._norm(thought))
         if self.agent.stage_mgr.stack:
-            self.agent.stage_mgr.stack[-1].executed_thoughts.add(_norm(thought))
+            self.agent.stage_mgr.stack[-1].executed_thoughts.add(self._norm(thought))
         self.last_thought = str(thought)
 
-        # --- 返回首个 Action 阶段 prompt ---
+        # 首个 Action prompt
         obs = self.agent._prompt(self.current_node.scratchpad + f"\nThought: {self.last_thought}",
                                  "action",
                                  self.current_node.state)
         return obs, 0.0, False, self._info()
 
     def step(self, action_json: str) -> Tuple[str, float, bool, Dict[str, Any]]:
-        """
-        执行一次完整的「思考-行动-观察-阶段推进」循环。
-        输入为外部策略生成的 Action(JSON 字符串)；
-        返回 (下一个 Action prompt, reward, done, info)。
-        """
+        """执行一轮：解析-执行-反思-阶段/分支推进-生成 Thought-返回下个 Action prompt。"""
         assert self.current_node is not None, "请先调用 reset()。"
         agent = self.agent
-        reward = 0.0
+        total_reward = 0.0
         done = False
+        prev_stage_idx = self._cur_stage_idx()  # 用于本 step 内阶段切换奖励
 
-        # === 1) 解析外部 Action（严格用 GraphAgent._parse_action）===
+        # 1) 解析 JSON
         try:
             action_obj = agent._parse_action(action_json)
         except Exception as e:
-            # 解析失败 -> 生成失败节点 -> 触发反思
             err_obs = "parse error: Could not parse your JSON."
             failed = SearchNode(copy.deepcopy(self.current_node.state),
                                 delta=(self.current_node.delta +
@@ -305,25 +278,32 @@ class TotEnv:
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
-                    r = self._final_reward(getattr(ref, "answer", ""))
-                    return "", r, True, self._info()
-                # 反思成功但未终局 -> 内部先生成 Thought，再返回下一次 Action prompt
-                return self._next_action_prompt_after_internal_thought(), 0.0, False, self._info()
+                    total_reward += self._final_reward(getattr(ref, "answer", ""))
+                    total_reward += self._stage_reward_delta(prev_stage_idx)
+                    return "", total_reward, True, self._info()
+                # 反思成功但未终局：内部先 Thought → 返回下个 Action prompt
+                obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
+                total_reward += inner_r
+                total_reward += self._stage_reward_delta(prev_stage_idx)
+                return ("" if inner_done else obs), total_reward, inner_done, self._info()
             else:
-                # 反思也失败 -> 尝试阶段恢复；无路可走则终止
+                # recover 尝试
                 nxt = agent.stage_mgr.recover()
                 if not nxt:
                     agent.stopped = True
-                    return "Observation: parse error could not be resolved. (Terminated)", 0.0, True, self._info()
+                    total_reward += self._stage_reward_delta(prev_stage_idx)
+                    return "Observation: parse error could not be resolved. (Terminated)", total_reward, True, self._info()
                 self.current_node = nxt
-                return self._next_action_prompt_after_internal_thought(), 0.0, False, self._info()
+                obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
+                total_reward += inner_r
+                total_reward += self._stage_reward_delta(prev_stage_idx)
+                return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
-        # === 2) 执行动作（严格用 _exec_single）===
+        # 2) 执行动作
         new_state = copy.deepcopy(self.current_node.state)
         ob_text, done_flag, ans, _, progress, _ = agent._exec_single(action_obj, new_state)
         agent._log("observation", str(ob_text))
 
-        # 生成子节点（严格拼接 Thought/Action/Observation 入 delta）
         child = SearchNode(new_state,
                            delta=(self.current_node.delta +
                                   f"\nThought: {self.last_thought}\nAction: {json.dumps(action_obj, ensure_ascii=False)}\nObservation: {ob_text}"),
@@ -336,26 +316,30 @@ class TotEnv:
         child.failed = bool(new_state.get("last_err_code"))
         self.current_node.children.append(child)
 
-        # 切换活动分支（成功才切）
         if not child.failed:
             self._swap_to(child)
 
-        # === 3) 终局：Finish 动作 ===
+        # 3) 终局
         if done_flag:
-            r = self._final_reward(ans or "")
-            return "", r, True, self._info()
+            total_reward += self._final_reward(ans or "")
+            total_reward += self._stage_reward_delta(prev_stage_idx)
+            return "", total_reward, True, self._info()
 
-        # === 4) 若执行报错 -> 反思修复 ===
+        # 4) 执行报错 → 反思修复
         if child.failed:
             ref = agent._reflection_and_retry(self.current_node, action_obj, ob_text, max_ref=getattr(agent, "max_steps", 8))
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
-                    r = self._final_reward(getattr(ref, "answer", ""))
-                    return "", r, True, self._info()
-                return self._next_action_prompt_after_internal_thought(), 0.0, False, self._info()
+                    total_reward += self._final_reward(getattr(ref, "answer", ""))
+                    total_reward += self._stage_reward_delta(prev_stage_idx)
+                    return "", total_reward, True, self._info()
+                obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
+                total_reward += inner_r
+                total_reward += self._stage_reward_delta(prev_stage_idx)
+                return ("" if inner_done else obs), total_reward, inner_done, self._info()
             else:
-                # 分支失败：从当前 stage 的 active_branches 中移除，并 recover
+                # 分支失败：移除并 recover
                 st = agent.stage_mgr.stack[-1] if agent.stage_mgr.stack else None
                 if st and child in st.active_branches:
                     idx = st.active_branches.index(child)
@@ -365,30 +349,31 @@ class TotEnv:
                 nxt = agent.stage_mgr.recover()
                 if not nxt:
                     agent.stopped = True
-                    return "Observation: All search branches failed. (Terminated)", 0.0, True, self._info()
+                    total_reward += self._stage_reward_delta(prev_stage_idx)
+                    return "Observation: All search branches failed. (Terminated)", total_reward, True, self._info()
                 self.current_node = nxt
-                return self._next_action_prompt_after_internal_thought(), 0.0, False, self._info()
+                obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
+                total_reward += inner_r
+                total_reward += self._stage_reward_delta(prev_stage_idx)
+                return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
-        # === 5) 阶段 budget 消耗与自动切换（严格走 StageManager.tick/recover）===
-        prev_stage = self._cur_stage_idx()
+        # 5) 阶段预算 → tick/recover（可能自动切阶段/换分支）
         exhausted = (agent.stage_mgr.tick() <= 0)
         if exhausted:
             nxt = agent.stage_mgr.recover()
             if not nxt:
                 agent.stopped = True
-                return "Observation: Stage budget exhausted, no solution found.", 0.0, True, self._info()
+                total_reward += self._stage_reward_delta(prev_stage_idx)
+                return "Observation: Stage budget exhausted, no solution found.", total_reward, True, self._info()
             self.current_node = nxt
 
-        # 中间奖励：如果切到新 stage，奖励一次（默认 0）
-        cur_stage = self._cur_stage_idx()
-        if self.stage_reward and prev_stage is not None and cur_stage is not None and cur_stage != prev_stage:
-            reward += float(self.stage_reward)
-
-        # === 6) 继续：内部先生成新的 Thought，再返回新的 Action prompt ===
-        return self._next_action_prompt_after_internal_thought(), reward, False, self._info()
+        # 6) 继续：内部 Thought → 下个 Action prompt
+        obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
+        total_reward += inner_r
+        total_reward += self._stage_reward_delta(prev_stage_idx)
+        return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
     def close(self):
-        """（可选）释放本地模型 GPU 显存等资源。"""
         try:
             import torch
             if hasattr(self.agent.llm, "model"):
@@ -397,12 +382,11 @@ class TotEnv:
         except Exception:
             pass
 
-    # ========== 内部工具（全部仅做“拼装/判断/切换”，不复制业务逻辑） ==========
+    # ---------------- 内部工具 ----------------
 
     def _final_reward(self, answer: str) -> float:
-        """终局奖励：exact（默认）或 gpt4 语义评分。"""
         gt = self.cur_answer
-        mode = getattr(self.agent, "eval_mode", "exact")
+        mode = getattr(self.agent, "eval_mode", self.eval_mode)
         if mode == "gpt4" and gpt4_score is not None:
             try:
                 return float(gpt4_score(self.cur_question, gt, answer))
@@ -410,15 +394,19 @@ class TotEnv:
                 pass
         return 1.0 if EM(answer, gt) else 0.0
 
-    def _next_action_prompt_after_internal_thought(self) -> str:
-        """在当前节点上内部先生成 Thought（严格走 _prompt/_call_llm），再返回下一个 Action prompt。"""
+    def _next_action_prompt_after_internal_thought(self) -> Tuple[str, bool, float]:
+        """
+        生成 Thought 后返回 (下个 Action prompt, done, extra_reward)。
+        若内部『反思』直接终局，done=True，并返回空 prompt 与最终奖励（交由上层 step 聚合 stage_reward 后返回）。
+        """
+        # 生成 Thought
         t = self.agent._call_llm(
             self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
             phase="thought",
         )
-        t_norm = _norm(t)
+        t_norm = self._norm(t)
         if t_norm in self.agent.executed_thoughts:
-            # 重复 Thought -> 标错 + 反思；不可修复则终止
+            # 重复 Thought -> 标错 + 反思；反思可能直接终局
             self.current_node.state["last_err_code"] = "duplicate_thought"
             err_obs = self._safe_error("duplicate_thought")
             failed = SearchNode(copy.deepcopy(self.current_node.state),
@@ -435,29 +423,31 @@ class TotEnv:
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
-                    # 极端：反思直接终局；这里交由 step 外层处理，不在此处返回奖励
-                    pass
-                else:
-                    # 继续生成 Thought
-                    t = self.agent._call_llm(
-                        self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
-                        phase="thought",
-                    )
+                    # 直接终局：返回 done=True 和最终奖励（上层会再加 stage 奖励）
+                    return "", True, self._final_reward(getattr(ref, "answer", ""))
+                # 未终局：继续生成新的 Thought
+                t = self.agent._call_llm(
+                    self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
+                    phase="thought",
+                )
             else:
-                # 彻底无解的重复思考，交给 step 上层终止
-                return "Observation: duplicate thought could not be resolved. (Terminated)"
+                # 无法修复：返回终止（无额外奖励）
+                return "Observation: duplicate thought could not be resolved. (Terminated)", True, 0.0
 
-        # 记录 Thought，拼装下一个 Action prompt
-        self.agent.executed_thoughts.add(_norm(t))
+        # 记录 Thought
+        self.agent.executed_thoughts.add(self._norm(t))
         if self.agent.stage_mgr.stack:
-            self.agent.stage_mgr.stack[-1].executed_thoughts.add(_norm(t))
+            self.agent.stage_mgr.stack[-1].executed_thoughts.add(self._norm(t))
         self.last_thought = str(t)
-        return self.agent._prompt(self.current_node.scratchpad + f"\nThought: {self.last_thought}",
-                                  "action",
-                                  self.current_node.state)
+
+        # 返回下个 Action prompt
+        prompt = self.agent._prompt(self.current_node.scratchpad + f"\nThought: {self.last_thought}",
+                                    "action",
+                                    self.current_node.state)
+        return prompt, False, 0.0
 
     def _swap_to(self, node: SearchNode):
-        """原子切换到新的活动分支（严格走 GraphAgent._swap_branch）"""
+        """原子切换活动分支（GraphAgent._swap_branch 内部可能触发阶段自动切换）。"""
         st = self.agent._stage_of(self.current_node)
         self.agent._swap_branch(st, self.current_node, node)
         self.current_node = node
@@ -468,14 +458,12 @@ class TotEnv:
         return getattr(self.agent.stage_mgr.stack[-1], "k", None)
 
     def _stage_bb(self) -> str:
-        """获取当前 stage 的 backbone（日志骨架），用于构造子节点 delta 的 backbone_log。"""
         if not self.agent.stage_mgr.stack:
             return ""
         st = self.agent.stage_mgr.stack[-1]
         return (st.static_backbone + st.dynamic_log)
 
     def _safe_error(self, code: str) -> str:
-        """安全调用 GraphAgent._error 以获取错误文本；若不存在该方法，则返回简易消息。"""
         if hasattr(self.agent, "_error"):
             try:
                 return self.agent._error(code)
@@ -494,9 +482,43 @@ class TotEnv:
         spec.loader.exec_module(mod)  # type: ignore
         return mod
 
-    @staticmethod
-    def _bool(x) -> bool:
-        return bool(x)
+    def _stage_reward_delta(self, prev_idx: Optional[int]) -> float:
+        """对比本 step 开始与结束的 stage idx，若变化则给一次 stage 奖励。覆盖 _swap_branch 自动换阶段与 recover 场景。"""
+        if self.stage_reward <= 0:
+            return 0.0
+        cur_idx = self._cur_stage_idx()
+        if prev_idx is None or cur_idx is None:
+            return 0.0
+        return self.stage_reward if cur_idx != prev_idx else 0.0
+
+    def _info(self) -> Dict[str, Any]:
+        """统一返回当前阶段/分支/预算/状态信息（避免运行时缺失）。"""
+        info: Dict[str, Any] = {}
+        sm = getattr(self.agent, "stage_mgr", None)
+        info["finished"] = bool(getattr(self.agent, "finished", False))
+        info["stopped"] = bool(getattr(self.agent, "stopped", False))
+        info["answer"] = getattr(self.agent, "answer", "")
+        info["score"] = float(getattr(self.agent, "score", 0.0))
+        info["last_err_code"] = (self.current_node.state.get("last_err_code") if self.current_node else None)
+
+        if sm and sm.stack:
+            st = sm.stack[-1]
+            info.update({
+                "stage_index": getattr(st, "k", None),
+                "stage_count": len(sm.stack),
+                "stage_hint": getattr(st, "stage_hint", ""),
+                "milestone": (getattr(st, "milestone", {}) or {}).get("cur") if hasattr(st, "milestone") else None,
+                "branch_idx": getattr(st, "branch_idx", None),
+                "branches": len(getattr(st, "active_branches", []) or []),
+                "budget_current": getattr(st, "branch_budget", {}).get(self.current_node, None) if self.current_node else None,
+            })
+        else:
+            info.update({
+                "stage_index": None, "stage_count": 0, "stage_hint": "", "milestone": None,
+                "branch_idx": None, "branches": 0, "budget_current": None
+            })
+        return info
+
 
 
 """
