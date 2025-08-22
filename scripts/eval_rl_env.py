@@ -47,7 +47,8 @@ from typing import Any, Dict, List, Optional
 
 # 让 "python -m tot.scripts.eval_rl_env" 能 import 包
 THIS_FILE = os.path.abspath(__file__)
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(THIS_FILE)))
+# 仓库根目录：兼容 "python scripts/..." 的调用方式
+REPO_ROOT = os.path.dirname(os.path.dirname(THIS_FILE))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
@@ -182,7 +183,7 @@ def build_llm(args):
 
     # 3) 走你贴的 backend 包装器（openai / hf_local / hf_chat）
     if args.backend:
-        from tot.chat_hf_wrapper import get_llm as get_llm_backend
+        from tot.llm_factory import get_llm as get_llm_backend
         backend = args.backend.lower()
         if backend == "openai":
             if not args.api_key or not args.model:
