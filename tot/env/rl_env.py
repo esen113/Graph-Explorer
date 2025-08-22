@@ -20,8 +20,7 @@ import importlib.util
 from typing import Any, Dict, Optional, Tuple, List
 
 # === Import ToT modules (do NOT re-implement logic) ===
-import tot.agent.GraphAgent as GA              # <-- for GA._norm (module-level)
-from tot.agent.GraphAgent import GraphAgent, EM
+from tot.agent.GraphAgent import GraphAgent, EM, _norm as GA_NORM
 from tot.agent.search_node import SearchNode
 from tot.agent.stage_detector import StageDetectorSteps
 from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
@@ -131,7 +130,7 @@ class TotEnv:
         self.cur_answer: str = ""
 
         # 用 GraphAgent 模块内的 _norm，避免重复判定漂移
-        self._norm = getattr(GA, "_norm")
+        self._norm = GA_NORM
 
     # ---------------- 外部接口 ----------------
 
