@@ -282,9 +282,11 @@ class ChatHFWrapper:
         purpose: Optional[str] = None,
         *,
         expect_json: bool = False,
+        json_object: Optional[bool] = None,
         **gen_kw,
     ) -> str:
-        if expect_json:
+        if expect_json and (json_object is None or json_object is True):
+            # 本地 chat 模型同样依赖提示词约束纯 JSON 输出
             prompt = prompt.rstrip() + "\n\n(Respond in pure JSON only.)"
 
         mdl = self._select_model(purpose)
