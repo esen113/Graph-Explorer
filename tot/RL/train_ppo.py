@@ -13,7 +13,8 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from tot.env.rl_env import TotEnv
-from tot.llm_factory import get_llm_backend   # 关键：与 run.sh 一样走 llm_factory
+# 用别名确保兼容不同分支的 llm_factory 实现
+from tot.llm_factory import get_llm as get_llm_backend
 
 
 def set_seed(seed: int):
@@ -56,7 +57,8 @@ def rebind_env_llm_to_policy(env: TotEnv, policy, tok):
     base = policy.pretrained_model if hasattr(policy, "pretrained_model") else policy
     if hasattr(llm, "model"):     llm.model = base
     if hasattr(llm, "tokenizer"): llm.tokenizer = tok
-    if hasattr(llm, "enc"):       llm.enc = tok  # 估 token 用
+    if hasattr(llm, "tok"):       llm.tok = tok      # ChatHFWrapper 常用字段名
+    if hasattr(llm, "enc"):       llm.enc = tok      # 估 token 用
     # 环境内部 Thought 阶段保持确定性；动作温度由 PPO generate 控制
     if hasattr(llm, "temperature"): llm.temperature = 0.0
 
@@ -150,7 +152,11 @@ def main():
             step += 1
             if args.max_steps and step > args.max_steps:
                 break
-            prompt = tok(obs, return_tensors="pt").to(policy.pretrained_model.device)
+            # 用 chat 模板构造输入，与 ChatHFWrapper.invoke 对齐
+            msgs = [{"role": "user", "content": obs}]
+            prompt = tok.apply_chat_template(
+                msgs, add_generation_prompt=True, return_tensors="pt"
+            ).to(ppo.accelerator.device)
             gen = ppo.generate(
                 prompt,
                 max_new_tokens=args.max_new_tokens,
@@ -159,7 +165,7 @@ def main():
                 pad_token_id=tok.eos_token_id, eos_token_id=tok.eos_token_id,
             )
             # 仅取新生成部分
-            new_tokens = gen[0, prompt["input_ids"].shape[1]:]
+            new_tokens = gen[0, prompt.shape[1]:]
             action_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
             action_text = first_json_like(action_text)
 
