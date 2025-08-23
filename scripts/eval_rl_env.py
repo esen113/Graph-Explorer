@@ -215,6 +215,7 @@ def build_baseline_agent(dataset: str, data_dir: str, llm, zero_shot: bool, eval
     from tot.prompts.graph_prompts import graph_agent_prompt, graph_agent_prompt_zeroshot
     prompt_tmpl = graph_agent_prompt_zeroshot if zero_shot else graph_agent_prompt
     agent = GraphAgent(llm, args, prompt_tmpl)
+
     if not hasattr(agent, "args"):
         try:
             setattr(agent, "args", args)
@@ -262,7 +263,7 @@ def run_baseline_once(agent: GraphAgent, question: str, answer: str, use_planner
 
     if use_planner:
         try:
-            graph_cfg = _load_graph_cfg(getattr(agent, "args", None).path)
+            graph_cfg = _load_graph_cfg(agent.args.path)
         except Exception:
             graph_cfg = None
         bundle = plan_strong_for_question(

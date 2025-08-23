@@ -393,6 +393,9 @@ def plan_strong_for_question(
         retr    = RetrieverSpy(agent.retriever, agent=agent, label="resolver+subgraph") if getattr(agent, "retriever", None) else None
 
         # ---- 关键词抽取 ----
+        _dlog(agent, f"[CFG] graph_cfg={'OK' if graph_cfg else 'None'} "
+                     f"NODE_TYPES_n={len(getattr(graph_cfg,'NODE_TYPES',[])) if graph_cfg else 0} "
+                     f"FEWSHOTS={'YES' if (graph_cfg and getattr(graph_cfg,'KEYWORD_FEWSHOTS',None)) else 'NO'}")
         try:
             kws = extract_keywords(
                 question, kws_llm or agent.llm, graph_cfg=graph_cfg,

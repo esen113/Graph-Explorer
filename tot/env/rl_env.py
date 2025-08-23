@@ -92,6 +92,8 @@ class TotEnv:
 
         # 构造 GraphAgent（内部加载 graph.json / 初始化 StageManager 等）
         self.agent = GraphAgent(llm, args, prompt_tmpl)
+        if not hasattr(self.agent, "args"):
+            setattr(self.agent, "args", args)  # 防止后面取 agent.args.* 报错
 
         # ★ 兼容：有些 GraphAgent 不会 self.args=args，这里补上一份，避免 env.reset 访问报错
         if not hasattr(self.agent, "args"):
