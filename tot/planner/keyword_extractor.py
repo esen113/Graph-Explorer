@@ -2,6 +2,7 @@
 """Extracts raw keywords from HL question via LLM"""
 # ------------------------------------------------
 import json
+import ast
 from typing import List, Optional
 import logging
 
@@ -53,7 +54,10 @@ Output formatting is STRICT and MUST be followed:
         if shots:
             prompt += "\n\n" + str(shots).strip()
         prompt += feedback_tail + f'\n\nQuestion: "{question}"'
-        rsp = llm.invoke(prompt, temperature=temperature, expect_json=True)
+        # 这里仍然 expect_json=True，但显式关闭“必须是 JSON 对象”的强制，让模型可以直接返回 JSON 数组
+        rsp = llm.invoke(
+            prompt, temperature=temperature, expect_json=True, json_object=False
+        )
         # 兼容 llm 直接返回 Python 对象的情况
         try:
             if isinstance(rsp, (list, dict)):
@@ -61,8 +65,12 @@ Output formatting is STRICT and MUST be followed:
             else:
                 result = json.loads(rsp)
         except Exception as e:
-            last_err = f"JSON parse error: {e}"
-            result = None
+            # 尝试 Python 字面量（如 "['a','b']"）
+            try:
+                result = ast.literal_eval(rsp)
+            except Exception as e2:
+                last_err = f"JSON parse error: {e}; literal_eval error: {e2}"
+                result = None
 
         if isinstance(result, dict):
             # 遍历字典的所有 value，取第一个 "字符串列表" 的字段

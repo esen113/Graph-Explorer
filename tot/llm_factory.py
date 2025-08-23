@@ -39,9 +39,11 @@ class OpenAIWrapper:
             self.enc = tiktoken.get_encoding("cl100k_base")
 
     # --------- ↓↓↓ 仅改动 invoke ↓↓↓ ---------
-    def invoke(self, prompt, *, expect_json=False, **kw):
+    def invoke(self, prompt, *, expect_json=False, json_object=None, **kw):
         extra = {}
-        if expect_json:
+        # 默认保持原行为：expect_json=True 时强制 json_object。
+        # 仅当调用方显式传入 json_object=False 时跳过强制（用于关键词提取）。
+        if expect_json and (json_object is None or json_object is True):
             extra["response_format"] = {"type": "json_object"}
 
         # 1) 统计 token 数
@@ -141,10 +143,11 @@ class HFWrapper:
             return_full_text=False,
         )
 
-    def invoke(self, prompt, *, expect_json=False, **kw):
+    def invoke(self, prompt, *, expect_json=False, json_object=None, **kw):
         # —— DEBUG 打印 prompt & 原始输出 —— #
         print(">>> [HFWrapper] prompt:", prompt.replace("\n", "\\n")[:200])
-        if expect_json:
+        # 本地模型无法像 OpenAI 那样强制 response_format，只能靠提示词约束
+        if expect_json and (json_object is None or json_object is True):
             prompt = prompt.rstrip() + "\n\n(Respond in pure JSON only.)"
         out = self.pipe(
             prompt,

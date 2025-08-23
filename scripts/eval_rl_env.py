@@ -74,7 +74,13 @@ class SimpleChatLLM:
         self.enc = _SimpleEncoder()
         self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-    def invoke(self, prompt: str, temperature: float = 0.0, expect_json: bool = False):
+    def invoke(
+        self,
+        prompt: str,
+        temperature: float = 0.0,
+        expect_json: bool = False,
+        json_object: bool | None = None,
+    ):
         url = f"{self.api_base}/chat/completions"
         body = {
             "model": self.model,
@@ -82,7 +88,7 @@ class SimpleChatLLM:
             "temperature": float(temperature),
             "max_tokens": 768,
         }
-        if expect_json:
+        if expect_json and (json_object is None or json_object is True):
             body["response_format"] = {"type": "json_object"}
         r = requests.post(url, headers=self._headers, json=body, timeout=self.timeout)
         if r.status_code != 200:
