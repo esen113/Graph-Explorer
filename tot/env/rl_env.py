@@ -24,7 +24,11 @@ from tot.agent.GraphAgent import GraphAgent, EM, _norm as GA_NORM
 from tot.agent.search_node import SearchNode
 from tot.agent.stage_detector import StageDetectorSteps
 from tot.agent.stage_manager import MAX_BACKBONE_CHARS
-from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
+from tot.planner.plan_driver_strong import (
+    plan_strong_for_question,
+    inject_boot_log,
+    _dlog,
+)
 
 try:
     from gpt4_eval import gpt4_score
@@ -89,6 +93,13 @@ class TotEnv:
         # 构造 GraphAgent（内部加载 graph.json / 初始化 StageManager 等）
         self.agent = GraphAgent(llm, args, prompt_tmpl)
 
+        # ★ 兼容：有些 GraphAgent 不会 self.args=args，这里补上一份，避免 env.reset 访问报错
+        if not hasattr(self.agent, "args"):
+            try:
+                setattr(self.agent, "args", args)
+            except Exception:
+                pass
+
         # 检索器（若未注入且 index 存在）
         if IndexRetriever is not None and getattr(self.agent, "retriever", None) is None and self.data_path:
             index_dir = os.path.join(self.data_path, "index")
@@ -109,17 +120,20 @@ class TotEnv:
         elif self.data_path:
             data_file = os.path.join(self.data_path, "data.json")
             if os.path.isfile(data_file):
+                with open(data_file, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
                 try:
-                    import jsonlines
-                    with jsonlines.open(data_file, "r") as reader:
-                        for obj in reader:
-                            self.dataset.append(obj)
+                    if raw.startswith("["):
+                        self.dataset = json.loads(raw)
+                    else:
+                        self.dataset = [json.loads(line) for line in raw.splitlines() if line.strip()]
                 except Exception:
-                    with open(data_file, "r", encoding="utf-8") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line:
-                                self.dataset.append(json.loads(line))
+                    try:
+                        import jsonlines
+                        with jsonlines.open(data_file, "r") as reader:
+                            self.dataset = [obj for obj in reader]
+                    except Exception:
+                        pass
 
         # 运行时变量
         self.use_planner = bool(use_planner)
@@ -158,29 +172,45 @@ class TotEnv:
         self.agent._hard_reset()
         self.agent.question = question
         self.agent.key = answer
+        if hasattr(self.agent, "_planner_injected"):
+            delattr(self.agent, "_planner_injected")
 
         # Planner（可选；与 run.py 一致）
         plan_steps = []
         if self.use_planner:
             graph_cfg = self._load_graph_cfg(self.data_path)
+            _dlog(
+                self.agent,
+                "[CFG] graph_cfg={} NODE_TYPES_n={} FEWSHOTS={}".format(
+                    "OK" if graph_cfg else "None",
+                    len(getattr(graph_cfg, "NODE_TYPES", [])) if graph_cfg else 0,
+                    "YES" if (graph_cfg and getattr(graph_cfg, "KEYWORD_FEWSHOTS", None)) else "NO",
+                ),
+            )
+            # 安全取值：先看 agent.args，没有就用默认
+            aargs = getattr(self.agent, "args", None)
+            _max_combo = getattr(aargs, "max_combo", 2048)
+            _max_hops = getattr(aargs, "max_hops", 8)
+            _temp = getattr(self.agent, "temperature", 0.0)
             bundle = plan_strong_for_question(
                 question=question,
                 agent=self.agent,
                 graph_cfg=graph_cfg,
-                max_combo=getattr(self.agent.args, "max_combo", 2048),
-                max_hops=getattr(self.agent.args, "max_hops", 8),
-                temperature=getattr(self.agent, "temperature", 0.0),
+                max_combo=_max_combo,
+                max_hops=_max_hops,
+                temperature=_temp,
             )
             plan_steps = bundle.get("linear", []) or []
             self.agent.entity_hint = bundle.get("resolved_entities", {}) or {}
+            self.agent._log("boot", f"received plan_linear.len={len(plan_steps)}")
             if not getattr(self.agent, "_planner_injected", False):
                 inject_boot_log(
                     agent=self.agent,
                     qid=str(getattr(self.agent, "_qid", "env")),
                     question=question,
                     bundle=bundle,
-                    extra={"max_combo": getattr(self.agent.args, "max_combo", 2048),
-                           "max_hops": getattr(self.agent.args, "max_hops", 8)},
+                    extra={"max_combo": _max_combo,
+                           "max_hops": _max_hops},
                 )
                 setattr(self.agent, "_planner_injected", True)
 

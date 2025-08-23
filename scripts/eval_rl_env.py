@@ -54,7 +54,7 @@ if REPO_ROOT not in sys.path:
 # ===== 你的核心模块（不改动） =====
 from tot.env.rl_env import TotEnv
 from tot.agent.GraphAgent import GraphAgent
-from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
+from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log, _dlog
 
 # ---------- 轻量 API 客户端（仅当选择 API 时使用） ----------
 import requests
@@ -215,6 +215,11 @@ def build_baseline_agent(dataset: str, data_dir: str, llm, zero_shot: bool, eval
     from tot.prompts.graph_prompts import graph_agent_prompt, graph_agent_prompt_zeroshot
     prompt_tmpl = graph_agent_prompt_zeroshot if zero_shot else graph_agent_prompt
     agent = GraphAgent(llm, args, prompt_tmpl)
+    if not hasattr(agent, "args"):
+        try:
+            setattr(agent, "args", args)
+        except Exception:
+            pass
 
     # 注入检索器（如存在）
     try:
@@ -227,6 +232,14 @@ def build_baseline_agent(dataset: str, data_dir: str, llm, zero_shot: bool, eval
 
     if use_planner:
         graph_cfg = _load_graph_cfg(data_dir)
+        _dlog(
+            agent,
+            "[CFG] graph_cfg={} NODE_TYPES_n={} FEWSHOTS={}".format(
+                "OK" if graph_cfg else "None",
+                len(getattr(graph_cfg, "NODE_TYPES", [])) if graph_cfg else 0,
+                "YES" if (graph_cfg and getattr(graph_cfg, "KEYWORD_FEWSHOTS", None)) else "NO",
+            ),
+        )
         bundle = plan_strong_for_question(
             question="",
             agent=agent,
