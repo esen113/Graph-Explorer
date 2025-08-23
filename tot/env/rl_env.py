@@ -88,6 +88,8 @@ class TotEnv:
 
         # 构造 GraphAgent（内部加载 graph.json / 初始化 StageManager 等）
         self.agent = GraphAgent(llm, args, prompt_tmpl)
+        if not hasattr(self.agent, "args"):
+            setattr(self.agent, "args", args)  # 防止后面取 agent.args.* 报错
 
         # 检索器（若未注入且 index 存在）
         if IndexRetriever is not None and getattr(self.agent, "retriever", None) is None and self.data_path:
