@@ -17,12 +17,13 @@ import os
 import json
 import copy
 import importlib.util
-from typing import Any, Dict, Optional, Tuple, List
+from typing import Any, Dict, Optional, Tuple, List, Union
 
 # === Import ToT modules (do NOT re-implement logic) ===
 from tot.agent.GraphAgent import GraphAgent, EM, _norm as GA_NORM
 from tot.agent.search_node import SearchNode
 from tot.agent.stage_detector import StageDetectorSteps
+from tot.agent.stage_manager import MAX_BACKBONE_CHARS
 from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
 
 try:
@@ -224,10 +225,16 @@ class TotEnv:
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
-                    r_final = self._final_reward(getattr(ref, "answer", ""))
+                    # 与 GraphAgent.run 对齐：写回 agent.* 并做终局骨干同步
+                    self.agent.finished = True
+                    self.agent.answer = getattr(ref, "answer", "")
+                    self.agent.best_path = ref.scratchpad
+                    self.agent.score = self._final_reward(self.agent.answer)
+                    self._sync_finish_backbone(ref)
+                    r_final = self.agent.score
                     # 启动阶段的变化也给中间奖励（如果开启）
                     r_final += self._stage_reward_delta(None)
-                    return "Final answer: " + (getattr(ref, "answer", "") or ""), r_final, True, self._info()
+                    return "Final answer: " + (self.agent.answer or ""), r_final, True, self._info()
                 # 否则继续 Thought
                 thought = self.agent._call_llm(
                     self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
@@ -248,7 +255,7 @@ class TotEnv:
                                  self.current_node.state)
         return obs, 0.0, False, self._info()
 
-    def step(self, action_json: str) -> Tuple[str, float, bool, Dict[str, Any]]:
+    def step(self, action_json: Union[str, Dict[str, Any]]) -> Tuple[str, float, bool, Dict[str, Any]]:
         """执行一轮：解析-执行-反思-阶段/分支推进-生成 Thought-返回下个 Action prompt。"""
         assert self.current_node is not None, "请先调用 reset()。"
         agent = self.agent
@@ -256,9 +263,12 @@ class TotEnv:
         done = False
         prev_stage_idx = self._cur_stage_idx()  # 用于本 step 内阶段切换奖励
 
-        # 1) 解析 JSON
+        # 1) 解析 JSON（或直接使用 dict）
         try:
-            action_obj = agent._parse_action(action_json)
+            if isinstance(action_json, dict):
+                action_obj = action_json
+            else:
+                action_obj = agent._parse_action(action_json)
         except Exception as e:
             err_obs = "parse error: Could not parse your JSON."
             failed = SearchNode(copy.deepcopy(self.current_node.state),
@@ -277,7 +287,13 @@ class TotEnv:
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
-                    total_reward += self._final_reward(getattr(ref, "answer", ""))
+                    # ★ 终局对齐：写回 & Backbone 同步
+                    self.agent.finished = True
+                    self.agent.answer = getattr(ref, "answer", "")
+                    self.agent.best_path = ref.scratchpad
+                    self.agent.score = self._final_reward(self.agent.answer)
+                    self._sync_finish_backbone(ref)
+                    total_reward += self.agent.score
                     total_reward += self._stage_reward_delta(prev_stage_idx)
                     return "", total_reward, True, self._info()
                 # 反思成功但未终局：内部先 Thought → 返回下个 Action prompt
@@ -320,7 +336,13 @@ class TotEnv:
 
         # 3) 终局
         if done_flag:
-            total_reward += self._final_reward(ans or "")
+            # ★ 终局对齐：写回 & Backbone 同步
+            self.agent.finished = True
+            self.agent.answer = ans or ""
+            self.agent.best_path = child.scratchpad
+            self.agent.score = self._final_reward(self.agent.answer)
+            self._sync_finish_backbone(child)
+            total_reward += self.agent.score
             total_reward += self._stage_reward_delta(prev_stage_idx)
             return "", total_reward, True, self._info()
 
@@ -330,7 +352,13 @@ class TotEnv:
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
-                    total_reward += self._final_reward(getattr(ref, "answer", ""))
+                    # ★ 终局对齐：写回 & Backbone 同步
+                    self.agent.finished = True
+                    self.agent.answer = getattr(ref, "answer", "")
+                    self.agent.best_path = ref.scratchpad
+                    self.agent.score = self._final_reward(self.agent.answer)
+                    self._sync_finish_backbone(ref)
+                    total_reward += self.agent.score
                     total_reward += self._stage_reward_delta(prev_stage_idx)
                     return "", total_reward, True, self._info()
                 obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
@@ -422,8 +450,14 @@ class TotEnv:
             if ref:
                 self._swap_to(ref)
                 if getattr(ref, "finished", False):
+                    # ★ 终局对齐：写回 & Backbone 同步
+                    self.agent.finished = True
+                    self.agent.answer = getattr(ref, "answer", "")
+                    self.agent.best_path = ref.scratchpad
+                    self.agent.score = self._final_reward(self.agent.answer)
+                    self._sync_finish_backbone(ref)
                     # 直接终局：返回 done=True 和最终奖励（上层会再加 stage 奖励）
-                    return "", True, self._final_reward(getattr(ref, "answer", ""))
+                    return "", True, self.agent.score
                 # 未终局：继续生成新的 Thought
                 t = self.agent._call_llm(
                     self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
@@ -518,6 +552,19 @@ class TotEnv:
             })
         return info
 
+    # ---------- NEW: 终局骨干同步（与 GraphAgent.run 完全一致） ----------
+    def _sync_finish_backbone(self, node: SearchNode) -> None:
+        """把最后一步 delta 追入 static_backbone 并裁剪，避免和 run() 语义漂移。"""
+        try:
+            st = self.agent.stage_mgr.stack[-1]
+            lim_tok = getattr(self.agent.stage_mgr, "_ctx_limit", MAX_BACKBONE_CHARS)
+            cpt = float(getattr(self.agent.stage_mgr, "_avg_chars_per_tok", 3.5))
+            char_budget = int(max(lim_tok * cpt, lim_tok))
+            st.static_backbone = (st.static_backbone + (node.delta or ""))[-char_budget:]
+            st.static_backbone = self.agent.stage_mgr._trim_to_token_limit(st.static_backbone, lim_tok)
+        except Exception:
+            # 同步失败不应影响流程
+            pass
 
 
 """
