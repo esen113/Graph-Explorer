@@ -38,7 +38,6 @@ import sys
 import json
 import time
 import glob
-import copy
 import math
 import random
 import argparse
@@ -54,7 +53,7 @@ if REPO_ROOT not in sys.path:
 
 # ===== 你的核心模块（不改动） =====
 from tot.env.rl_env import TotEnv
-from tot.agent.GraphAgent import GraphAgent, EM
+from tot.agent.GraphAgent import GraphAgent
 from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
 
 # ---------- 轻量 API 客户端（仅当选择 API 时使用） ----------
@@ -241,6 +240,13 @@ def build_baseline_agent(dataset: str, data_dir: str, llm, zero_shot: bool, eval
     return agent
 
 def run_baseline_once(agent: GraphAgent, question: str, answer: str, use_planner: bool) -> Dict[str, Any]:
+    # ★★ 关键：每题开始前彻底清空运行态，避免 deepcopy RLock 错误与脏状态串题
+    if hasattr(agent, "_hard_reset"):
+        agent._hard_reset()
+    # 若之前注入过 planner 日志，清理标记，保证每题都能正确注入
+    if hasattr(agent, "_planner_injected"):
+        delattr(agent, "_planner_injected")
+
     if use_planner:
         try:
             graph_cfg = _load_graph_cfg(getattr(agent, "args", None).path)
@@ -282,11 +288,9 @@ def run_env_once(env: TotEnv, question: str, answer: str, stage_reward_value: fl
         if max_steps and step_no > max_steps:
             break
 
-        # 用 env.agent 自己生成动作（复刻 GraphAgent.run 的“Action 阶段由模型给 JSON”）
+        # 用 env.agent 自己生成动作（可能直接得到 dict；TotEnv.step 支持 dict|str）
         action_raw = env.agent._call_llm(obs, phase="action")
-        action_str = action_raw if isinstance(action_raw, str) else json.dumps(action_raw, ensure_ascii=False)
-
-        obs, reward, done, info = env.step(action_str)
+        obs, reward, done, info = env.step(action_raw)
         cur_stage_idx = info.get("stage_index", None)
         stage_switched = (prev_stage_idx is not None and cur_stage_idx is not None and prev_stage_idx != cur_stage_idx)
         stage_reward = stage_reward_value if stage_switched else 0.0
@@ -313,7 +317,7 @@ def run_env_once(env: TotEnv, question: str, answer: str, stage_reward_value: fl
             break
 
     env_answer = getattr(env.agent, "answer", "")
-    em = 1.0 if EM(env_answer, answer) else 0.0
+    em = float(env._final_reward(env_answer))  # 与 eval_mode 对齐（exact/gpt4）
     return {
         "answer": env_answer,
         "score": em,
@@ -401,7 +405,9 @@ def main():
             gt = qa.get("answer", "")
 
             # ----- 基线 -----
-            base_agent = copy.deepcopy(baseline_agent)
+            # ★ 不要 deepcopy，会触发 OpenAI/httpx 客户端里的 RLock 序列化错误。
+            #   复用同一个对象 + run_baseline_once() 内部 _hard_reset() 达到“全新实例”的语义。
+            base_agent = baseline_agent
             base_res = run_baseline_once(base_agent, q, gt, args.use_planner)
             base_ans, base_em = base_res["answer"], base_res["score"]
             ok_base += int(base_em >= 0.5)
