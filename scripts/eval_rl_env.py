@@ -79,7 +79,7 @@ class SimpleChatLLM:
         prompt: str,
         temperature: float = 0.0,
         expect_json: bool = False,
-        json_object: bool | None = None,
+        json_object: Optional[bool] = None,
     ):
         url = f"{self.api_base}/chat/completions"
         body = {
@@ -201,6 +201,13 @@ def _summarize_reflection(txt: str) -> str:
     body = txt.replace(block, "").strip()
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     return "\n".join(lines[:2])
+
+# ★ NEW: 把任意长文本压成单行（用于 pretty 日志中的非 state 字段）
+def _one_line(s: str) -> str:
+    try:
+        return " ".join((s or "").split())
+    except Exception:
+        return str(s)
 
 def _load_graph_cfg(base_path: Optional[str]):
     if not base_path:
@@ -348,6 +355,9 @@ def run_env_once(
     prev_stage_idx = info.get("stage_index", None)
     step_no = 0
 
+    # ★ NEW: 用于 PPO 的原始轨迹（不截断，不改写）
+    ppo_traj: List[Dict[str, Any]] = []
+
     while not done:
         step_no += 1
         if max_steps and step_no > max_steps:
@@ -358,6 +368,9 @@ def run_env_once(
         prompt_in_len = len(prompt_in)
         prompt_in_tok = _count_tokens_safe(env.agent.llm, prompt_in)
 
+        # ★ NEW: PPO 需要“原样 state”
+        state_full = prompt_in  # 完整 obs，不做截断
+
         # ---- 相位感知：action / reflection ----
         phase_before = info.get("phase", "action")
         stage_before = info.get("stage_index", None)
@@ -365,6 +378,15 @@ def run_env_once(
 
         # 1) 让 Agent 依据相位生成输出（action→JSON；reflection→两行+JSON）
         action_raw = env.agent._call_llm(obs, phase=phase_before)
+
+        # ★ NEW: PPO 需要“原样 action（序列化）”
+        if isinstance(action_raw, str):
+            action_serialized = action_raw
+        else:
+            try:
+                action_serialized = json.dumps(action_raw, ensure_ascii=False)
+            except Exception:
+                action_serialized = str(action_raw)
 
         # 2) 解析模型输出（便于对比日志）
         action_text = (
@@ -387,12 +409,34 @@ def run_env_once(
         obs, reward, done, info = env.step(action_raw)
         prompt_next_len = len(obs or "")
 
+        # ★ NEW: PPO 的 next_state（原样）
+        next_state_full = obs or ""
+
         cur_stage_idx = info.get("stage_index", None)
         stage_switched = (
             prev_stage_idx is not None and cur_stage_idx is not None and prev_stage_idx != cur_stage_idx
         )
         stage_reward = stage_reward_value if stage_switched else 0.0
         final_component = reward - stage_reward if done else 0.0
+
+        # ★ NEW: 记录 PPO 轨迹（s, a, r, s', done）——完全取自环境输入输出
+        ppo_traj.append({
+            "t": step_no,
+            "state": state_full,
+            "action": action_serialized,
+            "reward": float(reward),
+            "next_state": next_state_full,
+            "done": bool(done),
+            # 附带最小 info，便于训练时可选使用
+            "info": {
+                "phase_before": phase_before,
+                "phase_after": info.get("phase", None),
+                "stage_before": stage_before,
+                "stage_after": cur_stage_idx,
+                "stage_reward": float(stage_reward),
+                "last_err_code": info.get("last_err_code"),
+            },
+        })
 
         step_rec = {
             "step": step_no,
@@ -443,6 +487,8 @@ def run_env_once(
         "score": em,
         "total_reward": float(total_reward),
         "steps": steps,
+        # ★ NEW: 把 PPO 轨迹一并返回给上层去落盘
+        "ppo_traj": ppo_traj,
         "finished": bool(getattr(env.agent, "finished", False)),
         "stopped": bool(getattr(env.agent, "stopped", False)),
         "debug_log": list(getattr(env.agent, "debug_log", [])),
@@ -482,6 +528,7 @@ def main():
     ap.add_argument("--prompt-max-chars", type=int, default=2000,
                     help="每步写入 steps.jsonl 的 prompt_in 最大字符数（默认 2000）。")
     ap.add_argument("--dump-prompts-full", action="store_true", help="写入完整的 prompt_in（可能非常大）。")
+    # （无需新增开关）PPO 轨迹与 pretty 文本总是生成
     args = ap.parse_args()
 
     set_global_seed(args.seed)
@@ -514,6 +561,10 @@ def main():
         ensure_dir(out_dir)
         f_steps = open(os.path.join(out_dir, "steps.jsonl"), "w", encoding="utf-8")
         f_epis  = open(os.path.join(out_dir, "episodes.jsonl"), "w", encoding="utf-8")
+
+        # ★ NEW: 存放 PPO 轨迹的目录
+        ppo_dir = os.path.join(out_dir, "ppo_traj")
+        ensure_dir(ppo_dir)
 
         idxs = list(range(len(qa_list)))
         random.shuffle(idxs)
@@ -564,6 +615,35 @@ def main():
                 }
                 f_steps.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+            # ★ NEW: 单题 PPO 轨迹（严格的 s,a,r,s',done 序）
+            ppo_path = os.path.join(ppo_dir, f"traj_q{i}.jsonl")
+            with open(ppo_path, "w", encoding="utf-8") as fp:
+                for tr in env_res.get("ppo_traj", []):
+                    # 逐 transition 一行
+                    fp.write(json.dumps(tr, ensure_ascii=False) + "\n")
+
+            # ★ NEW: 人类可读的 pretty 版（state 多行，其它单行）
+            ppo_pretty_path = os.path.join(ppo_dir, f"traj_q{i}_pretty.txt")
+            with open(ppo_pretty_path, "w", encoding="utf-8") as fp:
+                for tr in env_res.get("ppo_traj", []):
+                    inf = tr.get("info", {}) or {}
+                    hdr = (
+                        f"### t={tr.get('t')} | reward={float(tr.get('reward',0.0)):.6f} "
+                        f"| done={bool(tr.get('done'))} "
+                        f"| phase={inf.get('phase_before')}→{inf.get('phase_after')} "
+                        f"| stage={inf.get('stage_before')}→{inf.get('stage_after')} "
+                        f"| err={inf.get('last_err_code')}"
+                    )
+                    fp.write(hdr + "\n")
+                    fp.write("STATE:\n")
+                    # state 原样多行
+                    st = tr.get("state") or ""
+                    fp.write(st + ("" if st.endswith("\n") else "\n"))
+                    # 其它只写单行
+                    fp.write("ACTION: " + _one_line(tr.get("action") or "") + "\n")
+                    fp.write("NEXT_STATE: " + _one_line(tr.get("next_state") or "") + "\n")
+                    fp.write("-" * 80 + "\n")
+
             # 题级日志
             epi = {
                 "dataset": ds, "qid": i,
@@ -575,6 +655,9 @@ def main():
                 "stage_reward_sum": float(ep_stage_reward),
                 "finished_env": env_res["finished"],
                 "stopped_env": env_res["stopped"],
+                # ★ NEW: 方便下游索引到 PPO 轨迹文件
+                "ppo_traj_file": os.path.relpath(ppo_path, start=out_dir),
+                "ppo_traj_pretty": os.path.relpath(ppo_pretty_path, start=out_dir),
             }
             f_epis.write(json.dumps(epi, ensure_ascii=False) + "\n")
 
@@ -624,3 +707,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
