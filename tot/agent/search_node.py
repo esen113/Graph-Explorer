@@ -1,10 +1,10 @@
 from typing import List, Any, Dict
 
+
 class SearchNode:
     __slots__ = (
         "state",
         "delta",
-        "scratchpad",
         "finished",
         "answer",
         "depth",
@@ -12,17 +12,20 @@ class SearchNode:
         "children",
         "last_action",
         "failed",
+        "backbone_log",
     )
 
-    def __init__(self, state: Dict[str, Any], delta: str, depth: int,
-                 parent: "SearchNode" = None, *, backbone_log: str = ""):
+    def __init__(
+        self,
+        state: Dict[str, Any],
+        delta: str,
+        depth: int,
+        parent: "SearchNode" = None,
+        *,
+        backbone_log: str = "",
+    ):
         self.state = state
         self.delta = delta
-        # 主干只保存一次；分支只串自己的增量链
-        if parent and parent.scratchpad:
-            self.scratchpad = parent.scratchpad + "\n" + delta
-        else:
-            self.scratchpad = backbone_log + delta
         self.finished = False
         self.answer = None
         self.depth = depth
@@ -30,3 +33,12 @@ class SearchNode:
         self.children: List["SearchNode"] = []
         self.last_action = None
         self.failed = False
+        self.backbone_log = backbone_log
+
+    @property
+    def scratchpad(self) -> str:
+        base = (self.parent.scratchpad if self.parent else self.backbone_log) or ""
+        if not self.delta:
+            return base
+        sep = "" if not base or base.endswith("\n") else "\n"
+        return base + sep + self.delta
