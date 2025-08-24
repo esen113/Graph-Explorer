@@ -152,6 +152,8 @@ class TotEnv:
         self.phase = "action"       # "action" | "reflection"
         self._ref_ctx = None        # {"node", "fail_action", "fail_obs"}
         self._ref_attempt = 0
+        # 本步一次性错误码（训练侧 shaping 用），_info() 读后即清空
+        self._transient_err_code = None
 
         # 用 GraphAgent 模块内的 _norm，避免重复判定漂移
         self._norm = GA_NORM
@@ -342,15 +344,18 @@ class TotEnv:
                     return ""
 
                 summary = (reason_line or _pick_summary(lines)).strip()[:200]
-                raw_json_text = self._extract_json_block(action_json) or action_json
+                # 交给 GraphAgent._parse_action 做“平衡括号+容错”
+                raw_json_text = action_json
             else:
                 raw_json_text = json.dumps(action_json, ensure_ascii=False)
             # 2) 用原始解析器（它内部也会容错提取 JSON）
             try:
                 new_a = agent._parse_action(raw_json_text)
             except Exception:
-                # 解析失败 ⇒ 继续外部反思（与 _reflection_and_retry 的“跳过这一轮”一致）
+                # 解析失败 ⇒ 继续外部反思，并把错误码在本步抛出一次
                 err_obs = "parse error: Could not parse your JSON."
+                node.state["last_err_code"] = "parse"
+                self._transient_err_code = "parse"
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     node,
                     {"_raw_aline": raw_json_text, "_error": "parse_in_reflection"},
@@ -401,6 +406,10 @@ class TotEnv:
 
             # 6) 仍失败 ⇒ 继续给下一轮反思提示（预算继续在 _enter_reflection 里扣）
             if child.failed:
+                # 把错误码上浮到父节点，并作为一次性错误码抛出
+                if new_state.get("last_err_code"):
+                    node.state["last_err_code"] = new_state.get("last_err_code")
+                    self._transient_err_code = new_state.get("last_err_code")
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     node, new_a, ob2, attach_to=child
                 )
@@ -423,6 +432,8 @@ class TotEnv:
                 action_obj = agent._parse_action(action_json)
         except Exception as e:
             err_obs = "parse error: Could not parse your JSON."
+            self.current_node.state["last_err_code"] = "parse"
+            self._transient_err_code = "parse"
             failed = SearchNode(
                 copy.deepcopy(self.current_node.state),
                 delta=(
@@ -522,6 +533,9 @@ class TotEnv:
 
         # 4) 执行报错 → 反思修复
         if child.failed:
+            if new_state.get("last_err_code"):
+                self.current_node.state["last_err_code"] = new_state.get("last_err_code")
+                self._transient_err_code = new_state.get("last_err_code")
             if self.external_reflection:
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     self.current_node, action_obj, ob_text, attach_to=child
@@ -735,7 +749,13 @@ class TotEnv:
         info["stopped"] = bool(getattr(self.agent, "stopped", False))
         info["answer"] = getattr(self.agent, "answer", "")
         info["score"] = float(getattr(self.agent, "score", 0.0))
-        info["last_err_code"] = (self.current_node.state.get("last_err_code") if self.current_node else None)
+        # 仅在当前步抛出一次错误码（若无一次性错误码，则回退到当前节点 state）
+        code_once = self._transient_err_code
+        if code_once is None and self.current_node:
+            code_once = self.current_node.state.get("last_err_code")
+        info["last_err_code"] = code_once
+        # 读后即清空，避免下一步重复扣罚
+        self._transient_err_code = None
         info["phase"] = getattr(self, "phase", "action")
         info["reflection_attempt"] = int(getattr(self, "_ref_attempt", 0))
 
@@ -757,7 +777,7 @@ class TotEnv:
             })
         return info
 
-    # === 仅用于把 policy 的两行反思里提取第一段 JSON，逻辑与 GraphAgent 中一致 ===
+    # === 仅用于把 policy 的两行反思里提取第一段 JSON，逻辑与 GraphAgent 中一致（用于日志回显，不参与解析） ===
     @staticmethod
     def _extract_json_block(txt: str) -> Optional[str]:
         stack, start = [], None
@@ -864,3 +884,4 @@ env.close()
 - env.step(action_json) 会执行/反思/切换分支/推进阶段，返回下一个 prompt。
 - TRL 的 reward_fn 中，直接用 env.step 的 reward 即可（你也可以自定义混合奖励）。
 """
+
