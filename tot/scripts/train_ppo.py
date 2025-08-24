@@ -1,0 +1,328 @@
+# tot/scripts/train_ppo.py
+# -*- coding: utf-8 -*-
+
+import os, sys, argparse, random, torch, json, logging
+from datetime import datetime
+from transformers import AutoTokenizer, BitsAndBytesConfig
+from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
+from peft import LoraConfig
+
+# 让 "python -m tot.scripts.train_ppo" 能 import 包
+THIS = os.path.abspath(__file__)
+REPO_ROOT = os.path.dirname(os.path.dirname(THIS))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from tot.env.rl_env import TotEnv
+# 用别名确保兼容不同分支的 llm_factory 实现
+from tot.llm_factory import get_llm as get_llm_backend
+
+
+def setup_logging(outdir: str, level: str):
+    os.makedirs(outdir, exist_ok=True)
+    lv = getattr(logging, level.upper(), logging.INFO)
+    logging.basicConfig(
+        level=lv,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(os.path.join(outdir, "train.log"), encoding="utf-8"),
+        ],
+    )
+    logging.info("Log level = %s", level.upper())
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    try:
+        import numpy as np; np.random.seed(seed)
+    except Exception:
+        pass
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def maybe_cuda_gc(tag: str = ""):
+    try:
+        import gc as _gc, torch
+        flag = os.getenv("TOT_CUDA_GC", "auto").lower()
+        if flag in {"0", "false", "off", ""}:
+            return
+        if flag in {"1", "true", "on"}:
+            torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(); _gc.collect()
+            logging.info("[GC] force GC %s", tag); return
+        if torch.cuda.is_available():
+            alloc = torch.cuda.memory_allocated()
+            reserv = torch.cuda.memory_reserved()
+            frag = reserv - alloc
+            if frag > 6 * 1024**3 or (reserv > 0 and frag / reserv > 0.40):
+                torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(); _gc.collect()
+                logging.info("[GC] auto GC %s | alloc=%.1fG reserved=%.1fG frag=%.1fG",
+                             tag, alloc/1e9, reserv/1e9, frag/1e9)
+    except Exception as e:
+        logging.debug("[GC] skipped (%s)", e)
+
+
+def build_peft_config(args) -> LoraConfig | None:
+    if args.peft == "none":
+        return None
+    targets = [x.strip() for x in (args.lora_target or "").split(",") if x.strip()]
+    if not targets:
+        targets = ["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"]
+    peft_cfg = LoraConfig(
+        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+        bias="none", target_modules=targets, task_type="CAUSAL_LM",
+    )
+    logging.info("[PEFT] enabled=%s r=%d alpha=%d dropout=%.3f targets=%s",
+                 args.peft, args.lora_r, args.lora_alpha, args.lora_dropout, ",".join(targets))
+    return peft_cfg
+
+def build_policy_and_tokenizer(model_path: str, load_in_4bit: bool, load_in_8bit: bool,
+                               torch_dtype: str, peft_cfg: LoraConfig | None,
+                               gradient_checkpointing: bool, attn_impl: str):
+    dtype_map = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
+    dtype = dtype_map.get(torch_dtype, torch.float16)
+    qconf = None
+    if load_in_4bit:
+        qconf = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                   bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
+    elif load_in_8bit:
+        qconf = BitsAndBytesConfig(load_in_8bit=True)
+
+    model_kwargs = dict(device_map="auto")
+    if qconf is not None:      # 量化时通常不再显式传 torch_dtype
+        model_kwargs["quantization_config"] = qconf
+    else:
+        model_kwargs["torch_dtype"] = dtype
+
+    policy = AutoModelForCausalLMWithValueHead.from_pretrained(
+        model_path, peft_config=peft_cfg, **model_kwargs
+    )
+    tok = AutoTokenizer.from_pretrained(model_path, use_fast=True)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    base = policy.pretrained_model if hasattr(policy, "pretrained_model") else policy
+    # 训练期建议：
+    try:
+        base.config.use_cache = False
+        if attn_impl == "flash2":
+            base.config._attn_implementation = "flash_attention_2"
+        elif attn_impl == "sdpa":
+            base.config._attn_implementation = "sdpa"
+    except Exception:
+        pass
+    if gradient_checkpointing:
+        try:
+            base.gradient_checkpointing_enable()
+            logging.info("[Model] gradient checkpointing enabled.")
+        except Exception as e:
+            logging.warning("enable gradient checkpointing failed: %s", e)
+    logging.info("[Model] loaded: %s | 4bit=%s 8bit=%s dtype=%s peft=%s",
+                 model_path, bool(load_in_4bit), bool(load_in_8bit), str(dtype), "yes" if peft_cfg else "no")
+    return policy, tok, qconf
+
+
+def rebind_env_llm_to_policy(env: TotEnv, policy, tok):
+    """让 env.agent.llm（hf_chat 包装器）共享 PPO 策略权重/分词器。"""
+    llm = getattr(env.agent, "llm", None)
+    if llm is None or not hasattr(llm, "invoke"):
+        raise RuntimeError("env.agent.llm 不存在或不兼容。请确认 --llm_backend=hf_chat。")
+    base = policy.pretrained_model if hasattr(policy, "pretrained_model") else policy
+    if hasattr(llm, "model"):     llm.model = base
+    if hasattr(llm, "tokenizer"): llm.tokenizer = tok
+    if hasattr(llm, "tok"):       llm.tok = tok      # ChatHFWrapper 常用字段名
+    if hasattr(llm, "enc"):       llm.enc = tok      # 估 token 用
+    # 环境内部 Thought 阶段保持确定性；动作温度由 PPO generate 控制
+    if hasattr(llm, "temperature"): llm.temperature = 0.0
+    logging.info("[Env] llm bound to policy: model=%s tok=%s", type(base).__name__, type(tok).__name__)
+
+def first_json_like(s: str) -> str:
+    s = (s or "").strip()
+    if s.startswith("```"):  # 去掉 fenced code 包裹
+        parts = s.split("```")
+        s = parts[1] if len(parts) > 1 else s
+    for l, r in [("{", "}"), ("[", "]")]:
+        a, b = s.find(l), s.rfind(r)
+        if a != -1 and b != -1 and b > a:
+            return s[a:b+1].strip()
+    return s
+
+
+def main():
+    ap = argparse.ArgumentParser("PPO training with TotEnv (llm_factory backend style)")
+    # —— 与 run.sh 风格一致：位置参数 dataset + 输出目录 ——
+    ap.add_argument("dataset", help="数据集名（tot/data/<dataset>/ 下应有 graph.json、data.json|jsonl）")
+    ap.add_argument("outdir",  help="输出目录（保存 checkpoint/日志）")
+    # —— llm_factory 风格参数 ——
+    ap.add_argument("--llm_backend", "--llm-backend", default="hf_chat", choices=["hf_chat", "hf_local", "openai"],
+                    help="llm_factory 后端（推荐 hf_chat）")
+    ap.add_argument("--model_path", "--model-path", "--model", required=True,
+                    help="HuggingFace 模型路径或ID（例：meta-llama/Meta-Llama-3.1-8B-Instruct）")
+    ap.add_argument("--temperature", type=float, default=0.7, help="策略生成温度（作用于 PPO generate）")
+    ap.add_argument("--max_steps", "--max-steps", type=int, default=None, help="单个 episode 的步数上限")
+    # —— 精度/量化 ——
+    ap.add_argument("--load-in-4bit", action="store_true")
+    ap.add_argument("--load-in-8bit", action="store_true")
+    ap.add_argument("--torch-dtype", default="float16", choices=["float16", "bfloat16", "float32"])
+    ap.add_argument("--gradient-checkpointing", action="store_true")
+    ap.add_argument("--attn-impl", default="auto", choices=["auto","flash2","sdpa"])
+    # —— 环境与奖励 ——
+    ap.add_argument("--use-planner", action="store_true")
+    ap.add_argument("--stage-reward", type=float, default=0.0)
+    ap.add_argument("--eval-mode", choices=["exact", "gpt4"], default="exact")
+    # —— PEFT/LoRA ——
+    ap.add_argument("--peft", default="none", choices=["none","lora","qlora"])
+    ap.add_argument("--lora-r", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--lora-dropout", type=float, default=0.05)
+    ap.add_argument("--lora-target", type=str, default="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj")
+    # —— PPO 超参 ——
+    ap.add_argument("--max-episodes", type=int, default=200)
+    ap.add_argument("--max-new-tokens", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=1e-5)
+    ap.add_argument("--ppo-epochs", type=int, default=1)
+    ap.add_argument("--save-every", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=42)
+    # —— 调试/日志 ——
+    ap.add_argument("--loglevel", default="INFO", help="DEBUG/INFO/WARN/ERROR")
+    ap.add_argument("--debug-save", action="store_true", help="将每步训练记录写入 JSONL")
+    args = ap.parse_args()
+
+    if args.llm_backend != "hf_chat":
+        # 训练时我们需要可本地微调的基座模型；openai 等远程后端不适合做 PPO。
+        raise SystemExit("当前训练脚本仅支持 --llm_backend=hf_chat（本地可训练模型）。")
+
+    set_seed(args.seed)
+    setup_logging(args.outdir, args.loglevel)
+    os.makedirs(args.outdir, exist_ok=True)
+
+    # I/O：debug JSONL
+    steps_fp = open(os.path.join(args.outdir, "train_steps.jsonl"), "a", encoding="utf-8") if args.debug_save else None
+    epis_fp  = open(os.path.join(args.outdir, "train_episodes.jsonl"), "a", encoding="utf-8") if args.debug_save else None
+
+    # 环境变量里的裁剪提示预算（如有）
+    clip_ctx = os.environ.get("TOT_CLIP_PROMPT_TOKENS")
+    clip_head = os.environ.get("TOT_CLIP_HEAD")
+    logging.info("[PromptClip] TOKENS=%s HEAD=%s", clip_ctx, clip_head)
+
+    # LoRA/QLoRA 处理：qlora 自动开启 4bit
+    if args.peft == "qlora" and not args.load_in_4bit:
+        logging.info("[PEFT] qlora -> auto enable 4bit quantization.")
+        args.load_in_4bit = True
+    peft_cfg = build_peft_config(args)
+
+    # 1) 策略模型 & 分词器（可 4/8bit/16bit + (Q)LoRA）
+    policy, tok, qconf = build_policy_and_tokenizer(
+        model_path=args.model_path,
+        load_in_4bit=args.load_in_4bit,
+        load_in_8bit=args.load_in_8bit,
+        torch_dtype=args.torch_dtype,
+        peft_cfg=peft_cfg,
+        gradient_checkpointing=args.gradient_checkpointing,
+        attn_impl=args.attn_impl,
+    )
+
+    # 2) PPO 配置 + 参考模型（KL 约束）
+    ppo_cfg = PPOConfig(
+        learning_rate=args.lr, batch_size=1, mini_batch_size=1,
+        ppo_epochs=args.ppo_epochs, horizon=1024
+    )
+    ref = AutoModelForCausalLMWithValueHead.from_pretrained(
+        args.model_path,
+        device_map="auto",
+        torch_dtype=(policy.pretrained_model.dtype if hasattr(policy, "pretrained_model") else torch.float16)
+                    if qconf is None else None,
+        quantization_config=(qconf if qconf is not None
+                             else getattr(policy.pretrained_model, "quantization_config", None)),
+    )
+    ref_base = ref.pretrained_model if hasattr(ref, "pretrained_model") else ref
+    logging.info("[REF] dtype=%s quant=%s",
+                 getattr(ref_base, "dtype", None),
+                 "4/8bit" if qconf is not None else "fp")
+    ppo = PPOTrainer(config=ppo_cfg, model=policy, ref_model=ref, tokenizer=tok)
+    logging.info("[PPO] ready. lr=%.2e epochs=%d", args.lr, args.ppo_epochs)
+
+    # 3) 用 llm_factory 构建 hf_chat 包装器（与 run.sh 一样），交给环境
+    llm = get_llm_backend(args.llm_backend, model_path=args.model_path)
+    env = TotEnv(
+        dataset_name=args.dataset,
+        llm=llm,                          # 直接注入 llm_factory 创建的包装器
+        eval_mode=args.eval_mode,
+        stage_reward=args.stage_reward,
+        use_planner=args.use_planner,
+    )
+    # 让包装器共享 PPO 策略权重/分词器
+    rebind_env_llm_to_policy(env, policy, tok)
+    logging.info("[Env] dataset=%s stage_reward=%.3f planner=%s", args.dataset, args.stage_reward, args.use_planner)
+
+    # 4) 训练主循环
+    for ep in range(1, args.max_episodes + 1):
+        obs, _, done, info0 = env.reset()
+        logging.info("[Episode %d] start. init_stage=%s", ep, info0.get("stage_index", None))
+        total_r, step = 0.0, 0
+        while not done:
+            step += 1
+            if args.max_steps and step > args.max_steps:
+                break
+            # 用 chat 模板构造输入，与 ChatHFWrapper.invoke 对齐
+            msgs = [{"role": "user", "content": obs}]
+            prompt = tok.apply_chat_template(
+                msgs, add_generation_prompt=True, return_tensors="pt"
+            ).to(ppo.accelerator.device)
+            gen = ppo.generate(
+                prompt,
+                max_new_tokens=args.max_new_tokens,
+                do_sample=True,
+                temperature=args.temperature,
+                pad_token_id=tok.eos_token_id, eos_token_id=tok.eos_token_id,
+            )
+            # 仅取新生成部分
+            new_tokens = gen[0, prompt.shape[1]:]
+            raw_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
+            action_text = first_json_like(raw_text)
+            if logging.getLogger().isEnabledFor(logging.DEBUG):
+                logging.debug("[Step %d] model_raw: %s", step, raw_text[:400])
+            logging.info("[Step %d] action_json: %s", step, action_text)
+
+            nxt, r, done, info = env.step(action_text)
+            total_r += float(r)
+
+            # PPO 单步更新
+            ppo.step([prompt[0]], [new_tokens], [torch.tensor(float(r), device=new_tokens.device)])
+
+            obs = nxt
+            if args.debug_save and steps_fp:
+                rec = {
+                    "episode": ep, "step": step,
+                    "reward": float(r), "total_reward_so_far": float(total_r),
+                    "stage_index": info.get("stage_index"), "stage_count": info.get("stage_count"),
+                    "stage_hint": info.get("stage_hint"),
+                    "branch_idx": info.get("branch_idx"), "branches": info.get("branches"),
+                    "last_err_code": info.get("last_err_code"),
+                }
+                steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            logging.info("[Step %d] reward=%.3f stage=%s err=%s", step, float(r),
+                         info.get("stage_index", None), info.get("last_err_code", None))
+
+        logging.info("[Episode %d] total_reward=%.3f finished=%s", ep, total_r, done)
+        if args.debug_save and epis_fp:
+            epis_fp.write(json.dumps({"episode": ep, "total_reward": float(total_r), "finished": bool(done)},
+                                     ensure_ascii=False) + "\n")
+        if ep % args.save_every == 0:
+            ckpt = os.path.join(args.outdir, f"ppo_ep{ep}")
+            os.makedirs(ckpt, exist_ok=True)
+            ppo.save_pretrained(ckpt)
+            logging.info("[SAVE] checkpoint -> %s", ckpt)
+        maybe_cuda_gc(tag=f"[ep={ep}]")
+
+    final_dir = os.path.join(args.outdir, f"ppo_final_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    os.makedirs(final_dir, exist_ok=True)
+    ppo.save_pretrained(final_dir)
+    logging.info("[DONE] saved to: %s", final_dir)
+    if steps_fp: steps_fp.close()
+    if epis_fp: epis_fp.close()
+
+
+if __name__ == "__main__":
+    main()
