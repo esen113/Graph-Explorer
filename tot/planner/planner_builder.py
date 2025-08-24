@@ -277,14 +277,17 @@ def make_linear(plan: Dict[str, Any],
                                 "kind": "retrieve",
                                 "requires": [],
                                 "produces": f"ret:{frm}",
+                                # NOTE: keyword 用“可检索的自然名字”；anchor_id 绑定真实图ID
                                 "retrieve": {"anchor_id": frm, "keyword": _anchor_keyword(frm)},
                                 "component_id": cid
                             }
                             node = id2node.get(frm) or {}
                             real_id = node.get("id")
                             if real_id:
+                                # 仅把 anchor_id 固定为真实图ID，**不要**覆盖 keyword
                                 step["retrieve"]["anchor_id"] = real_id
-                                step["retrieve"]["keyword"] = real_id
+                                # 可选：留给日志/调试看的提示，不参与执行逻辑
+                                step["retrieve"]["id_hint"] = real_id
                             comp_linear.append(step)
                             produced_types[f"ret:{frm}"] = _resolve_type(frm)
                             ret_idx += 1

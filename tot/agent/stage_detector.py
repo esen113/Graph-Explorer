@@ -276,6 +276,28 @@ class StageDetectorSteps:
         self._done_keys: Set[Tuple] = set()
         self.reset_runtime()
 
+    # --- helper: choose a readable keyword for retrieve-step ---
+    def _display_kw(self, step: Dict[str, Any]) -> str:
+        try:
+            r = (step or {}).get("retrieve", {}) or {}
+            kw = r.get("keyword")
+            if kw:
+                return str(kw)
+            aid = r.get("anchor_id")
+            if not aid:
+                return ""
+            ag = getattr(self, "agent", None)
+            if ag and getattr(ag, "gfunc", None):
+                try:
+                    name = ag.gfunc.get_feature(aid, "name")
+                    if isinstance(name, str) and name.strip():
+                        return name
+                except Exception:
+                    pass
+            return str(aid)
+        except Exception:
+            return ""
+
     # ---------- 生命周期 ----------
     def reset_runtime(self):
         self.idx = -1
@@ -408,8 +430,7 @@ class StageDetectorSteps:
         uid = st.get("uid", f"step{i}")
         out = ""
         if k == "retrieve":
-            rv = st.get("retrieve", {}) or {}
-            kw = rv.get("keyword") or rv.get("anchor_id") or ""
+            kw = self._display_kw(st)
             out = f"{i}. 检索 {kw}  →  {st.get('produces')}"
         elif k == "hop":
             hp = st.get("hop", {}) or {}
@@ -450,6 +471,10 @@ class StageDetectorSteps:
             f" | requires: {requires} | produces: {produces}"
             f" | uid={uid}"
         )
+        if kind == "retrieve":
+            kw_disp = self._display_kw(nxt)
+            if kw_disp:
+                now_line += f" | keyword: {kw_disp}"
         return "\n".join(plan_lines + ["", now_line])
 
     # ---------- 自用辅助 ----------
