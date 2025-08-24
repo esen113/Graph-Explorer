@@ -176,6 +176,28 @@ def _heal_action_json_braces(s: str) -> str:
     return t
 
 
+def _prepend_question(base_text: str, question: str) -> str:
+    """Ensure `Question: <question>` is at the top of `base_text` without duplicates."""
+    base_text = base_text or ""
+    if not question or not question.strip():
+        return base_text
+
+    q = question.strip()
+    qline = f"Question: {q}"
+
+    # Remove duplicate question lines (case-insensitive, allowing extra whitespace)
+    pattern = re.compile(
+        rf"(?im)^\s*question\s*:\s*{re.escape(q)}\s*\n*",
+    )
+    cleaned = re.sub(pattern, "", base_text)
+
+    stripped = cleaned.lstrip()
+    if stripped.startswith(qline):
+        return stripped
+
+    return f"{qline}\n\n{stripped}" if stripped else f"{qline}\n\n"
+
+
 @dataclass
 class Node:
     id: str
@@ -620,11 +642,6 @@ class GraphAgent:
             scratchpad=scratch,
         ).to_messages()
         base_text = str(msgs[-1].content) if msgs else ""
-        prepend_q = (
-            ""
-            if re.search(r"(?m)^\s*Question\s*:", base_text or "")
-            else f"Question: {self.question}\n\n"
-        )
 
         # ---------- Suggested-Path ----------
         if self.best_path_hint:
@@ -659,14 +676,14 @@ class GraphAgent:
 
         # --- \u6539\u52d8 2\uff1a\u8c03\u6574\u987a\u5e8f\u5e76\u79fb\u9664 ev_header ---
         # System \u884c\u7531 _prompt() \u8ffd\u52a0\uff1b\u6b64\u5904\u76f4\u63a5\u4ece Question \u5f00\u59cb
-        return (
-            prepend_q
-            + hint_block  # Suggested-Path
+        body = (
+            hint_block  # Suggested-Path
             + ent_block  # Entity-Mapping
             + stage_block  # Stage detector hint
             + hop_hint_block  # 分支提示
             + base_text  # few-shot + graph_def + scratchpad (already included)
         )
+        return _prepend_question(body, self.question)
 
     def _prompt(
         self, scratch: str, phase: str, st=None, *, append_sys_hint: bool = True
