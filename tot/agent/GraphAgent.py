@@ -199,6 +199,10 @@ class GraphAgent:
         self.temperature = getattr(args, "temperature", 0.0)
         self.eval_mode = getattr(args, "eval_mode", "exact")
 
+        # ---------- Branching mode (default OFF) ----------
+        # 通过 args.enable_branches 控制是否启用多分枝；默认 False（关闭）
+        self.enable_branches = bool(getattr(args, "enable_branches", False))
+
         # ---------- Stage ----------
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None

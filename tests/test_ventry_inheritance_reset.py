@@ -22,6 +22,7 @@ except ModuleNotFoundError:  # pragma: no cover - for backward compatibility
 class DummyAgent:
     def __init__(self, stage_budget=6):
         self.stage_budget = stage_budget
+        self.enable_branches = True
         self.detector = None
         self.stopped = False
         self.examples = ""
@@ -40,6 +41,7 @@ class GAStub(GraphAgent):
     def __init__(self, stage_budget=6):
         # bypass heavy GraphAgent.__init__
         self.stage_budget = stage_budget
+        self.enable_branches = True
         self.debug_log = []
         self.stage_mgr = StageManager(self)
         self.examples = ""
@@ -72,6 +74,7 @@ class FakeAgent:
 
     def __init__(self, stage_budget=6):
         self.stage_budget = stage_budget
+        self.enable_branches = True
         self.stage_mgr = StageManager(self)
         self.debug_log = []
         self.detector = None

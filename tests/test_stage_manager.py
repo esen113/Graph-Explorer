@@ -19,6 +19,7 @@ class DummyLLM:
 @pytest.fixture
 def dummy_agent():
     ag = SimpleNamespace()
+    ag.enable_branches = True
     ag.stage_budget = 2
     ag.llm = DummyLLM()
     ag._log = lambda *a, **k: None

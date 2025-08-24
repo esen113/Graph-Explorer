@@ -331,21 +331,29 @@ class StageManager:
             extra={"node_id": id(node), "budget_after": cur.branch_budget.get(node)},
         )
 
-        # C. 刚好扣到 0 ——> 立刻多分枝（仅首次）
+        # C. 刚好扣到 0
         if cur.branch_budget[node] == 0 and not cur.spawned:
-            new_br = self._spawn_branches(cur)
-            for b in new_br:
-                cur.active_branches.append(b)
-                # 若 spawn 时意外漏写，也给满额
-                cur.branch_budget.setdefault(b, self.agent.stage_budget)
-            # 标记旧链头已耗尽
-            cur.branch_budget[node] = self.EXHAUSTED
-            cur.spawned = True
-            # 游标跳到第一条新分支
-            cur.branch_idx = len(cur.active_branches) - len(new_br)
-            # spawn 后游标已指向第一条新分支，刷新 backbone
-            self._refresh_backbone(cur)
-            return self.EXHAUSTED  # 让外层 run() 立即进入 recover()
+            if bool(getattr(self.agent, "enable_branches", False)):
+                # 开启多分枝：按原逻辑 spawn
+                new_br = self._spawn_branches(cur)
+                for b in new_br:
+                    cur.active_branches.append(b)
+                    # 若 spawn 时意外漏写，也给满额
+                    cur.branch_budget.setdefault(b, self.agent.stage_budget)
+                # 标记旧链头已耗尽
+                cur.branch_budget[node] = self.EXHAUSTED
+                cur.spawned = True
+                # 游标跳到第一条新分支
+                cur.branch_idx = len(cur.active_branches) - len(new_br)
+                # spawn 后游标已指向第一条新分支，刷新 backbone
+                self._refresh_backbone(cur)
+                return self.EXHAUSTED  # 让外层 run() 立即进入 recover()
+            else:
+                # 关闭多分枝：不 spawn。
+                # 仍然给 StageDetector 一次机会（若达里程碑会 start_stage 推进）。
+                self._refresh_backbone(cur)
+                # 交给 recover() 决定：若未推进阶段 ⇒ 停止；若已推进 ⇒ 切到新阶段继续。
+                return self.EXHAUSTED
 
         return cur.branch_budget[node]
 
@@ -381,6 +389,10 @@ class StageManager:
 
     # ---------- 分支生成 ----------
     def _spawn_branches(self, stage: StageInfo, n=4) -> List['SearchNode']:
+        # 若关闭多分枝，任何直接调用都回落到单分支（保护性短路）
+        if not bool(getattr(self.agent, "enable_branches", False)):
+            return [stage.ventry_node]
+
         # --- merge accumulated dynamic_log into static_backbone ---
         stage.static_backbone = self._cat_unique(
             stage.static_backbone,

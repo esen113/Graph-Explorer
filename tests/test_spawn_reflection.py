@@ -6,6 +6,7 @@ from tot.agent.search_node import SearchNode
 
 class ErrAgent:
     stage_budget = 6
+    enable_branches = True
 
     def __init__(self):
         self.fail_once = True

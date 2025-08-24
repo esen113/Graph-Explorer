@@ -20,6 +20,7 @@ except ModuleNotFoundError:  # pragma: no cover - for backward compatibility
 
 class StubAgent:
     stage_budget = 6
+    enable_branches = True
 
     def _log(self, phase, msg):
         pass
