@@ -252,11 +252,13 @@ class TotEnv:
             # 起手极少见：重复 Thought -> 标错并反思
             self.current_node.state["last_err_code"] = "duplicate_thought"
             err_obs = self._safe_error("duplicate_thought")
-            failed = SearchNode(copy.deepcopy(self.current_node.state),
-                                delta=f"\nThought: {thought}\nObservation: {err_obs}",
-                                depth=self.current_node.depth + 1,
-                                parent=self.current_node,
-                                backbone_log=self._stage_bb())
+            failed = SearchNode(
+                copy.deepcopy(self.current_node.state),
+                delta=f"Thought: {thought}\nObservation: {err_obs}",
+                depth=self.current_node.depth + 1,
+                parent=self.current_node,
+                backbone_log=self._stage_bb(),
+            )
             failed.failed = True
             self.current_node.children.append(failed)
 
@@ -264,7 +266,8 @@ class TotEnv:
                 obs_ref, done_ref, _ = self._enter_reflection(
                     self.current_node,
                     {"name": "Thought", "args": {"text": str(thought)}},
-                    err_obs
+                    err_obs,
+                    attach_to=failed,
                 )
                 return obs_ref, 0.0, done_ref, self._info()
             else:
@@ -273,6 +276,7 @@ class TotEnv:
                     {"name": "Thought", "args": {"text": str(thought)}},
                     err_obs,
                     max_ref=getattr(self.agent, "max_steps", 8),
+                    failed_child=failed,
                 )
                 if ref:
                     self._swap_to(ref)
@@ -319,6 +323,7 @@ class TotEnv:
         if self.external_reflection and self.phase == "reflection":
             ctx = self._ref_ctx or {}
             node = ctx.get("node", self.current_node)
+            parent_ref = ctx.get("attach_to") or node
             # 1) 从 policy 的回复里拿到 JSON（两行/只 JSON 都可）
             reason_line = ""
             summary = ""
@@ -349,7 +354,8 @@ class TotEnv:
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     node,
                     {"_raw_aline": raw_json_text, "_error": "parse_in_reflection"},
-                    err_obs
+                    err_obs,
+                    attach_to=ctx.get("attach_to"),
                 )
                 total_reward += inner_r
                 total_reward += self._stage_reward_delta(prev_stage_idx)
@@ -363,23 +369,19 @@ class TotEnv:
             # 4) 构建带 [Reflection] 标记的子节点（字段与原实现一致）
             stage = agent.stage_mgr.stack[-1]
             json_line = TotEnv._extract_json_block(raw_json_text) or json.dumps(new_a, ensure_ascii=False)
-            child_delta = (
-                node.delta
-                + f"\n[Reflection] {summary}"
-                + f"\nAction: {json_line}\nObservation: {ob2}"
-            )
+            child_delta = f"[Reflection] {summary}\nAction: {json_line}\nObservation: {ob2}"
             child = SearchNode(
                 new_state,
                 child_delta,
-                node.depth + 1,
-                node,
+                parent_ref.depth + 1,
+                parent_ref,
                 backbone_log=stage.static_backbone + stage.dynamic_log,
             )
             child.last_action = new_a
             child.finished = bool(dn2)
             child.answer = an2
             child.failed = bool(new_state.get("last_err_code"))
-            node.children.append(child)
+            parent_ref.children.append(child)
             if not child.failed:
                 self._swap_to(child)
 
@@ -399,7 +401,9 @@ class TotEnv:
 
             # 6) 仍失败 ⇒ 继续给下一轮反思提示（预算继续在 _enter_reflection 里扣）
             if child.failed:
-                obs_ref, done_ref, inner_r = self._enter_reflection(node, new_a, ob2)
+                obs_ref, done_ref, inner_r = self._enter_reflection(
+                    node, new_a, ob2, attach_to=child
+                )
                 total_reward += inner_r
                 total_reward += self._stage_reward_delta(prev_stage_idx)
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
@@ -419,12 +423,15 @@ class TotEnv:
                 action_obj = agent._parse_action(action_json)
         except Exception as e:
             err_obs = "parse error: Could not parse your JSON."
-            failed = SearchNode(copy.deepcopy(self.current_node.state),
-                                delta=(self.current_node.delta +
-                                       f"\nThought: {self.last_thought}\nAction: {action_json}\nObservation: {err_obs}"),
-                                depth=self.current_node.depth + 1,
-                                parent=self.current_node,
-                                backbone_log=self._stage_bb())
+            failed = SearchNode(
+                copy.deepcopy(self.current_node.state),
+                delta=(
+                    f"Thought: {self.last_thought}\nAction: {action_json}\nObservation: {err_obs}"
+                ),
+                depth=self.current_node.depth + 1,
+                parent=self.current_node,
+                backbone_log=self._stage_bb(),
+            )
             failed.failed = True
             self.current_node.children.append(failed)
 
@@ -432,16 +439,20 @@ class TotEnv:
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     self.current_node,
                     {"_raw_aline": action_json, "_error": str(e)},
-                    err_obs
+                    err_obs,
+                    attach_to=failed,
                 )
                 total_reward += inner_r
                 total_reward += self._stage_reward_delta(prev_stage_idx)
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
             else:
-                ref = agent._reflection_and_retry(self.current_node,
-                                                  {"_raw_aline": action_json, "_error": str(e)},
-                                                  err_obs,
-                                                  max_ref=getattr(agent, "max_steps", 8))
+                ref = agent._reflection_and_retry(
+                    self.current_node,
+                    {"_raw_aline": action_json, "_error": str(e)},
+                    err_obs,
+                    max_ref=getattr(agent, "max_steps", 8),
+                    failed_child=failed,
+                )
                 if ref:
                     self._swap_to(ref)
                     if getattr(ref, "finished", False):
@@ -477,12 +488,17 @@ class TotEnv:
         ob_text, done_flag, ans, _, progress, _ = agent._exec_single(action_obj, new_state)
         agent._log("observation", str(ob_text))
 
-        child = SearchNode(new_state,
-                           delta=(self.current_node.delta +
-                                  f"\nThought: {self.last_thought}\nAction: {json.dumps(action_obj, ensure_ascii=False)}\nObservation: {ob_text}"),
-                           depth=self.current_node.depth + 1,
-                           parent=self.current_node,
-                           backbone_log=self._stage_bb())
+        child = SearchNode(
+            new_state,
+            delta=(
+                f"Thought: {self.last_thought}\n"
+                f"Action: {json.dumps(action_obj, ensure_ascii=False)}\n"
+                f"Observation: {ob_text}"
+            ),
+            depth=self.current_node.depth + 1,
+            parent=self.current_node,
+            backbone_log=self._stage_bb(),
+        )
         child.last_action = action_obj
         child.finished = bool(done_flag)
         child.answer = ans
@@ -507,12 +523,20 @@ class TotEnv:
         # 4) 执行报错 → 反思修复
         if child.failed:
             if self.external_reflection:
-                obs_ref, done_ref, inner_r = self._enter_reflection(self.current_node, action_obj, ob_text)
+                obs_ref, done_ref, inner_r = self._enter_reflection(
+                    self.current_node, action_obj, ob_text, attach_to=child
+                )
                 total_reward += inner_r
                 total_reward += self._stage_reward_delta(prev_stage_idx)
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
             else:
-                ref = agent._reflection_and_retry(self.current_node, action_obj, ob_text, max_ref=getattr(agent, "max_steps", 8))
+                ref = agent._reflection_and_retry(
+                    self.current_node,
+                    action_obj,
+                    ob_text,
+                    max_ref=getattr(agent, "max_steps", 8),
+                    failed_child=child,
+                )
                 if ref:
                     self._swap_to(ref)
                     if getattr(ref, "finished", False):
@@ -600,26 +624,32 @@ class TotEnv:
             # 重复 Thought -> 标错 + 反思；反思可能直接终局
             self.current_node.state["last_err_code"] = "duplicate_thought"
             err_obs = self._safe_error("duplicate_thought")
-            failed = SearchNode(copy.deepcopy(self.current_node.state),
-                                delta=f"\nThought: {t}\nObservation: {err_obs}",
-                                depth=self.current_node.depth + 1,
-                                parent=self.current_node,
-                                backbone_log=self._stage_bb())
+            failed = SearchNode(
+                copy.deepcopy(self.current_node.state),
+                delta=f"Thought: {t}\nObservation: {err_obs}",
+                depth=self.current_node.depth + 1,
+                parent=self.current_node,
+                backbone_log=self._stage_bb(),
+            )
             failed.failed = True
             self.current_node.children.append(failed)
             if self.external_reflection:
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     self.current_node,
                     {"name": "Thought", "args": {"text": str(t)}},
-                    err_obs
+                    err_obs,
+                    attach_to=failed,
                 )
                 # 这里直接把“外部反思 prompt”作为下一步 observation 交回上层
                 return ("" if done_ref else obs_ref), done_ref, inner_r
             else:
-                ref = self.agent._reflection_and_retry(self.current_node,
-                                                       {"name": "Thought", "args": {"text": str(t)}},
-                                                       err_obs,
-                                                       max_ref=getattr(self.agent, "max_steps", 8))
+                ref = self.agent._reflection_and_retry(
+                    self.current_node,
+                    {"name": "Thought", "args": {"text": str(t)}},
+                    err_obs,
+                    max_ref=getattr(self.agent, "max_steps", 8),
+                    failed_child=failed,
+                )
                 if ref:
                     self._swap_to(ref)
                     if getattr(ref, "finished", False):
@@ -743,10 +773,17 @@ class TotEnv:
                     return txt[start : i + 1]
         return None
 
-    def _enter_reflection(self, node: SearchNode, fail_action: dict, fail_obs: str) -> Tuple[str, bool, float]:
+    def _enter_reflection(
+        self,
+        node: SearchNode,
+        fail_action: dict,
+        fail_obs: str,
+        attach_to: Optional[SearchNode] = None,
+    ) -> Tuple[str, bool, float]:
         """
-        外部化反思的唯一入口：完全保留 GraphAgent._reflection_and_retry 的预算/提示语义，
+        外部化反思的入口：保留 GraphAgent._reflection_and_retry 的预算/提示语义，
         只是把 LLM 生成的“反思两行”交给 policy。
+        attach_to 指定反思结果应挂接的节点（默认为失败发生处）。
         返回 (obs, done, extra_reward)。extra_reward 一律 0，由 step 统一加 stage 奖励。
         """
         # 与原逻辑一致：先扣一次阶段预算
@@ -766,7 +803,12 @@ class TotEnv:
 
         # 切到反思阶段并保存上下文
         self.phase = "reflection"
-        self._ref_ctx = {"node": node, "fail_action": fail_action, "fail_obs": fail_obs}
+        self._ref_ctx = {
+            "node": node,
+            "fail_action": fail_action,
+            "fail_obs": fail_obs,
+            "attach_to": attach_to,
+        }
         self._ref_attempt += 1
 
         # 用原生的反思提示模板（**不**再调用 LLM；交给 policy 回答）

@@ -30,7 +30,7 @@ GraphAgent — Single-line TOT + Reflection + Backtracking (No Score),
 
 import os, re, json, copy, logging, random, datetime, uuid, string
 import importlib.util
-from typing import List, Dict, Any, Set
+from typing import List, Dict, Any, Set, Optional
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
 from tot.agent.stage_detector import StageDetectorSteps
@@ -608,32 +608,23 @@ class GraphAgent:
         backbone_log: str,
         delta_chain: str,
         phase: str = "",
-        st: dict | None = None,
+        st: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """组装: Global-Evidence + Q + (few-shot+graph定义+scratch)"""
+        """组装: Q + (few-shot+graph定义+scratch)"""
         scratch = backbone_log + delta_chain
-        summary_lines = []
-        items = list(self.g_evidence.items())
-        random.shuffle(items)
-        for nid, meta in items[:8]:
-            brief = json.dumps(meta, ensure_ascii=False)
-            if len(brief) > 60:
-                brief = brief[:60] + "..."
-            summary_lines.append(f"• {nid}: {brief}")
-        if not summary_lines:
-            summary_lines = ["(No global evidence yet)"]
-
-        ban_count = len(self.ban_edges)
-        # --- \u6539\u52d8 1\uff1a\u4fdd\u7559\u7edf\u8ba1\u4f46\u4e0d\u518d\u7f16\u63a5 ev_header ---
-        q_line = f"Question: {self.question}\n\n"
-
+        # 证据摘要与 ban_edges 统计已不再用于 prompt；如需，可转入 debug 日志。
         msgs = self.agent_prompt.format_prompt(
             examples=self.examples,
             question=self.question,
             graph_definition=self.graph_def,
             scratchpad=scratch,
         ).to_messages()
-        base_text = msgs[-1].content if msgs else ""
+        base_text = str(msgs[-1].content) if msgs else ""
+        prepend_q = (
+            ""
+            if re.search(r"(?m)^\s*Question\s*:", base_text or "")
+            else f"Question: {self.question}\n\n"
+        )
 
         # ---------- Suggested-Path ----------
         if self.best_path_hint:
@@ -669,7 +660,7 @@ class GraphAgent:
         # --- \u6539\u52d8 2\uff1a\u8c03\u6574\u987a\u5e8f\u5e76\u79fb\u9664 ev_header ---
         # System \u884c\u7531 _prompt() \u8ffd\u52a0\uff1b\u6b64\u5904\u76f4\u63a5\u4ece Question \u5f00\u59cb
         return (
-            q_line  # Question
+            prepend_q
             + hint_block  # Suggested-Path
             + ent_block  # Entity-Mapping
             + stage_block  # Stage detector hint
@@ -1519,7 +1510,12 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
         return self._prompt(big_scratch, "thought", append_sys_hint=False)
 
     def _reflection_and_retry(
-        self, node: SearchNode, fail_action: dict, fail_obs: str, max_ref=5
+        self,
+        node: SearchNode,
+        fail_action: dict,
+        fail_obs: str,
+        max_ref=5,
+        failed_child: Optional[SearchNode] = None,
     ) -> "SearchNode":
         for i in range(max_ref):
             # ---------- 先扣一次阶段预算 ----------
@@ -1565,24 +1561,22 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
 
             new_st = copy.deepcopy(node.state)
             ob2, dn2, an2, _, progress, _ = self._exec_single(new_a, new_st)
-            child_delta = (
-                node.delta
-                + f"\n[Reflection] {reason_line}"
-                + f"\nAction: {json_line}\nObservation: {ob2}"
-            )
+            delta_inc = f"[Reflection] {reason_line}\nAction: {json_line}\nObservation: {ob2}"
             stage = self.stage_mgr.stack[-1]
+            parent_for_reflection = failed_child or node
             child = SearchNode(
                 new_st,
-                child_delta,
-                node.depth + 1,
-                node,
+                delta_inc,
+                parent_for_reflection.depth + 1,
+                parent_for_reflection,
                 backbone_log=stage.static_backbone + stage.dynamic_log,
             )
             child.last_action = new_a
             child.finished = dn2
             child.answer = an2
 
-            node.children.append(child)
+            # Attach to the actual failing node to preserve context
+            parent_for_reflection.children.append(child)
 
             if not child.state.get("last_err_code"):
                 self._log("reflect", f"attempt#{i+1} SUCCESS")
@@ -1695,9 +1689,10 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 ob = self._error("duplicate_thought")
                 self._log("thought", "ERROR duplicate_thought")
                 stage = self.stage_mgr.stack[-1]
+                delta_inc = f"Thought: {t}\nObservation: {ob}"
                 child = SearchNode(
                     copy.deepcopy(current.state),
-                    current.delta + f"\nThought: {t}\nObservation: {ob}",
+                    delta_inc,
                     current.depth + 1,
                     current,
                     backbone_log=stage.static_backbone + stage.dynamic_log,
@@ -1709,6 +1704,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                     {"name": "Thought", "args": {"text": t}},
                     ob,
                     max_ref=self.max_steps,
+                    failed_child=child,
                 )
                 if refc:
                     stage = self._stage_of(current)
@@ -1747,10 +1743,14 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 ob = "parse error: Could not parse your JSON."
                 stage = self.stage_mgr.stack[-1]
                 raw_line = str(aline) if "aline" in locals() else "<unavailable>"
+                delta_inc = (
+                    f"Thought: {t}\n"
+                    f"Action: {raw_line}\n"
+                    f"Observation: {ob}"
+                )
                 child = SearchNode(
                     copy.deepcopy(current.state),
-                    current.delta
-                    + f"\nThought: {t}\nAction: {raw_line}\nObservation: {ob}",
+                    delta_inc,
                     current.depth + 1,
                     current,
                     backbone_log=stage.static_backbone + stage.dynamic_log,
@@ -1758,7 +1758,11 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                 child.failed = True
                 fail_action = {"_raw_aline": raw_line, "_error": str(e)}
                 refc = self._reflection_and_retry(
-                    current, fail_action, ob, max_ref=self.max_steps
+                    current,
+                    fail_action,
+                    ob,
+                    max_ref=self.max_steps,
+                    failed_child=child,
                 )
                 if refc:
                     stage = self._stage_of(current)
@@ -1785,16 +1789,15 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                     )
                 except Exception as e:
                     self._log("backbone", f"(snapshot error: {e})")
-                c_delta = (
-                    current.delta
-                    + f"\nThought: {t}"
-                    + f"\nAction: {json.dumps(aobj, ensure_ascii=False)}"
-                    + f"\nObservation: {ob}"
+                delta_inc = (
+                    f"Thought: {t}\n"
+                    f"Action: {json.dumps(aobj, ensure_ascii=False)}\n"
+                    f"Observation: {ob}"
                 )
                 stage = self.stage_mgr.stack[-1]
                 child = SearchNode(
                     new_st,
-                    c_delta,
+                    delta_inc,
                     current.depth + 1,
                     current,
                     backbone_log=stage.static_backbone + stage.dynamic_log,
@@ -1859,7 +1862,11 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
 
             if child.state.get("last_err_code"):
                 refc = self._reflection_and_retry(
-                    current, aobj, ob, max_ref=self.max_steps
+                    current,
+                    aobj,
+                    ob,
+                    max_ref=self.max_steps,
+                    failed_child=child,
                 )
                 if refc:
                     stage = self._stage_of(current)
