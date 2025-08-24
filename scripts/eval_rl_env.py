@@ -159,6 +159,49 @@ def load_qa_list(data_dir: str) -> List[Dict[str, Any]]:
             return items
     raise FileNotFoundError(f"No data.json or *.jsonl under {data_dir}")
 
+# ---------- 解析与摘要辅助（与 TotEnv 行为对齐，最小复制，不依赖内部状态） ----------
+def _maybe_trunc(s: str, max_chars: int, mark: str = " …[truncated]") -> str:
+    if not isinstance(s, str):
+        s = "" if s is None else str(s)
+    if max_chars is None or max_chars <= 0:
+        return s
+    return s if len(s) <= max_chars else (s[:max_chars] + mark)
+
+def _count_tokens_safe(llm, text: str) -> int:
+    """尽力用 llm.enc.encode 估计 tokens；失败就按空格分词近似。"""
+    try:
+        enc = getattr(getattr(llm, "enc", None), "encode", None)
+        if callable(enc):
+            return len(enc(text or ""))
+    except Exception:
+        pass
+    try:
+        return len((text or "").split())
+    except Exception:
+        return len(text or "")
+
+def _extract_json_block(txt: str) -> Optional[str]:
+    stack, start = [], None
+    for i, ch in enumerate(str(txt)):
+        if ch == "{":
+            if not stack:
+                start = i
+            stack.append("{")
+        elif ch == "}":
+            if stack:
+                stack.pop()
+            if not stack and start is not None:
+                return txt[start : i + 1]
+    return None
+
+def _summarize_reflection(txt: str) -> str:
+    if not isinstance(txt, str):
+        return ""
+    block = _extract_json_block(txt) or ""
+    body = txt.replace(block, "").strip()
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    return "\n".join(lines[:2])
+
 def _load_graph_cfg(base_path: Optional[str]):
     if not base_path:
         return None
@@ -295,8 +338,10 @@ def run_baseline_once(agent: GraphAgent, question: str, answer: str, use_planner
         "debug_log": list(getattr(agent, "debug_log", [])),
     }
 
-def run_env_once(env: TotEnv, question: str, answer: str, stage_reward_value: float,
-                 max_steps: Optional[int] = None) -> Dict[str, Any]:
+def run_env_once(
+    env: TotEnv, question: str, answer: str, stage_reward_value: float,
+    max_steps: Optional[int] = None, *, prompt_max_chars: int = 2000,
+    dump_prompts_full: bool = False) -> Dict[str, Any]:
     obs, r0, done, info = env.reset(question=question, answer=answer)
     steps = []
     total_reward = 0.0
@@ -308,17 +353,71 @@ def run_env_once(env: TotEnv, question: str, answer: str, stage_reward_value: fl
         if max_steps and step_no > max_steps:
             break
 
-        # 用 env.agent 自己生成动作（可能直接得到 dict；TotEnv.step 支持 dict|str）
-        action_raw = env.agent._call_llm(obs, phase="action")
+        # ---- 本步将要送入 LLM 的输入提示（这就是你要看的 input prompt）----
+        prompt_in = obs or ""
+        prompt_in_len = len(prompt_in)
+        prompt_in_tok = _count_tokens_safe(env.agent.llm, prompt_in)
+
+        # ---- 相位感知：action / reflection ----
+        phase_before = info.get("phase", "action")
+        stage_before = info.get("stage_index", None)
+        action_kind = "reflection" if phase_before == "reflection" else "action"
+
+        # 1) 让 Agent 依据相位生成输出（action→JSON；reflection→两行+JSON）
+        action_raw = env.agent._call_llm(obs, phase=phase_before)
+
+        # 2) 解析模型输出（便于对比日志）
+        action_text = (
+            action_raw if isinstance(action_raw, str) else json.dumps(action_raw, ensure_ascii=False)
+        )
+        action_json = None
+        action_parse_error = None
+        reflection_summary = ""
+        try:
+            if action_kind == "reflection":
+                block = _extract_json_block(action_text) or action_text
+                action_json = env.agent._parse_action(block)
+                reflection_summary = _summarize_reflection(action_text)
+            else:
+                action_json = env.agent._parse_action(action_text)
+        except Exception as e:
+            action_parse_error = str(e)
+
+        # 3) 真正推进环境一步（TotEnv.step 接受 str|dict；这里传回原始输出）
         obs, reward, done, info = env.step(action_raw)
+        prompt_next_len = len(obs or "")
+
         cur_stage_idx = info.get("stage_index", None)
-        stage_switched = (prev_stage_idx is not None and cur_stage_idx is not None and prev_stage_idx != cur_stage_idx)
+        stage_switched = (
+            prev_stage_idx is not None and cur_stage_idx is not None and prev_stage_idx != cur_stage_idx
+        )
         stage_reward = stage_reward_value if stage_switched else 0.0
         final_component = reward - stage_reward if done else 0.0
 
-        steps.append({
+        step_rec = {
             "step": step_no,
-            "stage_before": prev_stage_idx,
+            "phase_before": phase_before,
+            "phase_after": info.get("phase", None),
+            "action_kind": action_kind,
+            # ---- 本步输入提示（可裁剪）----
+            "prompt_in": (
+                prompt_in if dump_prompts_full else _maybe_trunc(prompt_in, prompt_max_chars)
+            ),
+            "prompt_in_len": prompt_in_len,
+            "prompt_in_tok": prompt_in_tok,
+            "prompt_truncated": (not dump_prompts_full and prompt_in_len > (prompt_max_chars or 0)),
+
+            # ---- 方便对照的“下一步”提示长度（本步 step 后 env 返回的新 obs）----
+            "prompt_next_len": prompt_next_len,
+
+            # ---- 模型输出（动作文本 & 解析）----
+            "action_text": action_text,
+            "action_json": action_json,
+            "action_parse_error": action_parse_error,
+            "reflection_summary": reflection_summary if action_kind == "reflection" else "",
+
+            # ---- 奖励与阶段信息 ----
+            "stage_before": stage_before,
             "stage_after": cur_stage_idx,
             "stage_switched": bool(stage_switched),
             "stage_reward": float(stage_reward),
@@ -329,7 +428,8 @@ def run_env_once(env: TotEnv, question: str, answer: str, stage_reward_value: fl
             "branch_idx": info.get("branch_idx"),
             "branches": info.get("branches"),
             "budget_current": info.get("budget_current"),
-        })
+        }
+        steps.append(step_rec)
         total_reward += reward
         prev_stage_idx = cur_stage_idx
 
@@ -378,6 +478,10 @@ def main():
     ap.add_argument("--stage-reward", type=float, default=0.0)
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--logdir", type=str, default=os.path.join(REPO_ROOT, "logs", "rl_env_eval"))
+    # Prompt 输出控制
+    ap.add_argument("--prompt-max-chars", type=int, default=2000,
+                    help="每步写入 steps.jsonl 的 prompt_in 最大字符数（默认 2000）。")
+    ap.add_argument("--dump-prompts-full", action="store_true", help="写入完整的 prompt_in（可能非常大）。")
     args = ap.parse_args()
 
     set_global_seed(args.seed)
@@ -435,7 +539,13 @@ def main():
                 fp.write("\n".join(base_res.get("debug_log", [])))
 
             # ----- 环境 -----
-            env_res = run_env_once(env, q, gt, stage_reward_value=args.stage_reward, max_steps=args.max_steps)
+            env_res = run_env_once(
+                env, q, gt,
+                stage_reward_value=args.stage_reward,
+                max_steps=args.max_steps,
+                prompt_max_chars=args.prompt_max_chars,
+                dump_prompts_full=args.dump_prompts_full,
+            )
             env_ans, env_em = env_res["answer"], env_res["score"]
             ok_env += int(env_em >= 0.5)
             ep_stage_reward = sum(s["stage_reward"] for s in env_res["steps"])
