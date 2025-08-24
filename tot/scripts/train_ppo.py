@@ -1,4 +1,3 @@
-# tot/scripts/train_ppo.py
 # -*- coding: utf-8 -*-
 
 import os, sys, argparse, random, torch, json, logging
@@ -137,17 +136,6 @@ def rebind_env_llm_to_policy(env: TotEnv, policy, tok):
     if hasattr(llm, "temperature"): llm.temperature = 0.0
     logging.info("[Env] llm bound to policy: model=%s tok=%s", type(base).__name__, type(tok).__name__)
 
-def first_json_like(s: str) -> str:
-    s = (s or "").strip()
-    if s.startswith("```"):  # 去掉 fenced code 包裹
-        parts = s.split("```")
-        s = parts[1] if len(parts) > 1 else s
-    for l, r in [("{", "}"), ("[", "]")]:
-        a, b = s.find(l), s.rfind(r)
-        if a != -1 and b != -1 and b > a:
-            return s[a:b+1].strip()
-    return s
-
 
 def main():
     ap = argparse.ArgumentParser("PPO training with TotEnv (llm_factory backend style)")
@@ -184,6 +172,12 @@ def main():
     ap.add_argument("--ppo-epochs", type=int, default=1)
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=42)
+    # —— 反思阶段生成长度（往往长于纯 JSON） ——
+    ap.add_argument("--max-new-tokens-reflection", type=int, default=None,
+                    help="反思阶段生成的最大新 token；缺省=2×--max-new-tokens（且至少 96）")
+    # —— 失败 shaping（轻微负奖励，可设 0 关闭） ——
+    ap.add_argument("--fail-penalty", type=float, default=0.02,
+                    help="当 info.last_err_code 存在且未 done 时，额外施加的负奖励幅度；设为 0 可关闭")
     # —— 调试/日志 ——
     ap.add_argument("--loglevel", default="INFO", help="DEBUG/INFO/WARN/ERROR")
     ap.add_argument("--debug-save", action="store_true", help="将每步训练记录写入 JSONL")
@@ -256,23 +250,30 @@ def main():
     rebind_env_llm_to_policy(env, policy, tok)
     logging.info("[Env] dataset=%s stage_reward=%.3f planner=%s", args.dataset, args.stage_reward, args.use_planner)
 
+    # 反思阶段最大生成长度：缺省 = 2×action，且至少 96
+    max_new_ref = (args.max_new_tokens_reflection
+                   if args.max_new_tokens_reflection is not None
+                   else max(96, args.max_new_tokens * 2))
+
     # 4) 训练主循环
     for ep in range(1, args.max_episodes + 1):
         obs, _, done, info0 = env.reset()
         logging.info("[Episode %d] start. init_stage=%s", ep, info0.get("stage_index", None))
+        phase = info0.get("phase", "action")
         total_r, step = 0.0, 0
         while not done:
             step += 1
             if args.max_steps and step > args.max_steps:
                 break
-            # 用 chat 模板构造输入，与 ChatHFWrapper.invoke 对齐
+            # 用 chat 模板构造输入（env._prompt 已含系统指令；此处仅作单轮 user 包装）
             msgs = [{"role": "user", "content": obs}]
             prompt = tok.apply_chat_template(
                 msgs, add_generation_prompt=True, return_tensors="pt"
             ).to(ppo.accelerator.device)
+            # —— 分阶段控制生成长度（反思更长） ——
             gen = ppo.generate(
                 prompt,
-                max_new_tokens=args.max_new_tokens,
+                max_new_tokens=(args.max_new_tokens if phase == "action" else max_new_ref),
                 do_sample=True,
                 temperature=args.temperature,
                 pad_token_id=tok.eos_token_id, eos_token_id=tok.eos_token_id,
@@ -280,30 +281,43 @@ def main():
             # 仅取新生成部分
             new_tokens = gen[0, prompt.shape[1]:]
             raw_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
-            action_text = first_json_like(raw_text)
+            # —— Action/Reflection 都把原文交给 env，由 GraphAgent._parse_action 统一抽取/修复 JSON ——
+            action_payload = raw_text
             if logging.getLogger().isEnabledFor(logging.DEBUG):
-                logging.debug("[Step %d] model_raw: %s", step, raw_text[:400])
-            logging.info("[Step %d] action_json: %s", step, action_text)
+                logging.debug("[Step %d/%s] model_raw: %s", step, phase, raw_text[:400])
 
-            nxt, r, done, info = env.step(action_text)
-            total_r += float(r)
+            nxt, r, done, info = env.step(action_payload)
 
-            # PPO 单步更新
-            ppo.step([prompt[0]], [new_tokens], [torch.tensor(float(r), device=new_tokens.device)])
+            # —— 轻度失败惩罚（shaping；不影响环境“真回报”定义） ——
+            step_reward = float(r)
+            if (not done) and info.get("last_err_code") and args.fail_penalty > 0:
+                step_reward -= float(args.fail_penalty)
+            total_r += step_reward
 
+            # PPO 单步更新（reward=step_reward）
+            ppo.step([prompt[0]], [new_tokens], [torch.tensor(step_reward, device=new_tokens.device)])
+
+            # —— 下一轮 —— #
             obs = nxt
+            phase = info.get("phase", phase) or phase  # 可能切换至 reflection 或回到 action
             if args.debug_save and steps_fp:
                 rec = {
                     "episode": ep, "step": step,
-                    "reward": float(r), "total_reward_so_far": float(total_r),
+                    "reward": float(step_reward), "total_reward_so_far": float(total_r),
+                    "phase": phase,
                     "stage_index": info.get("stage_index"), "stage_count": info.get("stage_count"),
                     "stage_hint": info.get("stage_hint"),
                     "branch_idx": info.get("branch_idx"), "branches": info.get("branches"),
                     "last_err_code": info.get("last_err_code"),
+                    "model_raw_head": raw_text[:200],
+                    "sent_head": (action_payload[:200] if isinstance(action_payload, str) else str(action_payload)[:200]),
                 }
                 steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            logging.info("[Step %d] reward=%.3f stage=%s err=%s", step, float(r),
-                         info.get("stage_index", None), info.get("last_err_code", None))
+            logging.info("[Step %d/%s] reward=%.3f stage=%s err=%s refl_try=%s",
+                         step, phase, float(step_reward),
+                         info.get("stage_index", None),
+                         info.get("last_err_code", None),
+                         info.get("reflection_attempt", None))
 
         logging.info("[Episode %d] total_reward=%.3f finished=%s", ep, total_r, done)
         if args.debug_save and epis_fp:
