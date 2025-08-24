@@ -316,12 +316,37 @@ class ChatHFWrapper:
         # 合并调用方传入的生成参数（GraphAgent 会把 CLI 的 temperature 传进来）
         gen.update(gen_kw)
 
-        # ⭐ 自动开启采样：只要传了 temperature>0 或 top_p<1，就强制 do_sample=True
+        # ---- 采样参数清洗：兼容 transformers 要求 temperature > 0 ----
+        # 读取 t / tp 为浮点或 None
+        t = gen.get("temperature", None)
+        tp = gen.get("top_p", None)
+        try:
+            t = float(t) if t is not None else None
+        except Exception:
+            t = None
+        try:
+            tp = float(tp) if tp is not None else None
+        except Exception:
+            tp = None
+
+        # ⭐ 自动开启采样：只要显式给了 t>0 或 tp<1
         if not gen.get("do_sample", False):
-            t = gen.get("temperature", None)
-            tp = gen.get("top_p", None)
-            if (t is not None and float(t) > 0.0) or (tp is not None and float(tp) < 1.0):
+            if (t is not None and t > 0.0) or (tp is not None and tp < 1.0):
                 gen["do_sample"] = True
+
+        # 不采样时，移除 temperature 与 top_p（避免 HF 仍注入 logits processors）
+        if not gen.get("do_sample", False):
+            if t is None or t <= 0.0:
+                gen.pop("temperature", None)
+            if tp is not None and tp < 1.0:
+                gen.pop("top_p", None)
+        else:
+            # 采样但 t<=0 的话给一个正的回退温度（用 wrapper 的默认或 0.2）
+            if t is None or t <= 0.0:
+                fallback_t = self.temperature if (self.temperature and self.temperature > 0) else 0.2
+                gen["temperature"] = float(fallback_t)
+
+        # -------------------------------------------------------------
 
         # 最后统一清洗 pad_token_id，确保是 int
         p = gen.get("pad_token_id", self.pad_id)
