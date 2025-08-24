@@ -7,6 +7,7 @@ class DummyAgent:
     """minimal stub for StageManager"""
     def __init__(self, stage_budget=6):
         self.stage_budget = stage_budget
+        self.enable_branches = True
         self.detector = None
         self.stopped = False
         self.llm_resp = []

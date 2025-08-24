@@ -86,6 +86,7 @@ def make_agent():
     llm = FakeLLM(replies)
 
     ag = GraphAgent.__new__(GraphAgent)
+    ag.enable_branches = True
     ag.stage_budget = 2
     ag.max_steps = 6
     ag.llm = llm
