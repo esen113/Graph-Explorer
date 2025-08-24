@@ -1,12 +1,13 @@
 import os
 import json
+import pytest
 
 os.environ["TOT_SKIP_DOWNLOAD"] = "1"
 
 from types import SimpleNamespace
 
 from tot.agent.search_node import SearchNode
-from tot.agent.GraphAgent import GraphAgent
+from tot.agent.GraphAgent import GraphAgent, _prepend_question
 
 
 def test_scratchpad_linear_growth():
@@ -38,7 +39,7 @@ def test_reflection_context_kept():
     assert sp.count("Observation:") == 2
 
 
-def test_render_prompt_question_dedup():
+def test_render_prompt_question_moved_to_top():
     class DummyPrompt:
         def format_prompt(self, **kwargs):
             class DummyMsgs:
@@ -47,7 +48,9 @@ def test_render_prompt_question_dedup():
                         pass
 
                     m = M()
-                    m.content = "Question: already?\n" + kwargs.get("scratchpad", "")
+                    m.content = (
+                        "Intro\nQuestion: What is Q?\nMore" + kwargs.get("scratchpad", "")
+                    )
                     return [m]
 
             return DummyMsgs()
@@ -65,7 +68,48 @@ def test_render_prompt_question_dedup():
     )
 
     result = GraphAgent._render_prompt(dummy, "", "")
+    assert result.startswith("Question: What is Q?\n\nIntro\nMore")
     assert result.count("Question:") == 1
+
+
+@pytest.mark.parametrize(
+    "question, base, expected",
+    [
+        (
+            "What is Q?",
+            "Question: What is Q?\n\nA",
+            "Question: What is Q?\n\nA",
+        ),
+        (
+            "What is Q?",
+            "Intro\nQuestion: What is Q?\n\nA",
+            "Question: What is Q?\n\nIntro\nA",
+        ),
+        (
+            "What is Q?",
+            "Intro\nWhat is Q?\nA",
+            "Question: What is Q?\n\nIntro\nWhat is Q?\nA",
+        ),
+        (
+            "What is Q?",
+            "Intro\nquestion :   What is Q? \nA",
+            "Question: What is Q?\n\nIntro\nA",
+        ),
+        (
+            "What (is) [Q]? +*",
+            "Intro\nQuestion: What (is) [Q]? +*\nA",
+            "Question: What (is) [Q]? +*\n\nIntro\nA",
+        ),
+        ("", "Intro\nA", "Intro\nA"),
+        (
+            "What is Q?",
+            "Question: What is Q?\nIntro\nQuestion: What is Q?\nOutro",
+            "Question: What is Q?\n\nIntro\nOutro",
+        ),
+    ],
+)
+def test_prepend_question(question, base, expected):
+    assert _prepend_question(base, question) == expected
 
 
 def test_reflection_attaches_to_failed_child():
