@@ -45,25 +45,9 @@ dependencies = [
 
 # GPU 加速包（A100 / CUDA 12.1 示例）
 gpu = [
-    # — Torch 三件套：显式指定 cu121 轮子 —
-    "torch==2.2.1+cu121 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
-    "torchvision==0.18.1+cu121 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
-    "torchaudio==2.2.1+cu121 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
-
-    # 性能插件
-    "bitsandbytes>=0.43.1",
-    "xformers>=0.0.25",
 
 ]
 
-# 纯 HuggingFace 客户端（如只做推理、无 GPU）
-hf = [
-    "transformers>=4.36",
-    "accelerate>=0.29",
-    "huggingface-hub>=0.23",
-    "sentencepiece",
-    "safetensors",
-]
 
 [project.scripts]
 tot-cli = "tot.cli:main"
