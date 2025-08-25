@@ -91,6 +91,9 @@ def _one_line(s: str) -> str:
     except Exception:
         return str(s)
 
+def ensure_dir(p: str):
+    os.makedirs(p, exist_ok=True)
+
 
 # ---------------- (Q)LoRA/权重加载 ----------------
 def build_peft_config(args) -> LoraConfig | None:
@@ -258,6 +261,9 @@ def main():
                     help="外部 QA 文件（jsonl/json），用于覆盖默认数据集；每集开始从中取一题训练")
     ap.add_argument("--qa-mode", type=str, default="sequence", choices=["sequence","random"],
                     help="--qa-file 采样模式：sequence 轮转 / random 随机")
+    # —— 训练轨迹 pretty 输出（新增） ——
+    ap.add_argument("--save-train-traj", action="store_true",
+                    help="为每个 episode 写入 train_traj/ep{X}_pretty.txt（默认不写）")
     args = ap.parse_args()
 
     if args.llm_backend != "hf_chat":
@@ -340,6 +346,7 @@ def main():
         logging.info("[QA] loaded from %s | %d items | mode=%s", args.qa_file, len(qa_list), args.qa_mode)
 
     # 5) 训练主循环
+    traj_dir = os.path.join(args.outdir, "train_traj")  # pretty 轨迹目录
     for ep in range(1, args.max_episodes + 1):
         # 5.1 选择题目：优先外部 QA；否则走默认数据集（由 env.reset() 自采样）
         if qa_list:
@@ -355,7 +362,15 @@ def main():
             logging.info("[Episode %d] start. init_stage=%s", ep, info0.get("stage_index", None))
 
         phase = info0.get("phase", "action")
+        stage_prev = info0.get("stage_index", None)
         total_r, step = 0.0, 0
+
+        # （新增）本集 pretty 轨迹文件
+        traj_fp = None
+        if args.save_train_traj:
+            ensure_dir(traj_dir)
+            traj_path = os.path.join(traj_dir, f"ep{ep}_pretty.txt")
+            traj_fp = open(traj_path, "w", encoding="utf-8")
 
         while not done:
             step += 1
@@ -424,13 +439,27 @@ def main():
                 }
                 steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+            # （新增）pretty 轨迹逐步写盘
+            if traj_fp is not None:
+                nxt_log_text = (nxt if args.dump_prompts_full else _maybe_trunc(nxt or "", args.prompt_max_chars))
+                hdr = (f"### t={step} | reward={step_reward:.6f} | done={bool(done)} "
+                       f"| phase={phase}->{info.get('phase')} "
+                       f"| stage={stage_prev}->{info.get('stage_index')} "
+                       f"| err={info.get('last_err_code')}")
+                traj_fp.write(hdr + "\n")
+                traj_fp.write("STATE:\n")
+                traj_fp.write(prompt_log_text + ("" if prompt_log_text.endswith("\n") else "\n"))
+                traj_fp.write("ACTION: " + _one_line(action_payload) + "\n")
+                traj_fp.write("NEXT_STATE: " + _one_line(nxt_log_text) + "\n")
+                traj_fp.write("-" * 80 + "\n")
+
             # （可选）控制台打印完整一步（PROMPT / ACTION / REWARD）
             if args.print_every_step:
                 head = _one_line(action_payload)[:240]
                 print()
                 print("=" * 80)
                 print(f"[E{ep} S{step}] reward={step_reward:.3f} | phase={phase}->{info.get('phase')} "
-                      f"| stage={info.get('stage_index')}")
+                      f"| stage={stage_prev}->{info.get('stage_index')}")
                 print("- PROMPT:")
                 print(prompt_log_text)
                 print("- ACTION:")
@@ -439,21 +468,26 @@ def main():
 
             # —— 下一轮 —— #
             obs = nxt
+            stage_prev = info.get("stage_index", stage_prev)
             phase = info.get("phase", phase) or phase  # 可能切换至 reflection 或回到 action
 
         logging.info("[Episode %d] total_reward=%.3f finished=%s", ep, total_r, done)
         if args.debug_save and epis_fp:
             epis_fp.write(json.dumps({"episode": ep, "total_reward": float(total_r), "finished": bool(done)},
                                      ensure_ascii=False) + "\n")
+
+        if traj_fp is not None:
+            traj_fp.close()
+
         if ep % args.save_every == 0:
             ckpt = os.path.join(args.outdir, f"ppo_ep{ep}")
-            os.makedirs(ckpt, exist_ok=True)
+            ensure_dir(ckpt)
             ppo.save_pretrained(ckpt)
             logging.info("[SAVE] checkpoint -> %s", ckpt)
         maybe_cuda_gc(tag=f"[ep={ep}]")
 
     final_dir = os.path.join(args.outdir, f"ppo_final_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-    os.makedirs(final_dir, exist_ok=True)
+    ensure_dir(final_dir)
     ppo.save_pretrained(final_dir)
     logging.info("[DONE] saved to: %s", final_dir)
     if steps_fp: steps_fp.close()
@@ -462,4 +496,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
