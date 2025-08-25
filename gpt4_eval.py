@@ -21,20 +21,20 @@ except Exception:
 
 
 MODEL = os.getenv("OPENAI_EVAL_MODEL", "gpt-4o-mini")
-TOL_PCT = float(os.getenv("GPT4_EVAL_TOL_PCT", "5"))  # 数值±百分比容差
+TOL_PCT = float(os.getenv("GPT4_EVAL_TOL_PCT", "1"))  # 数值±百分比容差
+
 SYSTEM_PROMPT = (
     "You are an impartial grader.\n"
     "Given a question, a reference answer, and a candidate answer, "
-    "return ONLY a JSON object like {\"score\": 0.0-1.0}.\n\n"
+    "return ONLY a JSON object like {{\"score\": 0.0-1.0}}.\n\n"
     "Scoring policy (lenient semantic match):\n"
     "• Grade 1.0 if the candidate conveys the SAME MEANING as the reference even if wording differs "
     "(synonyms, paraphrases, order differences, punctuation, politeness/fillers, function words).\n"
     "• Treat lists as sets (order does not matter) and allow minor formatting differences.\n"
-    "• Accept minor numeric deviations within ~{tol}% (rounding, unit formatting) as equivalent.\n"
     "• Penalize only when meaning changes (missing/extra key facts, wrong polarity, wrong entities, "
     "wrong numbers beyond tolerance, contradictions).\n"
-    "• Output ONLY: {\"score\": <float in [0,1]>}"
-).format(tol=int(TOL_PCT))
+    "• Output ONLY: {{\"score\": <float in [0,1]>}}"
+)
 
 
 # ---------- 轻量文本处理 ----------
