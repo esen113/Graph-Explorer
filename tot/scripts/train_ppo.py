@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-import os, sys, argparse, random, torch, json, logging
+import os, sys, argparse, random, torch, json, logging, inspect
 from datetime import datetime
 from transformers import AutoTokenizer, BitsAndBytesConfig
 from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
@@ -335,7 +335,17 @@ def main():
     logging.info("[REF] dtype=%s quant=%s",
                  getattr(ref_base, "dtype", None),
                  "4/8bit" if qconf is not None else "fp")
-    ppo = PPOTrainer(config=ppo_cfg, model=policy, ref_model=ref, tokenizer=tok)
+    # ---- TRL PPOTrainer init: 兼容不同版本 ----
+    init_params = inspect.signature(PPOTrainer.__init__).parameters
+    init_common = dict(model=policy, ref_model=ref, tokenizer=tok)
+
+    if 'config' in init_params:
+        ppo = PPOTrainer(config=ppo_cfg, **init_common)
+    elif 'ppo_config' in init_params:
+        ppo = PPOTrainer(ppo_config=ppo_cfg, **init_common)
+    else:
+        # 老版本：把 PPOConfig 作为第一个位置参数传入
+        ppo = PPOTrainer(ppo_cfg, **init_common)
     logging.info("[PPO] ready. lr=%.2e epochs=%d", args.lr, args.ppo_epochs)
 
     # 3) 用 llm_factory 构建 hf_chat 包装器（与 run.sh 一样），交给环境
