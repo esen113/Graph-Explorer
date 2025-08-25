@@ -35,6 +35,10 @@ dependencies = [
     "huggingface-hub>=0.23",
     "sentencepiece",
     "safetensors",
+    "peft==0.11.1",
+    "trl==0.21.0",
+    "bitsandbytes==0.43.1",
+    "triton==2.3.0",
 
     # Torch（无 CUDA tag，CPU 环境可用；GPU 时由 extra 覆盖）
     "torch>=2.2",
