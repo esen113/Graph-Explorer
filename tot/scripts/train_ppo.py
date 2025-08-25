@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-import os, sys, argparse, random, torch, json, logging, inspect
+import os, sys, argparse, random, torch, json, logging
 from datetime import datetime
 from transformers import AutoTokenizer, BitsAndBytesConfig
 from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
@@ -323,6 +323,7 @@ def main():
     # 打个日志看看最终有哪些字段被支持/赋值
     supported = [k for k in desired if hasattr(ppo_cfg, k)]
     logging.info("[PPOConfig] set fields: %s", ", ".join(f"{k}={getattr(ppo_cfg,k)}" for k in supported))
+
     ref = AutoModelForCausalLMWithValueHead.from_pretrained(
         args.model_path,
         device_map="auto",
@@ -335,17 +336,9 @@ def main():
     logging.info("[REF] dtype=%s quant=%s",
                  getattr(ref_base, "dtype", None),
                  "4/8bit" if qconf is not None else "fp")
-    # ---- TRL PPOTrainer init: 兼容不同版本 ----
-    init_params = inspect.signature(PPOTrainer.__init__).parameters
-    init_common = dict(model=policy, ref_model=ref, tokenizer=tok)
 
-    if 'config' in init_params:
-        ppo = PPOTrainer(config=ppo_cfg, **init_common)
-    elif 'ppo_config' in init_params:
-        ppo = PPOTrainer(ppo_config=ppo_cfg, **init_common)
-    else:
-        # 老版本：把 PPOConfig 作为第一个位置参数传入
-        ppo = PPOTrainer(ppo_cfg, **init_common)
+    # ---- TRL 0.21.0：固定初始化签名（不要传 tokenizer）----
+    ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref)
     logging.info("[PPO] ready. lr=%.2e epochs=%d", args.lr, args.ppo_epochs)
 
     # 3) 用 llm_factory 构建 hf_chat 包装器（与 run.sh 一样），交给环境
@@ -482,19 +475,6 @@ def main():
                 traj_fp.write("NEXT_STATE: " + _one_line(nxt_log_text) + "\n")
                 traj_fp.write("-" * 80 + "\n")
 
-            # （可选）控制台打印完整一步（PROMPT / ACTION / REWARD）
-            if args.print_every_step:
-                head = _one_line(action_payload)[:240]
-                print()
-                print("=" * 80)
-                print(f"[E{ep} S{step}] reward={step_reward:.3f} | phase={phase}->{info.get('phase')} "
-                      f"| stage={stage_prev}->{info.get('stage_index')}")
-                print("- PROMPT:")
-                print(prompt_log_text)
-                print("- ACTION:")
-                print(head + (" ..." if len(head) >= 240 else ""))
-                print("=" * 80)
-
             # —— 下一轮 —— #
             obs = nxt
             stage_prev = info.get("stage_index", stage_prev)
@@ -525,5 +505,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
