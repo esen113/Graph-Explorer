@@ -29,30 +29,27 @@ dependencies = [
     "sentence-transformers==2.7.0",
     "faiss-cpu; platform_machine != 'arm64'",
 
-    # HuggingFace 生态
-    "transformers>=4.36",
-    "accelerate>=0.29",
+    # HuggingFace 生态（给出宽容区间，避免锁死）
+    "transformers>=4.43,<4.56",
+    "accelerate>=0.29,<0.35",
     "huggingface-hub>=0.23",
     "sentencepiece",
     "safetensors",
     "peft==0.11.1",
-    "trl==0.21.0",
-    "bitsandbytes==0.43.1",
-    "triton==2.3.0",
+    "trl>=0.7.0,<0.22",              # 自适配覆盖 0.7.x ~ 0.21.x
+    "bitsandbytes>=0.43.2,<0.44",    # 4bit + .to() 需要 >=0.43.2
+    "triton>=2.3.1,<2.4",
 
-    # Torch（无 CUDA tag，CPU 环境可用；GPU 时由 extra 覆盖）
+    # Torch：不要在此钉 CUDA 轮子；用命令行从官方 index-url 单独安装
     "torch>=2.2",
 ]
 
 # ——★ 可选依赖 ★——
 [project.optional-dependencies]
-
-# GPU 加速包（A100 / CUDA 12.1 示例）
-gpu = [
-
-]
-
+# GPU 加速包（如需额外组件可在此扩展；Torch 三件套依然建议命令行安装）
+gpu = []
 
 [project.scripts]
 tot-cli = "tot.cli:main"
+
 
