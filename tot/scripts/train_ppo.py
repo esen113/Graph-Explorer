@@ -5,6 +5,7 @@ from datetime import datetime
 from transformers import AutoTokenizer, BitsAndBytesConfig
 from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
 from peft import LoraConfig
+from typing import Any, Dict, List, Optional
 
 # 让 "python -m tot.scripts.train_ppo" 能 import 包
 THIS = os.path.abspath(__file__)
@@ -17,6 +18,7 @@ from tot.env.rl_env import TotEnv
 from tot.llm_factory import get_llm as get_llm_backend
 
 
+# ---------------- 工具：日志、随机、CUDA GC ----------------
 def setup_logging(outdir: str, level: str):
     os.makedirs(outdir, exist_ok=True)
     lv = getattr(logging, level.upper(), logging.INFO)
@@ -63,6 +65,34 @@ def maybe_cuda_gc(tag: str = ""):
         logging.debug("[GC] skipped (%s)", e)
 
 
+# ---------------- 评测脚本里的小工具（复用） ----------------
+def _maybe_trunc(s: str, max_chars: Optional[int], mark: str = " …[truncated]") -> str:
+    if not isinstance(s, str):
+        s = "" if s is None else str(s)
+    if not max_chars or max_chars <= 0:
+        return s
+    return s if len(s) <= max_chars else (s[:max_chars] + mark)
+
+def _count_tokens_safe(llm, text: str) -> int:
+    try:
+        enc = getattr(getattr(llm, "enc", None), "encode", None)
+        if callable(enc):
+            return len(enc(text or ""))
+    except Exception:
+        pass
+    try:
+        return len((text or "").split())
+    except Exception:
+        return len(text or "")
+
+def _one_line(s: str) -> str:
+    try:
+        return " ".join((s or "").split())
+    except Exception:
+        return str(s)
+
+
+# ---------------- (Q)LoRA/权重加载 ----------------
 def build_peft_config(args) -> LoraConfig | None:
     if args.peft == "none":
         return None
@@ -90,7 +120,7 @@ def build_policy_and_tokenizer(model_path: str, load_in_4bit: bool, load_in_8bit
         qconf = BitsAndBytesConfig(load_in_8bit=True)
 
     model_kwargs = dict(device_map="auto")
-    if qconf is not None:      # 量化时通常不再显式传 torch_dtype
+    if qconf is not None:
         model_kwargs["quantization_config"] = qconf
     else:
         model_kwargs["torch_dtype"] = dtype
@@ -102,7 +132,6 @@ def build_policy_and_tokenizer(model_path: str, load_in_4bit: bool, load_in_8bit
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     base = policy.pretrained_model if hasattr(policy, "pretrained_model") else policy
-    # 训练期建议：
     try:
         base.config.use_cache = False
         if attn_impl == "flash2":
@@ -132,11 +161,48 @@ def rebind_env_llm_to_policy(env: TotEnv, policy, tok):
     if hasattr(llm, "tokenizer"): llm.tokenizer = tok
     if hasattr(llm, "tok"):       llm.tok = tok      # ChatHFWrapper 常用字段名
     if hasattr(llm, "enc"):       llm.enc = tok      # 估 token 用
-    # 环境内部 Thought 阶段保持确定性；动作温度由 PPO generate 控制
     if hasattr(llm, "temperature"): llm.temperature = 0.0
     logging.info("[Env] llm bound to policy: model=%s tok=%s", type(base).__name__, type(tok).__name__)
 
 
+# ---------------- QA 文件加载（新增） ----------------
+def load_qa_file(path: str) -> List[Dict[str, str]]:
+    """支持 .jsonl（每行一个 JSON）或 .json（数组），字段至少包含 question/answer。"""
+    if not path:
+        return []
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"--qa-file not found: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read().strip()
+    out: List[Dict[str, str]] = []
+    try:
+        if raw.startswith("["):
+            arr = json.loads(raw)
+            for it in arr:
+                q = (it or {}).get("question", "")
+                a = (it or {}).get("answer", "")
+                if q:
+                    out.append({"question": q, "answer": a})
+            return out
+    except Exception:
+        pass
+    # jsonl fallback
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            it = json.loads(line)
+            q = (it or {}).get("question", "")
+            a = (it or {}).get("answer", "")
+            if q:
+                out.append({"question": q, "answer": a})
+        except Exception:
+            continue
+    return out
+
+
+# ---------------- 主程序 ----------------
 def main():
     ap = argparse.ArgumentParser("PPO training with TotEnv (llm_factory backend style)")
     # —— 与 run.sh 风格一致：位置参数 dataset + 输出目录 ——
@@ -178,13 +244,23 @@ def main():
     # —— 失败 shaping（轻微负奖励，可设 0 关闭） ——
     ap.add_argument("--fail-penalty", type=float, default=0.02,
                     help="当 info.last_err_code 存在且未 done 时，额外施加的负奖励幅度；设为 0 可关闭")
-    # —— 调试/日志 ——
+    # —— 调试/日志（新增 prompt 打印相关开关） ——
     ap.add_argument("--loglevel", default="INFO", help="DEBUG/INFO/WARN/ERROR")
     ap.add_argument("--debug-save", action="store_true", help="将每步训练记录写入 JSONL")
+    ap.add_argument("--prompt-max-chars", type=int, default=1200,
+                    help="写入 train_steps.jsonl / 控制台的 prompt 最大字符数（默认 1200）")
+    ap.add_argument("--dump-prompts-full", action="store_true",
+                    help="写入完整 prompt；谨慎使用，日志可能很大")
+    ap.add_argument("--print-every-step", action="store_true",
+                    help="在控制台打印每步的 PROMPT / ACTION / REWARD（默认只写 JSONL）")
+    # —— 小训练集补丁（新增） ——
+    ap.add_argument("--qa-file", type=str, default=None,
+                    help="外部 QA 文件（jsonl/json），用于覆盖默认数据集；每集开始从中取一题训练")
+    ap.add_argument("--qa-mode", type=str, default="sequence", choices=["sequence","random"],
+                    help="--qa-file 采样模式：sequence 轮转 / random 随机")
     args = ap.parse_args()
 
     if args.llm_backend != "hf_chat":
-        # 训练时我们需要可本地微调的基座模型；openai 等远程后端不适合做 PPO。
         raise SystemExit("当前训练脚本仅支持 --llm_backend=hf_chat（本地可训练模型）。")
 
     set_seed(args.seed)
@@ -255,69 +331,115 @@ def main():
                    if args.max_new_tokens_reflection is not None
                    else max(96, args.max_new_tokens * 2))
 
-    # 4) 训练主循环
+    # 4) （新增）载入外部 QA 文件（如提供）
+    qa_list: List[Dict[str, str]] = []
+    if args.qa_file:
+        qa_list = load_qa_file(args.qa_file)
+        if not qa_list:
+            raise SystemExit(f"--qa-file 为空或格式不对：{args.qa_file}")
+        logging.info("[QA] loaded from %s | %d items | mode=%s", args.qa_file, len(qa_list), args.qa_mode)
+
+    # 5) 训练主循环
     for ep in range(1, args.max_episodes + 1):
-        obs, _, done, info0 = env.reset()
-        logging.info("[Episode %d] start. init_stage=%s", ep, info0.get("stage_index", None))
+        # 5.1 选择题目：优先外部 QA；否则走默认数据集（由 env.reset() 自采样）
+        if qa_list:
+            if args.qa_mode == "sequence":
+                i = (ep - 1) % len(qa_list)
+            else:
+                i = random.randint(0, len(qa_list) - 1)
+            q = qa_list[i]["question"]; gt = qa_list[i].get("answer", "")
+            obs, _, done, info0 = env.reset(question=q, answer=gt)
+            logging.info("[Episode %d] start. (qa-file) idx=%d question=%s", ep, i, _one_line(q)[:160])
+        else:
+            obs, _, done, info0 = env.reset()
+            logging.info("[Episode %d] start. init_stage=%s", ep, info0.get("stage_index", None))
+
         phase = info0.get("phase", "action")
         total_r, step = 0.0, 0
+
         while not done:
             step += 1
             if args.max_steps and step > args.max_steps:
                 break
-            # 用 chat 模板构造输入（env._prompt 已含系统指令；此处仅作单轮 user 包装）
+
+            # 5.2 用 chat 模板构造输入（env._prompt 已含系统指令；此处仅作单轮 user 包装）
             msgs = [{"role": "user", "content": obs}]
-            prompt = tok.apply_chat_template(
+            prompt_tensor = tok.apply_chat_template(
                 msgs, add_generation_prompt=True, return_tensors="pt"
             ).to(ppo.accelerator.device)
-            # —— 分阶段控制生成长度（反思更长） ——
+
+            # —— 复用评测侧的“记录 input prompt”逻辑（文本版用于日志/JSONL）
+            prompt_in = obs or ""
+            prompt_in_len = len(prompt_in)
+            prompt_in_tok = _count_tokens_safe(env.agent.llm, prompt_in)
+            prompt_log_text = (prompt_in if args.dump_prompts_full
+                               else _maybe_trunc(prompt_in, args.prompt_max_chars))
+
+            # 5.3 生成
             gen = ppo.generate(
-                prompt,
+                prompt_tensor,
                 max_new_tokens=(args.max_new_tokens if phase == "action" else max_new_ref),
                 do_sample=True,
                 temperature=args.temperature,
                 pad_token_id=tok.eos_token_id, eos_token_id=tok.eos_token_id,
             )
             # 仅取新生成部分
-            new_tokens = gen[0, prompt.shape[1]:]
+            new_tokens = gen[0, prompt_tensor.shape[1]:]
             raw_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
+
             # —— Action/Reflection 都把原文交给 env，由 GraphAgent._parse_action 统一抽取/修复 JSON ——
             action_payload = raw_text
-            if logging.getLogger().isEnabledFor(logging.DEBUG):
-                logging.debug("[Step %d/%s] model_raw: %s", step, phase, raw_text[:400])
-
             nxt, r, done, info = env.step(action_payload)
 
-            # —— 轻度失败惩罚（shaping；不影响环境“真回报”定义） ——
+            # 5.4 轻度失败惩罚（shaping；不影响环境“真回报”定义）
             step_reward = float(r)
             if (not done) and info.get("last_err_code") and args.fail_penalty > 0:
                 step_reward -= float(args.fail_penalty)
             total_r += step_reward
 
-            # PPO 单步更新（reward=step_reward）
-            ppo.step([prompt[0]], [new_tokens], [torch.tensor(step_reward, device=new_tokens.device)])
+            # 5.5 PPO 单步更新（reward=step_reward）
+            ppo.step([prompt_tensor[0]], [new_tokens], [torch.tensor(step_reward, device=new_tokens.device)])
+
+            # 5.6 —— 训练侧**逐步记录**（复用评测脚本结构的核心字段）——
+            if args.debug_save and steps_fp:
+                rec = {
+                    "episode": ep, "step": step,
+                    "phase_before": phase,
+                    "phase_after": info.get("phase"),
+                    "stage_index": info.get("stage_index"),
+                    "stage_count": info.get("stage_count"),
+                    "stage_hint": info.get("stage_hint"),
+                    "branch_idx": info.get("branch_idx"),
+                    "branches": info.get("branches"),
+                    "last_err_code": info.get("last_err_code"),
+                    # 输入 prompt（可截断）
+                    "prompt_in": prompt_log_text,
+                    "prompt_in_len": prompt_in_len,
+                    "prompt_in_tok": prompt_in_tok,
+                    "prompt_truncated": (not args.dump_prompts_full and prompt_in_len > (args.prompt_max_chars or 0)),
+                    # 模型动作与奖励
+                    "action_text": action_payload,
+                    "reward": float(step_reward),
+                    "done": bool(done),
+                }
+                steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+            # （可选）控制台打印完整一步（PROMPT / ACTION / REWARD）
+            if args.print_every_step:
+                head = _one_line(action_payload)[:240]
+                print()
+                print("=" * 80)
+                print(f"[E{ep} S{step}] reward={step_reward:.3f} | phase={phase}->{info.get('phase')} "
+                      f"| stage={info.get('stage_index')}")
+                print("- PROMPT:")
+                print(prompt_log_text)
+                print("- ACTION:")
+                print(head + (" ..." if len(head) >= 240 else ""))
+                print("=" * 80)
 
             # —— 下一轮 —— #
             obs = nxt
             phase = info.get("phase", phase) or phase  # 可能切换至 reflection 或回到 action
-            if args.debug_save and steps_fp:
-                rec = {
-                    "episode": ep, "step": step,
-                    "reward": float(step_reward), "total_reward_so_far": float(total_r),
-                    "phase": phase,
-                    "stage_index": info.get("stage_index"), "stage_count": info.get("stage_count"),
-                    "stage_hint": info.get("stage_hint"),
-                    "branch_idx": info.get("branch_idx"), "branches": info.get("branches"),
-                    "last_err_code": info.get("last_err_code"),
-                    "model_raw_head": raw_text[:200],
-                    "sent_head": (action_payload[:200] if isinstance(action_payload, str) else str(action_payload)[:200]),
-                }
-                steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            logging.info("[Step %d/%s] reward=%.3f stage=%s err=%s refl_try=%s",
-                         step, phase, float(step_reward),
-                         info.get("stage_index", None),
-                         info.get("last_err_code", None),
-                         info.get("reflection_attempt", None))
 
         logging.info("[Episode %d] total_reward=%.3f finished=%s", ep, total_r, done)
         if args.debug_save and epis_fp:
@@ -340,3 +462,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
