@@ -127,31 +127,36 @@ _raw_biomedical = escape_braces(dedent("""
 
 ### Example: look up a feature ###
 
-Question: What is the abstract of Aspirin?
+Question: What is the Side Effect of Aspirin?
 
 Thought: Retrieve Aspirin.
 Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
 
 Observation: Candidates:
 [DB00945] relations=[Compound-causes-Side Effect]
-            features=[name:"Aspirin", node_type:"Compound", abstract, year]
+            features=[name:"Aspirin", node_type:"Compound"]
 
-Thought: I need the abstract of this compound.
-Action: {"name":"NodeFeature","args":{"id":"DB00945","attr":"abstract"}}
+Thought: Hop from Aspirin to the side effects it causes via "Compound-causes-Side Effect" (k=1).
+Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
 
 Observation:
-NodeFeature results:
-[DB00945] abstract: Aspirin is ...
+Hop results via rel=Compound-causes-Side Effect (reverse=false):
+✔ from DB00945 → 3 hits ['C0021641', 'C0020550', 'C0030054']
+Union:
+[C0021641] node_type=Side_Effect relations=[Compound-causes-Side Effect]
+           features=[name:"Gastrointestinal hemorrhage", node_type:"Side_Effect"]
+[C0020550] node_type=Side_Effect relations=[Compound-causes-Side Effect]
+           features=[name:"Dermatitis", node_type:"Side_Effect"]
+[C0030054] node_type=Side_Effect relations=[Compound-causes-Side Effect]
+           features=[name:"Bronchospasm", node_type:"Side_Effect"]
 
-Thought: Use this info to answer.
-Action: {"name":"Finish","args":{"final answer":"..."}}
+Thought: I have the side effects; I can finish with them.
+Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, Dermatitis, Bronchospasm"}}
+
 
 ### Example: find a compound that treats BOTH Disease-A and Disease-B ###
 
 Question: Which compound can treat both Rheumatoid Arthritis and Asthma?
-
-Suggested-Path (planner vote):
-Disease ➜ Compound ➜ Disease
 
 Thought: I should retrieve Rheumatoid Arthritis first.
 Action: {"name":"RetrieveNode","args":{"keyword":"Rheumatoid Arthritis"}}
@@ -183,13 +188,6 @@ Observation: Candidates:
 
 Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. 
 after that I retrive Asthma node id DOID:2841. now we have node id of Disease Asthma DOID:2841.Hop from Asthma via "Compound-treats-Disease" to get all compounds.
-Action: {"name":"Hop","args":{"src":["DOID:7184"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
-
-Observation:
-ERROR: duplicate_action: This action was executed before. Please rethink the next step.
-
-Reflection: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis.
-after that I retrive Asthma node id DOID:2841. it seems like when I try to hop from Asthma to compound that treats Asthma I use the node id of Rheumatoid Arthritis DOID:7148. I should fix this problem. 
 Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
 
 Observation:
@@ -204,54 +202,6 @@ Union:
          features=[name:"Montelukast", node_type:"Compound"]
 Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
 Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
-
-### Example: find a disease that located in hippocampus and associated with GATA3###
-Question: What disease located in hippocampus is associated with GATA3?
-
-Suggested-Path (planner vote):
-Gene ➜ Disease ➜ Anatomy
-
-Thought: First retrieve the gene “GATA3”.
-Action: {"name":"RetrieveNode","args":{"keyword":"GATA3"}}
-
-Observation:
-Candidates:
-[G000111] relations=[Disease-associates-Gene, Gene-interacts-Gene]
-features=[name:"GATA3", node_type:"Gene"]
-
-Thought: I have retrive node id of“GATA3”. now Hop reverse on “Disease-associates-Gene” to find diseases associated with GATA3
-Action: {"name":"Hop","args":{"src":["G000111"],"rel":"Disease-associates-Gene","k":1,"reverse":true}}
-
-Observation:
-Hop results via rel=Disease-associates-Gene (reverse=True):
-✔ to G000111 ← 3 hits ['D900001','D900002','D900003']
-Union:
-[D900001] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
-features=[name:"Hippocampal sclerosis", node_type:"Disease"]
-[D900002] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
-features=[name:"Temporal lobe epilepsy", node_type:"Disease"]
-[D900003] relations=[Disease-localizes-Anatomy,Disease-associates-Gene]
-features=[name:"Glioblastoma", node_type:"Disease"]
-
-Thought: I have retrive node id of“GATA3” and find three  that Disease associates with GATA3. now hop from these diseases to get their anatomical location. 
-and find out which disease located in hippocampus
-Action: {"name":"Hop","args":{"src":["D900001","D900002","D900003"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":false}}
-
-Observation:
-Hop results via rel=Disease-localizes-Anatomy:
-✔ from D900001 → 1 hit ['A777000']
-✔ from D900002 → 1 hit ['A777001']
-✔ from D900003 → 1 hit ['A777002']
-Union:
-[A777000] relations=[Anatomy-part_of-Anatomy]
-features=[name:"Hippocampus", node_type:"Anatomy"]
-[A777001] relations=[Anatomy-part_of-Anatomy]
-features=[name:"Temporal lobe", node_type:"Anatomy"]
-[A777002] relations=[Anatomy-part_of-Anatomy]
-features=[name:"Cerebral cortex", node_type:"Anatomy"]
-
-Thought: Only D900001 localizes to hippocampus. That is our answer.
-Action: {"name":"Finish","args":{"final answer":"Hippocampal sclerosis"}}
 
 """))
 
