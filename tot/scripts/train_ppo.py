@@ -300,10 +300,29 @@ def main():
     )
 
     # 2) PPO 配置 + 参考模型（KL 约束）
-    ppo_cfg = PPOConfig(
-        learning_rate=args.lr, batch_size=1, mini_batch_size=1,
-        ppo_epochs=args.ppo_epochs, horizon=1024
-    )
+    # ---- 兼容不同 TRL 版本的 PPOConfig 字段名 ----
+    ppo_cfg = PPOConfig()  # 先用默认初始化
+    # 想设置的目标值
+    desired = {
+        "learning_rate": args.lr,
+        "batch_size": 1,
+        "mini_batch_size": 1,        # 老版本
+        "forward_batch_size": 1,     # 新一些版本
+        "ppo_epochs": args.ppo_epochs,
+        "num_ppo_epochs": args.ppo_epochs,  # 有些版本用这个名字
+        "horizon": 1024,             # 有些版本没有该字段，下面会自动跳过
+    }
+    # 逐个字段判断是否存在再赋值（不存在就忽略，避免 TypeError）
+    for k, v in desired.items():
+        try:
+            if hasattr(ppo_cfg, k):
+                setattr(ppo_cfg, k, v)
+        except Exception:
+            pass
+
+    # 打个日志看看最终有哪些字段被支持/赋值
+    supported = [k for k in desired if hasattr(ppo_cfg, k)]
+    logging.info("[PPOConfig] set fields: %s", ", ".join(f"{k}={getattr(ppo_cfg,k)}" for k in supported))
     ref = AutoModelForCausalLMWithValueHead.from_pretrained(
         args.model_path,
         device_map="auto",
