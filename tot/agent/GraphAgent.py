@@ -176,6 +176,26 @@ def _heal_action_json_braces(s: str) -> str:
     return t
 
 
+def _strip_md_code_fences(s: str) -> str:
+    if not isinstance(s, str):
+        return s
+    t = s.strip()
+    # ```json / ``` 开头、``` 结尾
+    t = re.sub(r'^\s*```[a-zA-Z0-9_-]*\s*', '', t)
+    t = re.sub(r'\s*```\s*$', '', t)
+    return t
+
+
+def _preclean_action_text(s: str) -> str:
+    if not isinstance(s, str):
+        return s
+    t = _strip_md_code_fences(s)
+    # 去掉可能的 "Action:" / "动作:" / "行动:" 前缀（区分大小写不敏感）
+    t = re.sub(r'^\s*(Action|\u52A8\u4F5C|\u884C\u52A8)\s*:\s*', '', t, flags=re.I)
+    # 去除首尾多余空白
+    return t.strip()
+
+
 def _prepend_question(base_text: str, question: str) -> str:
     """Ensure `Question: <question>` is at the top of `base_text` without duplicates."""
     base_text = base_text or ""
@@ -783,40 +803,69 @@ class GraphAgent:
         )
         return resp
 
-    def _parse_action(self, line: str) -> dict:
-        # 0) 原始字符串
-        s = str(line).strip()
+    def _parse_action(self, line: str | dict) -> dict:
+        # 直接 dict：最可靠
+        if isinstance(line, dict):
+            obj = dict(line)
+            if "name" not in obj:
+                raise ValueError("Action JSON missing 'name'")
+            if "args" not in obj or obj["args"] is None or not isinstance(obj["args"], dict):
+                obj["args"] = {} if obj.get("args") is None else (
+                    obj["args"] if isinstance(obj["args"], dict) else {}
+                )
+            obj["name"] = str(obj["name"]).strip()
+            return obj
 
-        # 1) 先尝试按原样解析 —— 正常 JSON 直接通过，绝不动刀
-        obj = safe_json_loads(s)
+        # 0) 原始字符串 → 预清洗
+        s0 = _preclean_action_text(str(line or ""))
 
-        # 2) 失败再做“温和修复”（含 args 双括号、外层多一层、局部配平等）
-        if not isinstance(obj, dict):
-            healed = _heal_action_json_braces(s)
-            try:
-                obj = safe_json_loads(healed)
-            except Exception:
-                obj = None
+        # 1) 直接尝试
+        obj = safe_json_loads(s0)
 
-            # 2.1 再不行，提取首个平衡 JSON 片段再试（兼容模型加了说明文字）
-            if not isinstance(obj, dict):
-                inner = _extract_json_block(healed)
-                if inner:
-                    try:
-                        obj = safe_json_loads(inner)
-                    except Exception:
-                        obj = None
+        # ✅ 关键：不仅要求是 dict，还要“像个 Action”
+        def _looks_like_action(o):
+            if not isinstance(o, dict):
+                return False
+            if "name" in o:
+                return True
+            if len(o) == 1 and next(iter(o)).lower() == "action":
+                return True
+            return False
+
+        if not _looks_like_action(obj):
+            # 2) 温和修复（修 args 的 '{{', 外层 '{{…}}', 小范围配平；去掉 'Action:' 前缀）
+            s1 = _heal_action_json_braces(s0)
+            obj = safe_json_loads(s1)
+
+        if not _looks_like_action(obj):
+            # 3) 摘取首个平衡 JSON 再试（兼容“有说明文字 + JSON”）
+            inner = _extract_json_block(s1 if 's1' in locals() else s0)
+            if inner:
+                obj = safe_json_loads(inner)
 
         if not isinstance(obj, dict):
             raise ValueError("Action must be a dict")
 
-        # 3) 兼容 {"Action": {...}} 外层包装
+        # 4) 兼容 {"Action": {...}} 外层包装
         if len(obj) == 1 and next(iter(obj)).lower() == "action":
             self._log("parse", "unwrapped outer Action wrapper")
             obj = next(iter(obj.values()))
 
-        if not isinstance(obj, dict):
-            raise ValueError("Action must be a dict")
+        # 5) 最终校验 + 兜底
+        if not isinstance(obj, dict) or "name" not in obj:
+            raise ValueError("Action JSON missing 'name'")
+
+        obj["name"] = str(obj["name"]).strip()
+        if "args" not in obj or obj["args"] is None:
+            obj["args"] = {}
+        elif not isinstance(obj["args"], dict):
+            # 某些模型会把 args 生成为字符串，再补一次提取/修复
+            a_raw = str(obj["args"])
+            a_inner = _extract_json_block(
+                _heal_action_json_braces(_preclean_action_text(a_raw))
+            ) or "{}"
+            a_obj = safe_json_loads(a_inner)
+            obj["args"] = a_obj if isinstance(a_obj, dict) else {}
 
         return obj
 
@@ -1041,6 +1090,14 @@ class GraphAgent:
         改动2：把全部失败的 Observation 改成第一行就是 "ERROR: all_src_failed\n"。
         """
         fn = action.get("name", "")
+        if not fn:
+            st["last_err_code"] = "parse"
+            obs_text = self._error("parse")
+            self._log(
+                "action",
+                f"step={getattr(self, '_step_no', 0)+1} <EMPTY_NAME> ERROR parse",
+            )
+            return (obs_text, False, None, 0, False, [])
         # ------- 执行前，给步号 --------
         if not hasattr(self, "_step_no"):
             self._step_no = 0
