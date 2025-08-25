@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-import os, sys, argparse, random, torch, json, logging
+import os, sys, argparse, random, torch, json, logging, inspect
 from datetime import datetime
 from transformers import AutoTokenizer, BitsAndBytesConfig
 from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
@@ -302,7 +302,6 @@ def main():
     # 2) PPO 配置 + 参考模型（KL 约束）
     # ---- 兼容不同 TRL 版本的 PPOConfig 字段名 ----
     ppo_cfg = PPOConfig()  # 先用默认初始化
-    # 想设置的目标值
     desired = {
         "learning_rate": args.lr,
         "batch_size": 1,
@@ -312,7 +311,6 @@ def main():
         "num_ppo_epochs": args.ppo_epochs,  # 有些版本用这个名字
         "horizon": 1024,             # 有些版本没有该字段，下面会自动跳过
     }
-    # 逐个字段判断是否存在再赋值（不存在就忽略，避免 TypeError）
     for k, v in desired.items():
         try:
             if hasattr(ppo_cfg, k):
@@ -320,7 +318,6 @@ def main():
         except Exception:
             pass
 
-    # 打个日志看看最终有哪些字段被支持/赋值
     supported = [k for k in desired if hasattr(ppo_cfg, k)]
     logging.info("[PPOConfig] set fields: %s", ", ".join(f"{k}={getattr(ppo_cfg,k)}" for k in supported))
 
@@ -337,15 +334,39 @@ def main():
                  getattr(ref_base, "dtype", None),
                  "4/8bit" if qconf is not None else "fp")
 
-    # ---- TRL 0.21.0：固定初始化签名（不要传 tokenizer）----
-    ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref)
-    logging.info("[PPO] ready. lr=%.2e epochs=%d", args.lr, args.ppo_epochs)
+    # ---- PPOTrainer 初始化：多版本签名自适配（不改训练逻辑）----
+    init_params = inspect.signature(PPOTrainer.__init__).parameters
+    init_names = list(init_params.keys())
+    init_common = dict(model=policy, ref_model=ref)
+    try:
+        if "config" in init_params:
+            ppo = PPOTrainer(config=ppo_cfg, **init_common)
+        elif "ppo_config" in init_params:
+            ppo = PPOTrainer(ppo_config=ppo_cfg, **init_common)
+        else:
+            # 旧式：第一个位置参数是 ppo_config
+            if "tokenizer" in init_params:
+                # 如果该版本支持 tokenizer，就顺带传；否则用最小参数集
+                try:
+                    ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref, tokenizer=tok)
+                except TypeError:
+                    ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref)
+            else:
+                ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref)
+    except TypeError as e:
+        # 极老版本会强制需要 reward_model/train_dataset/value_model —— 我们不更改训练逻辑，直接提示升级
+        raise SystemExit(
+            "检测到当前 `trl.PPOTrainer` 需要 reward_model/train_dataset/value_model 等参数，"
+            "与本脚本不兼容。请使用 `trl >= 0.7.0, < 0.22`（建议 0.21.x）。原始错误：%s" % (e,)
+        )
+    logging.info("[PPO] ready. lr=%.2e epochs=%d (PPOTrainer.__init__ params: %s)",
+                 args.lr, args.ppo_epochs, ",".join(init_names))
 
     # 3) 用 llm_factory 构建 hf_chat 包装器（与 run.sh 一样），交给环境
     llm = get_llm_backend(args.llm_backend, model_path=args.model_path)
     env = TotEnv(
         dataset_name=args.dataset,
-        llm=llm,                          # 直接注入 llm_factory 创建的包装器
+        llm=llm,
         eval_mode=args.eval_mode,
         stage_reward=args.stage_reward,
         use_planner=args.use_planner,
@@ -359,19 +380,10 @@ def main():
                    if args.max_new_tokens_reflection is not None
                    else max(96, args.max_new_tokens * 2))
 
-    # 4) （新增）载入外部 QA 文件（如提供）
-    qa_list: List[Dict[str, str]] = []
-    if args.qa_file:
-        qa_list = load_qa_file(args.qa_file)
-        if not qa_list:
-            raise SystemExit(f"--qa-file 为空或格式不对：{args.qa_file}")
-        logging.info("[QA] loaded from %s | %d items | mode=%s", args.qa_file, len(qa_list), args.qa_mode)
-
     # 5) 训练主循环
     traj_dir = os.path.join(args.outdir, "train_traj")  # pretty 轨迹目录
     for ep in range(1, args.max_episodes + 1):
-        # 5.1 选择题目：优先外部 QA；否则走默认数据集（由 env.reset() 自采样）
-        if qa_list:
+        if qa_list := (load_qa_file(args.qa_file) if args.qa_file else []):
             if args.qa_mode == "sequence":
                 i = (ep - 1) % len(qa_list)
             else:
@@ -387,7 +399,6 @@ def main():
         stage_prev = info0.get("stage_index", None)
         total_r, step = 0.0, 0
 
-        # （新增）本集 pretty 轨迹文件
         traj_fp = None
         if args.save_train_traj:
             ensure_dir(traj_dir)
@@ -399,20 +410,20 @@ def main():
             if args.max_steps and step > args.max_steps:
                 break
 
-            # 5.2 用 chat 模板构造输入（env._prompt 已含系统指令；此处仅作单轮 user 包装）
+            # 用 chat 模板构造输入（env._prompt 已含系统指令；此处仅作单轮 user 包装）
             msgs = [{"role": "user", "content": obs}]
             prompt_tensor = tok.apply_chat_template(
                 msgs, add_generation_prompt=True, return_tensors="pt"
             ).to(ppo.accelerator.device)
 
-            # —— 复用评测侧的“记录 input prompt”逻辑（文本版用于日志/JSONL）
+            # 记录 input prompt
             prompt_in = obs or ""
             prompt_in_len = len(prompt_in)
             prompt_in_tok = _count_tokens_safe(env.agent.llm, prompt_in)
             prompt_log_text = (prompt_in if args.dump_prompts_full
                                else _maybe_trunc(prompt_in, args.prompt_max_chars))
 
-            # 5.3 生成
+            # 生成
             gen = ppo.generate(
                 prompt_tensor,
                 max_new_tokens=(args.max_new_tokens if phase == "action" else max_new_ref),
@@ -420,24 +431,23 @@ def main():
                 temperature=args.temperature,
                 pad_token_id=tok.eos_token_id, eos_token_id=tok.eos_token_id,
             )
-            # 仅取新生成部分
             new_tokens = gen[0, prompt_tensor.shape[1]:]
             raw_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
 
-            # —— Action/Reflection 都把原文交给 env，由 GraphAgent._parse_action 统一抽取/修复 JSON ——
+            # 与环境交互
             action_payload = raw_text
             nxt, r, done, info = env.step(action_payload)
 
-            # 5.4 轻度失败惩罚（shaping；不影响环境“真回报”定义）
+            # 失败 shaping
             step_reward = float(r)
             if (not done) and info.get("last_err_code") and args.fail_penalty > 0:
                 step_reward -= float(args.fail_penalty)
             total_r += step_reward
 
-            # 5.5 PPO 单步更新（reward=step_reward）
+            # PPO 单步更新
             ppo.step([prompt_tensor[0]], [new_tokens], [torch.tensor(step_reward, device=new_tokens.device)])
 
-            # 5.6 —— 训练侧**逐步记录**（复用评测脚本结构的核心字段）——
+            # 训练侧逐步记录
             if args.debug_save and steps_fp:
                 rec = {
                     "episode": ep, "step": step,
@@ -449,19 +459,17 @@ def main():
                     "branch_idx": info.get("branch_idx"),
                     "branches": info.get("branches"),
                     "last_err_code": info.get("last_err_code"),
-                    # 输入 prompt（可截断）
                     "prompt_in": prompt_log_text,
                     "prompt_in_len": prompt_in_len,
                     "prompt_in_tok": prompt_in_tok,
                     "prompt_truncated": (not args.dump_prompts_full and prompt_in_len > (args.prompt_max_chars or 0)),
-                    # 模型动作与奖励
                     "action_text": action_payload,
                     "reward": float(step_reward),
                     "done": bool(done),
                 }
                 steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-            # （新增）pretty 轨迹逐步写盘
+            # pretty 轨迹
             if traj_fp is not None:
                 nxt_log_text = (nxt if args.dump_prompts_full else _maybe_trunc(nxt or "", args.prompt_max_chars))
                 hdr = (f"### t={step} | reward={step_reward:.6f} | done={bool(done)} "
@@ -475,10 +483,10 @@ def main():
                 traj_fp.write("NEXT_STATE: " + _one_line(nxt_log_text) + "\n")
                 traj_fp.write("-" * 80 + "\n")
 
-            # —— 下一轮 —— #
+            # 下一轮
             obs = nxt
             stage_prev = info.get("stage_index", stage_prev)
-            phase = info.get("phase", phase) or phase  # 可能切换至 reflection 或回到 action
+            phase = info.get("phase", phase) or phase
 
         logging.info("[Episode %d] total_reward=%.3f finished=%s", ep, total_r, done)
         if args.debug_save and epis_fp:
@@ -505,6 +513,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
