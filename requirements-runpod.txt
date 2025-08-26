@@ -1,17 +1,23 @@
-# === Core HF stack (pinned) ===
-transformers==4.56.0
+# === Core HF stack (pinned to your working set) ===
+transformers==4.55.4
 accelerate==1.4.0
 trl==0.21.0
 peft==0.11.1
-huggingface-hub==0.24.6
+huggingface-hub==0.34.4
 safetensors==0.4.5
+tiktoken==0.7.0
+openai>=1,<2                    # 你既用 hf_chat 也有 OpenAIWrapper，就保留大版本锁
 
 # === Quantization / Low VRAM ===
 bitsandbytes==0.45.2
 
-# === Retrieval / Embeddings (match your repo) ===
+# === Retrieval / Embeddings ===
 sentence-transformers==2.7.0
-faiss-cpu==1.8.0.post1; platform_machine != "arm64"
+faiss-cpu==1.8.0.post1 ; platform_machine != "arm64"
+
+# === Datasets (pulled by TRL; 固定以提高可重复性) ===
+datasets==4.0.0
+pyarrow==21.0.0
 
 # === Utilities ===
 tqdm==4.66.4
@@ -22,8 +28,3 @@ pandas==2.2.2
 inflect==7.2.1
 gdown==5.2.0
 sentencepiece==0.2.0
-
-# === DO NOT INSTALL HERE ===
-# torch  -> install first from official index-url (see install scripts)
-# triton -> leave to PyTorch; DO NOT pin here
-# flash-attn -> skip unless you know exact build env
