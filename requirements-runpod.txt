@@ -4,6 +4,8 @@ accelerate==1.4.0
 trl==0.21.0
 peft==0.11.1
 huggingface-hub==0.34.4
+langchain==0.1.16
+langchain-openai==0.1.0
 safetensors==0.4.5
 tiktoken==0.7.0
 openai>=1,<2                    # 你既用 hf_chat 也有 OpenAIWrapper，就保留大版本锁
