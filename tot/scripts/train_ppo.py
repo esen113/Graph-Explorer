@@ -2,10 +2,15 @@
 
 import os, sys, argparse, random, torch, json, logging, inspect
 from datetime import datetime
-from transformers import AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoTokenizer, BitsAndBytesConfig, DataCollatorWithPadding
 from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
 from peft import LoraConfig
 from typing import Any, Dict, List, Optional
+
+# === 新增：TRL 0.21 兼容所需 ===
+import torch.nn as nn
+from torch.utils.data import Dataset
+
 
 # 让 "python -m tot.scripts.train_ppo" 能 import 包
 THIS = os.path.abspath(__file__)
@@ -168,7 +173,81 @@ def rebind_env_llm_to_policy(env: TotEnv, policy, tok):
     logging.info("[Env] llm bound to policy: model=%s tok=%s", type(base).__name__, type(tok).__name__)
 
 
-# ---------------- QA 文件加载（新增） ----------------
+# ---------------- TRL 0.21 兼容层（占位/包装） ----------------
+class _TinyRolloutDataset(Dataset):
+    """
+    仅为满足 PPOTrainer.__init__ 的占位数据集；不走它的 dataloader 训练。
+    """
+    def __init__(self, tok, n=8):
+        self.tok = tok
+        self.n = n
+        self._sample = tok("hello", return_tensors="pt")
+    def __len__(self):
+        return self.n
+    def __getitem__(self, idx):
+        return {
+            "input_ids": self._sample["input_ids"][0],
+            "attention_mask": self._sample["attention_mask"][0]
+        }
+
+class _PadCollator(DataCollatorWithPadding):
+    pass
+
+class _DummyRewardModel(nn.Module):
+    """
+    占位 RM：forward 返回全 0；奖励仍由环境决定并通过 ppo.step 显式传入。
+    """
+    def __init__(self):
+        super().__init__()
+        self.dummy = nn.Parameter(torch.zeros(1))
+    def forward(self, *args, **kwargs):
+        input_ids = kwargs.get("input_ids", None)
+        if input_ids is not None:
+            bsz = input_ids.shape[0]
+        elif len(args) > 0 and hasattr(args[0], "shape"):
+            bsz = args[0].shape[0]
+        else:
+            bsz = 1
+        return torch.zeros(bsz, device=self.dummy.device, dtype=torch.float32)
+
+class ValueHeadFromPolicy(nn.Module):
+    """
+    仅注册 policy 的 v_head 为 value_model，避免重复优化 LM 主干。
+    """
+    def __init__(self, policy):
+        super().__init__()
+        self._policy = policy
+        assert hasattr(policy, "v_head"), "policy 必须是 AutoModelForCausalLMWithValueHead"
+        self.v_head = policy.v_head  # 注册同一 v_head（见下：会把 policy.v_head 冻结以避免双重优化）
+    def forward(self, input_ids=None, attention_mask=None, **kwargs):
+        pm = (self._policy.pretrained_model
+              if hasattr(self._policy, "pretrained_model") else self._policy)
+        out = pm(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)
+        last_hidden = out.last_hidden_state                     # (B, T, H)
+        values = self.v_head(last_hidden).squeeze(-1)           # (B, T)
+        return values
+
+def _ppo_generate(ppo, input_ids, **gen_kwargs):
+    """
+    兼容封装：优先用 ppo.generate；否则回退到底层 model.generate。
+    """
+    g = getattr(ppo, "generate", None)
+    if callable(g):
+        return g(input_ids, **gen_kwargs)
+    base = ppo.model.pretrained_model if hasattr(ppo.model, "pretrained_model") else ppo.model
+    return base.generate(input_ids=input_ids, **gen_kwargs)
+
+def _ppo_step(ppo, queries, responses, rewards):
+    """
+    兼容封装：不同版本的 step 可能是位置参数或关键字参数。
+    """
+    try:
+        return ppo.step(queries, responses, rewards)
+    except TypeError:
+        return ppo.step(query_tensors=queries, response_tensors=responses, rewards=rewards)
+
+
+# ---------------- QA 文件加载（复用） ----------------
 def load_qa_file(path: str) -> List[Dict[str, str]]:
     """支持 .jsonl（每行一个 JSON）或 .json（数组），字段至少包含 question/answer。"""
     if not path:
@@ -299,28 +378,19 @@ def main():
         attn_impl=args.attn_impl,
     )
 
-    # 2) PPO 配置 + 参考模型（KL 约束）
-    # ---- 兼容不同 TRL 版本的 PPOConfig 字段名 ----
-    ppo_cfg = PPOConfig()  # 先用默认初始化
-    desired = {
-        "learning_rate": args.lr,
-        "batch_size": 1,
-        "mini_batch_size": 1,        # 老版本
-        "forward_batch_size": 1,     # 新一些版本
-        "ppo_epochs": args.ppo_epochs,
-        "num_ppo_epochs": args.ppo_epochs,  # 有些版本用这个名字
-        "horizon": 1024,             # 有些版本没有该字段，下面会自动跳过
-    }
-    for k, v in desired.items():
-        try:
-            if hasattr(ppo_cfg, k):
-                setattr(ppo_cfg, k, v)
-        except Exception:
-            pass
+    # 2) PPO 配置（按 TRL 0.21 字段）
+    ppo_cfg = PPOConfig(
+        learning_rate=args.lr,
+        batch_size=1,
+        mini_batch_size=1,
+        ppo_epochs=args.ppo_epochs,
+        log_with=None,
+        init_kl_coef=0.02,
+        adap_kl_ctrl=True,
+    )
+    logging.info("[PPOConfig] lr=%.2e batch=1 mini=1 ppo_epochs=%d", ppo_cfg.learning_rate, ppo_cfg.ppo_epochs)
 
-    supported = [k for k in desired if hasattr(ppo_cfg, k)]
-    logging.info("[PPOConfig] set fields: %s", ", ".join(f"{k}={getattr(ppo_cfg,k)}" for k in supported))
-
+    # 参考模型（KL 约束）
     ref = AutoModelForCausalLMWithValueHead.from_pretrained(
         args.model_path,
         device_map="auto",
@@ -334,33 +404,35 @@ def main():
                  getattr(ref_base, "dtype", None),
                  "4/8bit" if qconf is not None else "fp")
 
-    # ---- PPOTrainer 初始化：多版本签名自适配（不改训练逻辑）----
-    init_params = inspect.signature(PPOTrainer.__init__).parameters
-    init_names = list(init_params.keys())
-    init_common = dict(model=policy, ref_model=ref)
+    # === TRL 0.21 需要的“占位对象” ===
+    train_ds = _TinyRolloutDataset(tok, n=8)
+    collator = _PadCollator(tokenizer=tok, padding=True, return_tensors="pt")
+
+    # 为避免 v_head 被优化两次：冻结 policy 内的 v_head，仅让 value_model 的 v_head 参与优化
     try:
-        if "config" in init_params:
-            ppo = PPOTrainer(config=ppo_cfg, **init_common)
-        elif "ppo_config" in init_params:
-            ppo = PPOTrainer(ppo_config=ppo_cfg, **init_common)
-        else:
-            # 旧式：第一个位置参数是 ppo_config
-            if "tokenizer" in init_params:
-                # 如果该版本支持 tokenizer，就顺带传；否则用最小参数集
-                try:
-                    ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref, tokenizer=tok)
-                except TypeError:
-                    ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref)
-            else:
-                ppo = PPOTrainer(ppo_cfg, policy, ref_model=ref)
-    except TypeError as e:
-        # 极老版本会强制需要 reward_model/train_dataset/value_model —— 我们不更改训练逻辑，直接提示升级
-        raise SystemExit(
-            "检测到当前 `trl.PPOTrainer` 需要 reward_model/train_dataset/value_model 等参数，"
-            "与本脚本不兼容。请使用 `trl >= 0.7.0, < 0.22`（建议 0.21.x）。原始错误：%s" % (e,)
-        )
-    logging.info("[PPO] ready. lr=%.2e epochs=%d (PPOTrainer.__init__ params: %s)",
-                 args.lr, args.ppo_epochs, ",".join(init_names))
+        for p in policy.v_head.parameters():
+            p.requires_grad_(False)
+    except Exception:
+        pass
+
+    device = next(policy.parameters()).device
+    reward_m = _DummyRewardModel().to(device)
+    value_m  = ValueHeadFromPolicy(policy).to(device)
+
+    # ---- PPOTrainer 初始化（TRL 0.21 固定签名）----
+    # 注意：如遇 ref_model 类型不接受带 value head，可把 ref 改成 ref_base（纯 CausalLM）
+    ppo = PPOTrainer(
+        args=ppo_cfg,
+        processing_class=tok,
+        model=policy,
+        ref_model=ref,
+        reward_model=reward_m,
+        train_dataset=train_ds,
+        value_model=value_m,
+        data_collator=collator,
+        # peft_config 可不再传；LoRA/QLoRA 已在 from_pretrained 时挂载到 policy
+    )
+    logging.info("[PPO] ready (TRL=%s).", getattr(__import__("trl"), "__version__", "?"))
 
     # 3) 用 llm_factory 构建 hf_chat 包装器（与 run.sh 一样），交给环境
     llm = get_llm_backend(args.llm_backend, model_path=args.model_path)
@@ -423,8 +495,9 @@ def main():
             prompt_log_text = (prompt_in if args.dump_prompts_full
                                else _maybe_trunc(prompt_in, args.prompt_max_chars))
 
-            # 生成
-            gen = ppo.generate(
+            # 生成（保持原来逻辑，仅换成兼容封装）
+            gen = _ppo_generate(
+                ppo,
                 prompt_tensor,
                 max_new_tokens=(args.max_new_tokens if phase == "action" else max_new_ref),
                 do_sample=True,
@@ -434,18 +507,23 @@ def main():
             new_tokens = gen[0, prompt_tensor.shape[1]:]
             raw_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
 
-            # 与环境交互
+            # 与环境交互（奖励仍完全来自环境）
             action_payload = raw_text
             nxt, r, done, info = env.step(action_payload)
 
-            # 失败 shaping
+            # 失败 shaping（与原逻辑一致）
             step_reward = float(r)
             if (not done) and info.get("last_err_code") and args.fail_penalty > 0:
                 step_reward -= float(args.fail_penalty)
             total_r += step_reward
 
-            # PPO 单步更新
-            ppo.step([prompt_tensor[0]], [new_tokens], [torch.tensor(step_reward, device=new_tokens.device)])
+            # PPO 单步更新（保持原逻辑，仅换成兼容封装）
+            _ppo_step(
+                ppo,
+                [prompt_tensor[0]],
+                [new_tokens],
+                [torch.tensor(step_reward, device=new_tokens.device, dtype=torch.float32)],
+            )
 
             # 训练侧逐步记录
             if args.debug_save and steps_fp:
@@ -469,7 +547,7 @@ def main():
                 }
                 steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-            # pretty 轨迹
+            # 控制台 pretty 轨迹
             if traj_fp is not None:
                 nxt_log_text = (nxt if args.dump_prompts_full else _maybe_trunc(nxt or "", args.prompt_max_chars))
                 hdr = (f"### t={step} | reward={step_reward:.6f} | done={bool(done)} "
@@ -513,7 +591,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
