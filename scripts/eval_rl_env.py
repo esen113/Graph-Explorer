@@ -31,6 +31,11 @@ eval_rl_env.py — 统一评测脚本（本地模型 & API 都支持），对比
 
   # 4) 扫描所有数据集（满足 graph.json + data.json/JSONL 即认为是数据集）
   python -m tot.scripts.eval_rl_env --dataset all --llm-preset llama31 --stage-reward 0.25
+
+说明：
+- 对齐最新版 TotEnv：支持 external_thought（把 Thought 相位也交给 policy）与“Thought 奖励镜像”。
+- 本脚本不引入新逻辑，只识别三种相位 thought/action/reflection 来决定是否解析 JSON，
+  并把 env.info 中的 last_action_reward / mirrored_reward_for_last_thought 记录到日志/轨迹。
 """
 
 import os
@@ -46,7 +51,6 @@ from typing import Any, Dict, List, Optional
 
 # 让 "python -m tot.scripts.eval_rl_env" 能 import 包
 THIS_FILE = os.path.abspath(__file__)
-# 仓库根目录：兼容 "python scripts/..." 的调用方式
 REPO_ROOT = os.path.dirname(os.path.dirname(THIS_FILE))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -349,6 +353,7 @@ def run_env_once(
     env: TotEnv, question: str, answer: str, stage_reward_value: float,
     max_steps: Optional[int] = None, *, prompt_max_chars: int = 2000,
     dump_prompts_full: bool = False) -> Dict[str, Any]:
+
     obs, r0, done, info = env.reset(question=question, answer=answer)
     steps = []
     total_reward = 0.0
@@ -371,15 +376,22 @@ def run_env_once(
         # ★ NEW: PPO 需要“原样 state”
         state_full = prompt_in  # 完整 obs，不做截断
 
-        # ---- 相位感知：action / reflection ----
+        # ---- 相位感知：thought / action / reflection ----
         phase_before = info.get("phase", "action")
-        stage_before = info.get("stage_index", None)
-        action_kind = "reflection" if phase_before == "reflection" else "action"
+        if phase_before == "reflection":
+            action_kind = "reflection"
+        elif phase_before == "thought":     # ★ NEW
+            action_kind = "thought"
+        else:
+            action_kind = "action"
 
-        # 1) 让 Agent 依据相位生成输出（action→JSON；reflection→两行+JSON）
+        # 1) 让 Agent 依据相位生成输出：
+        #    thought → 一行 Thought 文本
+        #    action → 一个 JSON
+        #    reflection → 两行摘要 + 一个纠正 JSON
         action_raw = env.agent._call_llm(obs, phase=phase_before)
 
-        # ★ NEW: PPO 需要“原样 action（序列化）”
+        # ★ NEW: PPO 的 action（原样序列化）
         if isinstance(action_raw, str):
             action_serialized = action_raw
         else:
@@ -388,7 +400,7 @@ def run_env_once(
             except Exception:
                 action_serialized = str(action_raw)
 
-        # 2) 解析模型输出（便于对比日志）
+        # 2) 解析模型输出（仅在 action/reflection 相位解析 JSON；thought 不解析）
         action_text = (
             action_raw if isinstance(action_raw, str) else json.dumps(action_raw, ensure_ascii=False)
         )
@@ -400,12 +412,16 @@ def run_env_once(
                 block = _extract_json_block(action_text) or action_text
                 action_json = env.agent._parse_action(block)
                 reflection_summary = _summarize_reflection(action_text)
-            else:
+            elif action_kind == "action":
                 action_json = env.agent._parse_action(action_text)
+            else:
+                # thought：不做 JSON 解析
+                pass
         except Exception as e:
+            # 仅 action/reflection 情况下可能走到这里
             action_parse_error = str(e)
 
-        # 3) 真正推进环境一步（TotEnv.step 接受 str|dict；这里传回原始输出）
+        # 3) 真正推进环境一步（TotEnv.step 会据相位消费 thought/执行 action/处理 reflection）
         obs, reward, done, info = env.step(action_raw)
         prompt_next_len = len(obs or "")
 
@@ -427,14 +443,16 @@ def run_env_once(
             "reward": float(reward),
             "next_state": next_state_full,
             "done": bool(done),
-            # 附带最小 info，便于训练时可选使用
             "info": {
                 "phase_before": phase_before,
                 "phase_after": info.get("phase", None),
-                "stage_before": stage_before,
+                "stage_before": prev_stage_idx,
                 "stage_after": cur_stage_idx,
                 "stage_reward": float(stage_reward),
                 "last_err_code": info.get("last_err_code"),
+                # ★ NEW: 记录 Thought 奖励镜像相关信息（来自 env.info）
+                "last_action_reward": info.get("last_action_reward", 0.0),
+                "mirrored_reward_for_last_thought": info.get("mirrored_reward_for_last_thought", 0.0),
             },
         })
 
@@ -454,14 +472,14 @@ def run_env_once(
             # ---- 方便对照的“下一步”提示长度（本步 step 后 env 返回的新 obs）----
             "prompt_next_len": prompt_next_len,
 
-            # ---- 模型输出（动作文本 & 解析）----
-            "action_text": action_text,
-            "action_json": action_json,
-            "action_parse_error": action_parse_error,
+            # ---- 模型输出（文本 & 解析）----
+            "action_text": action_text,                 # thought 时为 Thought 文本
+            "action_json": action_json if action_kind != "thought" else None,
+            "action_parse_error": action_parse_error if action_kind != "thought" else None,
             "reflection_summary": reflection_summary if action_kind == "reflection" else "",
 
             # ---- 奖励与阶段信息 ----
-            "stage_before": stage_before,
+            "stage_before": prev_stage_idx,
             "stage_after": cur_stage_idx,
             "stage_switched": bool(stage_switched),
             "stage_reward": float(stage_reward),
@@ -472,6 +490,10 @@ def run_env_once(
             "branch_idx": info.get("branch_idx"),
             "branches": info.get("branches"),
             "budget_current": info.get("budget_current"),
+            # ★ NEW: 显式标注“是否 Thought 步的奖励镜像”
+            "reward_mirrored": True if action_kind == "thought" else False,
+            "last_action_reward": info.get("last_action_reward", 0.0),
+            "mirrored_reward_for_last_thought": info.get("mirrored_reward_for_last_thought", 0.0),
         }
         steps.append(step_rec)
         total_reward += reward
@@ -481,7 +503,8 @@ def run_env_once(
             break
 
     env_answer = getattr(env.agent, "answer", "")
-    em = float(env._final_reward(env_answer))  # 与 eval_mode 对齐（exact/gpt4）
+    # 维持原行为：用 env._final_reward 计算分数（env 内部按 exact/gpt4 实现）
+    em = float(env._final_reward(env_answer))
     return {
         "answer": env_answer,
         "score": em,
@@ -524,11 +547,15 @@ def main():
     ap.add_argument("--stage-reward", type=float, default=0.0)
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--logdir", type=str, default=os.path.join(REPO_ROOT, "logs", "rl_env_eval"))
-    # Prompt 输出控制
     ap.add_argument("--prompt-max-chars", type=int, default=2000,
                     help="每步写入 steps.jsonl 的 prompt_in 最大字符数（默认 2000）。")
     ap.add_argument("--dump-prompts-full", action="store_true", help="写入完整的 prompt_in（可能非常大）。")
-    # （无需新增开关）PPO 轨迹与 pretty 文本总是生成
+
+    # ★ NEW: external_thought 开关（默认开启；提供关闭开关做回退）
+    ap.add_argument("--external-thought", dest="external_thought", action="store_true", help="把 Thought 相位也交给 policy（默认开启）")
+    ap.add_argument("--no-external-thought", dest="external_thought", action="store_false", help="回退为旧模式：环境内部生成 Thought")
+    ap.set_defaults(external_thought=True)
+
     args = ap.parse_args()
 
     set_global_seed(args.seed)
@@ -536,7 +563,11 @@ def main():
     datasets = discover_datasets(data_root) if args.dataset == "all" else [args.dataset]
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    summary_all = {"timestamp": ts, "datasets": {}, "args": {**vars(args), "api_key": "***redacted***"}}
+    summary_all = {
+        "timestamp": ts,
+        "datasets": {},
+        "args": {**vars(args), "api_key": "***redacted***"}
+    }
 
     # 统一构造 LLM（不改 TotEnv / GraphAgent）
     llm = build_llm(args)
@@ -553,9 +584,12 @@ def main():
             continue
 
         baseline_agent = build_baseline_agent(ds, ds_dir, llm, args.zero_shot, args.eval_mode, args.use_planner)
+
+        # ★ CHANGED: 把 external_thought 传入 TotEnv（其余参数保持不变）
         env = TotEnv(dataset_name=ds, path=ds_dir, llm=llm,
                      zero_shot=args.zero_shot, use_planner=args.use_planner,
-                     eval_mode=args.eval_mode, stage_reward=args.stage_reward)
+                     eval_mode=args.eval_mode, stage_reward=args.stage_reward,
+                     external_thought=args.external_thought)
 
         out_dir = os.path.join(args.logdir, ds, ts)
         ensure_dir(out_dir)
@@ -580,8 +614,6 @@ def main():
             gt = qa.get("answer", "")
 
             # ----- 基线 -----
-            # ★ 不要 deepcopy，会触发 OpenAI/httpx 客户端里的 RLock 序列化错误。
-            #   复用同一个对象 + run_baseline_once() 内部 _hard_reset() 达到“全新实例”的语义。
             base_agent = baseline_agent
             base_res = run_baseline_once(base_agent, q, gt, args.use_planner)
             base_ans, base_em = base_res["answer"], base_res["score"]
@@ -640,8 +672,17 @@ def main():
                     st = tr.get("state") or ""
                     fp.write(st + ("" if st.endswith("\n") else "\n"))
                     # 其它只写单行
+                    fp.write("ACTION_KIND: " + _one_line(inf.get("phase_before") or "") + "\n")
                     fp.write("ACTION: " + _one_line(tr.get("action") or "") + "\n")
                     fp.write("NEXT_STATE: " + _one_line(tr.get("next_state") or "") + "\n")
+                    # Thought 奖励镜像提示
+                    fp.write(
+                        "MIRROR: last_action_reward="
+                        + str(inf.get("last_action_reward", 0.0))
+                        + " mirrored_for_last_thought="
+                        + str(inf.get("mirrored_reward_for_last_thought", 0.0))
+                        + "\n"
+                    )
                     fp.write("-" * 80 + "\n")
 
             # 题级日志
@@ -655,7 +696,7 @@ def main():
                 "stage_reward_sum": float(ep_stage_reward),
                 "finished_env": env_res["finished"],
                 "stopped_env": env_res["stopped"],
-                # ★ NEW: 方便下游索引到 PPO 轨迹文件
+                # 方便下游索引到 PPO 轨迹文件
                 "ppo_traj_file": os.path.relpath(ppo_path, start=out_dir),
                 "ppo_traj_pretty": os.path.relpath(ppo_pretty_path, start=out_dir),
             }
@@ -682,6 +723,7 @@ def main():
                 "seed": args.seed, "n": args.n,
                 "llm_preset": args.llm_preset, "backend": args.backend,
                 "api_base": args.api_base, "model": args.model,
+                "external_thought": args.external_thought,    # ★ NEW: 记录开关
             }
         }
         summary_all["datasets"][ds] = summary
@@ -707,4 +749,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
