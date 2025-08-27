@@ -2,16 +2,14 @@
 """
 Faithful RL wrapper for ToT GraphAgent with exact behavior mirroring GraphAgent.run.
 
-【新增能力】
-- external_thought=True 时：Thought 也暴露给 policy。环境不再内部生成 Thought，
-  而是返回 GraphAgent 的 thought-phase prompt，让 policy 产出 Thought 文本；
-  环境随后仅做“拼接与调用”GraphAgent 现有接口推进（无新增算法逻辑）。
-- Thought 奖励镜像：上一轮 Action 步产生的总奖励（终局 + 阶段奖励）在下一轮 Thought 步原值返还，
-  从而实现“每个 Thought 获得其后 Action 的同款奖励”。终局时若没有下一 Thought 步，
-  该镜像值会放到 info['mirrored_reward_for_last_thought'] 供训练侧使用（不另行发放奖励）。
+【变更要点（无开关，固定“Action → 记到上一条 Thought”范式）】
+- 环境不再在“下一条 Thought”发放镜像奖励；Thought 步的即时 reward 恒为 0。
+- Action 步按原逻辑计算即时奖励（终局 EM/GPT-4 分 + 阶段奖励增量）；只将该值放入 info['last_action_reward']。
+- 奖励的“转记给上一条 Thought”由评测/训练脚本（eval_rl_env.py）完成；环境层不参与转记。
 
 【保持不变】
-- 反思（Reflection）、分支切换、阶段推进与预算管理，全部通过 GraphAgent 现有方法完成。
+- external_thought=True 时：Thought 也暴露给 policy；环境仅做“拼接与调用”GraphAgent 现有接口。
+- 反思（Reflection）、分支切换、阶段推进与预算管理，全部调用 GraphAgent 既有方法。
 - external_thought=False 时，行为与旧版保持一致：环境内部生成 Thought，再进入 Action。
 
 Observation:
@@ -24,8 +22,8 @@ Action:
   - phase == "reflection"  : policy 输出“反思两行 + 纠正 JSON”，解析仍经 GraphAgent 现有解析器
 
 Reward:
-  - action 步：与原来一致（终局 EM/GPT-4 分 + 本步 stage 奖励增量）
-  - thought 步：返还“上一轮 action 步的总奖励”作为镜像奖励（若上一轮不存在，则为 0）
+  - action 步：与原来一致（终局 EM/GPT-4 分 + 本步阶段奖励增量）
+  - thought 步：恒为 0（把 action 的奖励在训练侧转记到上一条 thought）
 """
 
 import os
@@ -59,7 +57,7 @@ except Exception:
 class TotEnv:
     """
     完全复刻 GraphAgent.run 的强化学习环境封装（最小侵入、无硬编码路径）。
-    仅在 external_thought=True 时把 Thought 外露给 policy；其它逻辑仍严格调用 GraphAgent 现有方法。
+    external_thought=True 时把 Thought 外露给 policy；其它逻辑仍严格调用 GraphAgent 现有方法。
 
     - reset():
         _hard_reset -> Planner(可选) -> StageDetector -> start_stage
@@ -69,7 +67,11 @@ class TotEnv:
         若 phase="thought": 视 action 为“Thought 文本”，做重复检测/必要时进入反思；成功则转入 Action-phase prompt
         若 phase="action": 解析 JSON -> _exec_single -> 反思/分支/阶段推进 -> 返回下一个 prompt（取决于 external_thought）
         若 phase="reflection": 解析两行反思 + JSON -> _exec_single -> 如未终局按 external_thought 返回下一 prompt
-    - 奖励：与原逻辑等价；额外实现“Thought 奖励镜像”为下一 Thought 步返还上一 Action 步奖励（不改动 GraphAgent）。
+
+    【奖励策略】（固定，无开关）
+      • Thought 步：reward 恒为 0。
+      • Action / Reflection 步：按原逻辑计算即时奖励并返回；此外把该值放到 info['last_action_reward']。
+      • 把 Action 奖励转记到“上一条 Thought”的工作由上层训练脚本完成（见 eval_rl_env.py）。
     """
 
     def __init__(
@@ -85,7 +87,7 @@ class TotEnv:
         stage_reward: float = 0.0,
         qa_override: Optional[List[Dict[str, str]]] = None,
         external_reflection: bool = True,
-        external_thought: bool = True,  # ★ 新增：默认对外暴露 Thought
+        external_thought: bool = True,  # 默认对外暴露 Thought
     ):
         # 路径与数据集
         self.dataset_name = dataset_name
@@ -173,9 +175,8 @@ class TotEnv:
         # 错误码一次性抛出
         self._transient_err_code = None
 
-        # Thought 奖励镜像缓冲（把“上一轮 action 奖励”在下一轮 thought 原值返还）
-        self._mirror_reward_buffer: float = 0.0
-        self._last_action_reward_for_info: float = 0.0  # 方便 info 里查看
+        # 仅保留“最近一次 action 的总奖励”（方便 info 查看）
+        self._last_action_reward_for_info: float = 0.0
 
         # 复用 GraphAgent 模块内 _norm
         self._norm = GA_NORM
@@ -205,7 +206,6 @@ class TotEnv:
         self.phase = "thought" if self.external_thought else "action"
         self._ref_ctx = None
         self._ref_attempt = 0
-        self._mirror_reward_buffer = 0.0
         self._last_action_reward_for_info = 0.0
 
         # 硬重置 + 注入 Q/GT
@@ -346,12 +346,9 @@ class TotEnv:
 
         # ====== ① Thought 相位：把 policy 的文本当作 Thought（不做任何新逻辑，只复用现有的去重/反思流程） ======
         if self.external_thought and self.phase == "thought":
-            # 先返还上一轮 action 的镜像奖励（若有）
-            total_reward = float(self._mirror_reward_buffer or 0.0)
-            self._mirror_reward_buffer = 0.0
-
+            # 无镜像：Thought 步奖励恒为 0
+            total_reward = 0.0
             obs, done, _ = self._consume_external_thought(str(action_or_text))
-            # Thought 步本身不触发阶段推进，因此不追加 stage 奖励；若进入反思，预算/阶段变化会在后续步骤里体现
             return ("" if done else obs), total_reward, done, self._info()
 
         # ====== ② 反思相位（外部化） ======
@@ -379,8 +376,8 @@ class TotEnv:
                     attach_to=ctx.get("attach_to"),
                 )
                 total_reward = float(inner_r or 0.0)
-                # 反思步可能导致 recover/自动切 stage，这里追加阶段奖励
                 total_reward += self._stage_reward_delta(prev_stage_idx)
+                self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
 
             # b) 执行纠正 JSON（完全复用 _exec_single）
@@ -390,7 +387,6 @@ class TotEnv:
 
             stage = agent.stage_mgr.stack[-1]
             json_line = self._extract_json_block(raw_json_text) or json.dumps(new_a, ensure_ascii=False)
-            # 仅拼接 delta —— 不引入新逻辑
             child_delta = f"[Reflection] {str(raw_json_text).splitlines()[0][:200]}\nAction: {json_line}\nObservation: {ob2}"
             child = SearchNode(
                 new_state,
@@ -415,10 +411,7 @@ class TotEnv:
                 agent.score = self._final_reward(agent.answer)
                 self._sync_finish_backbone(child)
                 total_reward = agent.score
-                # 反思步导致的阶段切换也计入本步
                 total_reward += self._stage_reward_delta(prev_stage_idx)
-                # 若 external_thought=True，这份奖励本应镜像给“上一个 thought”，但 episode 结束了：
-                # 我们不改变奖励流，仅在 info 里告知。
                 self._last_action_reward_for_info = total_reward
                 return "", total_reward, True, self._info()
 
@@ -432,12 +425,14 @@ class TotEnv:
                 )
                 total_reward = float(inner_r or 0.0)
                 total_reward += self._stage_reward_delta(prev_stage_idx)
+                self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
 
             # e) 修正成功未终局 ⇒ 切回 thought 或继续内部 thought（取决于 external_thought）
             obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
             total_reward = float(inner_r or 0.0)
             total_reward += self._stage_reward_delta(prev_stage_idx)
+            self._last_action_reward_for_info = total_reward
             return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
         # ====== ③ Action 相位 ======
@@ -473,8 +468,6 @@ class TotEnv:
                 )
                 total_reward += float(inner_r or 0.0)
                 total_reward += self._stage_reward_delta(prev_stage_idx)
-                # Action 步的奖励会被镜像给下一轮 Thought
-                self._mirror_reward_buffer = total_reward
                 self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
             else:
@@ -495,16 +488,12 @@ class TotEnv:
                         self._sync_finish_backbone(ref)
                         total_reward += agent.score
                         total_reward += self._stage_reward_delta(prev_stage_idx)
-                        # 镜像缓存
-                        self._mirror_reward_buffer = total_reward
                         self._last_action_reward_for_info = total_reward
                         return "", total_reward, True, self._info()
                     # 未终局：进入下一轮 thought 或内部 thought
                     obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
                     total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
-                    # 镜像缓存
-                    self._mirror_reward_buffer = total_reward
                     self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
                 else:
@@ -512,14 +501,12 @@ class TotEnv:
                     if not nxt:
                         agent.stopped = True
                         total_reward += self._stage_reward_delta(prev_stage_idx)
-                        self._mirror_reward_buffer = total_reward
                         self._last_action_reward_for_info = total_reward
                         return "Observation: parse error could not be resolved. (Terminated)", total_reward, True, self._info()
                     self.current_node = nxt
                     obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
                     total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
-                    self._mirror_reward_buffer = total_reward
                     self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
@@ -557,8 +544,6 @@ class TotEnv:
             self._sync_finish_backbone(child)
             total_reward += agent.score
             total_reward += self._stage_reward_delta(prev_stage_idx)
-            # 这份奖励镜像给“下一轮 Thought”，但 episode 已终止：只写 info，不另行返还
-            self._mirror_reward_buffer = total_reward
             self._last_action_reward_for_info = total_reward
             return "", total_reward, True, self._info()
 
@@ -573,7 +558,6 @@ class TotEnv:
                 )
                 total_reward += float(inner_r or 0.0)
                 total_reward += self._stage_reward_delta(prev_stage_idx)
-                self._mirror_reward_buffer = total_reward
                 self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
             else:
@@ -594,13 +578,11 @@ class TotEnv:
                         self._sync_finish_backbone(ref)
                         total_reward += agent.score
                         total_reward += self._stage_reward_delta(prev_stage_idx)
-                        self._mirror_reward_buffer = total_reward
                         self._last_action_reward_for_info = total_reward
                         return "", total_reward, True, self._info()
                     obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
                     total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
-                    self._mirror_reward_buffer = total_reward
                     self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
                 else:
@@ -615,14 +597,12 @@ class TotEnv:
                     if not nxt:
                         agent.stopped = True
                         total_reward += self._stage_reward_delta(prev_stage_idx)
-                        self._mirror_reward_buffer = total_reward
                         self._last_action_reward_for_info = total_reward
                         return "Observation: All search branches failed. (Terminated)", total_reward, True, self._info()
                     self.current_node = nxt
                     obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
                     total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
-                    self._mirror_reward_buffer = total_reward
                     self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
@@ -633,7 +613,6 @@ class TotEnv:
             if not nxt:
                 agent.stopped = True
                 total_reward += self._stage_reward_delta(prev_stage_idx)
-                self._mirror_reward_buffer = total_reward
                 self._last_action_reward_for_info = total_reward
                 return "Observation: Stage budget exhausted, no solution found.", total_reward, True, self._info()
             self.current_node = nxt
@@ -642,8 +621,6 @@ class TotEnv:
         obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
         total_reward += float(inner_r or 0.0)
         total_reward += self._stage_reward_delta(prev_stage_idx)
-        # 把本轮 action 的总奖励缓存，下一轮 Thought 原值返还
-        self._mirror_reward_buffer = total_reward
         self._last_action_reward_for_info = total_reward
         return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
@@ -698,8 +675,8 @@ class TotEnv:
                     err_obs,
                     attach_to=failed,
                 )
-                # 进入反思：仍然返回反思提示（不做额外奖励）
-                return ("" if done_ref else obs_ref), done_ref, float(inner_r or 0.0)
+                # Thought 步奖励恒为 0
+                return ("" if done_ref else obs_ref), done_ref, 0.0
             else:
                 ref = self.agent._reflection_and_retry(
                     self.current_node,
@@ -716,10 +693,7 @@ class TotEnv:
                         self.agent.best_path = ref.scratchpad
                         self.agent.score = self._final_reward(self.agent.answer)
                         self._sync_finish_backbone(ref)
-                        # 终局：返回空 prompt + 最终奖励（上层会再加本步 stage 奖励）
                         return "", True, self.agent.score
-                    # 未终局：进入下一轮
-                    # external_thought 模式下，此处应返回“下一 Thought 提示”
                     self.phase = "thought"
                     prompt = self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state)
                     return prompt, False, 0.0
@@ -750,13 +724,12 @@ class TotEnv:
             prompt = self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state)
             return prompt, False, 0.0
         else:
-            # 旧逻辑：调用 _next_action_prompt_after_internal_thought（环境内部生成 Thought）
             return self._next_action_prompt_after_internal_thought()
 
     def _next_action_prompt_after_internal_thought(self) -> Tuple[str, bool, float]:
         """
         （兼容旧逻辑）内部生成 Thought，随后返回下个 Action prompt。
-        若内部『反思』直接终局，done=True，并返回最终奖励（上层会再加 stage 奖励）。
+        若内部『反思』直接终局，done=True，并返回最终奖励（上层会再加阶段奖励）。
         """
         t = self.agent._call_llm(
             self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
@@ -854,7 +827,7 @@ class TotEnv:
         return mod
 
     def _stage_reward_delta(self, prev_idx: Optional[int]) -> float:
-        """对比本 step 开始与结束的 stage idx，若变化则给一次 stage 奖励。覆盖 _swap_branch 自动换阶段与 recover 场景。"""
+        """对比本 step 开始与结束的 stage idx，若变化则给一次阶段奖励。覆盖 _swap_branch 自动换阶段与 recover 场景。"""
         if self.stage_reward <= 0:
             return 0.0
         cur_idx = self._cur_stage_idx()
@@ -878,8 +851,8 @@ class TotEnv:
         info["phase"] = getattr(self, "phase", "action")
         info["reflection_attempt"] = int(getattr(self, "_ref_attempt", 0))
         info["last_action_reward"] = float(getattr(self, "_last_action_reward_for_info", 0.0))
-        # 若 episode 终局时仍有一份“待镜像”的奖励，这里明示出来（不重复发放）
-        info["mirrored_reward_for_last_thought"] = float(self._mirror_reward_buffer or 0.0)
+        # 为兼容旧日志字段，保持存在但恒为 0.0
+        info["mirrored_reward_for_last_thought"] = 0.0
 
         if sm and sm.stack:
             st = sm.stack[-1]
@@ -960,3 +933,4 @@ class TotEnv:
             st.static_backbone = self.agent.stage_mgr._trim_to_token_limit(st.static_backbone, lim_tok)
         except Exception:
             pass
+
