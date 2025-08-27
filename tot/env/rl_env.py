@@ -2,15 +2,30 @@
 """
 Faithful RL wrapper for ToT GraphAgent with exact behavior mirroring GraphAgent.run.
 
-Fixes:
-- Use GraphAgent._norm for duplicate Thought detection (no local _norm drift).
-- _next_action_prompt_after_internal_thought returns (obs, done, extra_reward) to bubble up reflection-finish.
-- Stage reward is computed against prev→cur stage index after ANY internal ops (incl. _swap_branch auto switch).
-- Implemented _info() to avoid runtime errors and provide useful diagnostics.
+【新增能力】
+- external_thought=True 时：Thought 也暴露给 policy。环境不再内部生成 Thought，
+  而是返回 GraphAgent 的 thought-phase prompt，让 policy 产出 Thought 文本；
+  环境随后仅做“拼接与调用”GraphAgent 现有接口推进（无新增算法逻辑）。
+- Thought 奖励镜像：上一轮 Action 步产生的总奖励（终局 + 阶段奖励）在下一轮 Thought 步原值返还，
+  从而实现“每个 Thought 获得其后 Action 的同款奖励”。终局时若没有下一 Thought 步，
+  该镜像值会放到 info['mirrored_reward_for_last_thought'] 供训练侧使用（不另行发放奖励）。
 
-Observation = Action-phase prompt (string).
-Action      = JSON string (policy output).
-Reward      = final EM (or GPT-4 score) + optional stage_reward on stage changes within this step.
+【保持不变】
+- 反思（Reflection）、分支切换、阶段推进与预算管理，全部通过 GraphAgent 现有方法完成。
+- external_thought=False 时，行为与旧版保持一致：环境内部生成 Thought，再进入 Action。
+
+Observation:
+  - external_thought=True : Thought-phase prompt（要求 policy 输出一行 Thought 文本）
+  - external_thought=False: Action-phase prompt（要求 policy 输出一个 JSON）
+
+Action:
+  - phase == "thought"     : policy 输出 Thought 文本（字符串）
+  - phase == "action"      : policy 输出 JSON（字符串或 dict，经 GraphAgent._parse_action 解析）
+  - phase == "reflection"  : policy 输出“反思两行 + 纠正 JSON”，解析仍经 GraphAgent 现有解析器
+
+Reward:
+  - action 步：与原来一致（终局 EM/GPT-4 分 + 本步 stage 奖励增量）
+  - thought 步：返还“上一轮 action 步的总奖励”作为镜像奖励（若上一轮不存在，则为 0）
 """
 
 import os
@@ -44,10 +59,17 @@ except Exception:
 class TotEnv:
     """
     完全复刻 GraphAgent.run 的强化学习环境封装（最小侵入、无硬编码路径）。
+    仅在 external_thought=True 时把 Thought 外露给 policy；其它逻辑仍严格调用 GraphAgent 现有方法。
 
-    - reset(): _hard_reset -> Planner(可选) -> StageDetector -> start_stage -> 生成 Thought -> 返回 Action prompt
-    - step(action_json): 解析 -> _exec_single -> 反思/分支/阶段推进 -> 生成下一步 Thought -> 返回下一个 Action prompt
-    - 所有去重/错误码/阶段与分支/反思逻辑均调用 GraphAgent 现有方法。
+    - reset():
+        _hard_reset -> Planner(可选) -> StageDetector -> start_stage
+        若 external_thought=True: 返回 Thought-phase prompt
+        否则：内部生成 Thought -> 返回 Action-phase prompt
+    - step(action):
+        若 phase="thought": 视 action 为“Thought 文本”，做重复检测/必要时进入反思；成功则转入 Action-phase prompt
+        若 phase="action": 解析 JSON -> _exec_single -> 反思/分支/阶段推进 -> 返回下一个 prompt（取决于 external_thought）
+        若 phase="reflection": 解析两行反思 + JSON -> _exec_single -> 如未终局按 external_thought 返回下一 prompt
+    - 奖励：与原逻辑等价；额外实现“Thought 奖励镜像”为下一 Thought 步返还上一 Action 步奖励（不改动 GraphAgent）。
     """
 
     def __init__(
@@ -63,6 +85,7 @@ class TotEnv:
         stage_reward: float = 0.0,
         qa_override: Optional[List[Dict[str, str]]] = None,
         external_reflection: bool = True,
+        external_thought: bool = True,  # ★ 新增：默认对外暴露 Thought
     ):
         # 路径与数据集
         self.dataset_name = dataset_name
@@ -71,7 +94,7 @@ class TotEnv:
             path = os.path.join(base_dir, "data", dataset_name)
         self.data_path = path
 
-        # LLM：优先外部 llm；否则用 llm_factory（例如 llama 3.1 预设）
+        # LLM：优先外部 llm；否则用 llm_factory
         if llm is None:
             if llm_config is None:
                 llm_config = {}
@@ -91,17 +114,10 @@ class TotEnv:
             setattr(args, "path", self.data_path or "")
         setattr(args, "eval_mode", eval_mode)
 
-        # 构造 GraphAgent（内部加载 graph.json / 初始化 StageManager 等）
+        # 构造 GraphAgent
         self.agent = GraphAgent(llm, args, prompt_tmpl)
         if not hasattr(self.agent, "args"):
-            setattr(self.agent, "args", args)  # 防止后面取 agent.args.* 报错
-
-        # ★ 兼容：有些 GraphAgent 不会 self.args=args，这里补上一份，避免 env.reset 访问报错
-        if not hasattr(self.agent, "args"):
-            try:
-                setattr(self.agent, "args", args)
-            except Exception:
-                pass
+            setattr(self.agent, "args", args)
 
         # 检索器（若未注入且 index 存在）
         if IndexRetriever is not None and getattr(self.agent, "retriever", None) is None and self.data_path:
@@ -147,15 +163,21 @@ class TotEnv:
         self.cur_question: str = ""
         self.cur_answer: str = ""
 
-        # 反思外部化（最小状态）
+        # 相位控制
         self.external_reflection = bool(external_reflection)
-        self.phase = "action"       # "action" | "reflection"
-        self._ref_ctx = None        # {"node", "fail_action", "fail_obs"}
+        self.external_thought = bool(external_thought)
+        self.phase = "action"       # "thought" | "action" | "reflection" （reset 时会重置）
+        self._ref_ctx = None        # {"node", "fail_action", "fail_obs", "attach_to"}
         self._ref_attempt = 0
-        # 本步一次性错误码（训练侧 shaping 用），_info() 读后即清空
+
+        # 错误码一次性抛出
         self._transient_err_code = None
 
-        # 用 GraphAgent 模块内的 _norm，避免重复判定漂移
+        # Thought 奖励镜像缓冲（把“上一轮 action 奖励”在下一轮 thought 原值返还）
+        self._mirror_reward_buffer: float = 0.0
+        self._last_action_reward_for_info: float = 0.0  # 方便 info 里查看
+
+        # 复用 GraphAgent 模块内 _norm
         self._norm = GA_NORM
 
     # ---------------- 外部接口 ----------------
@@ -166,7 +188,7 @@ class TotEnv:
         answer: Optional[str] = None,
         sample: str = "random",
     ) -> Tuple[str, float, bool, Dict[str, Any]]:
-        """开启新 episode，返回 (Action prompt, 0.0, False, info)。"""
+        """开启新 episode。根据 external_thought 返回 thought 或 action 阶段的首个 prompt。"""
         # 采样题目
         if question is None or answer is None:
             if not self.dataset:
@@ -179,19 +201,21 @@ class TotEnv:
 
         self.cur_question, self.cur_answer = question, answer
 
-        # 重置反思相位（防止跨 episode 残留）
-        self.phase = "action"
+        # 清理跨 episode 状态
+        self.phase = "thought" if self.external_thought else "action"
         self._ref_ctx = None
         self._ref_attempt = 0
+        self._mirror_reward_buffer = 0.0
+        self._last_action_reward_for_info = 0.0
 
-        # 硬重置，写入 Q/GroundTruth（对齐 GraphAgent.run）
+        # 硬重置 + 注入 Q/GT
         self.agent._hard_reset()
         self.agent.question = question
         self.agent.key = answer
         if hasattr(self.agent, "_planner_injected"):
             delattr(self.agent, "_planner_injected")
 
-        # Planner（可选；与 run.py 一致）
+        # Planner（可选）
         plan_steps = []
         if self.use_planner:
             graph_cfg = self._load_graph_cfg(self.data_path)
@@ -203,7 +227,6 @@ class TotEnv:
                     "YES" if (graph_cfg and getattr(graph_cfg, "KEYWORD_FEWSHOTS", None)) else "NO",
                 ),
             )
-            # 安全取值：先看 agent.args，没有就用默认
             aargs = getattr(self.agent, "args", None)
             _max_combo = getattr(aargs, "max_combo", 2048)
             _max_hops = getattr(aargs, "max_hops", 8)
@@ -225,8 +248,7 @@ class TotEnv:
                     qid=str(getattr(self.agent, "_qid", "env")),
                     question=question,
                     bundle=bundle,
-                    extra={"max_combo": _max_combo,
-                           "max_hops": _max_hops},
+                    extra={"max_combo": _max_combo, "max_hops": _max_hops},
                 )
                 setattr(self.agent, "_planner_injected", True)
 
@@ -244,14 +266,19 @@ class TotEnv:
         self.agent.stage_mgr.start_stage(root, milestone=first_ms)
         self.current_node = root
 
-        # 生成首个 Thought（与 GraphAgent.run 一致）
+        # === external_thought 模式：直接返回 Thought 提示 ===
+        if self.external_thought:
+            obs = self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state)
+            return obs, 0.0, False, self._info()
+
+        # === 旧模式：环境内部先生成一个 Thought，再返回 Action 提示（保持与旧逻辑一致） ===
         thought = self.agent._call_llm(
             self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
             phase="thought",
         )
         t_norm = self._norm(thought)
         if t_norm in self.agent.executed_thoughts:
-            # 起手极少见：重复 Thought -> 标错并反思
+            # 起手重复 Thought -> 标错并反思（完全复用 GraphAgent 的错误与反思逻辑）
             self.current_node.state["last_err_code"] = "duplicate_thought"
             err_obs = self._safe_error("duplicate_thought")
             failed = SearchNode(
@@ -283,14 +310,12 @@ class TotEnv:
                 if ref:
                     self._swap_to(ref)
                     if getattr(ref, "finished", False):
-                        # 与 GraphAgent.run 对齐：写回 agent.* 并做终局骨干同步
                         self.agent.finished = True
                         self.agent.answer = getattr(ref, "answer", "")
                         self.agent.best_path = ref.scratchpad
                         self.agent.score = self._final_reward(self.agent.answer)
                         self._sync_finish_backbone(ref)
                         r_final = self.agent.score
-                        # 启动阶段的变化也给中间奖励（如果开启）
                         r_final += self._stage_reward_delta(None)
                         return "Final answer: " + (self.agent.answer or ""), r_final, True, self._info()
                     # 否则继续 Thought
@@ -301,54 +326,45 @@ class TotEnv:
                 else:
                     return "No valid thought. Terminated.", 0.0, True, self._info()
 
-        # 记录 thought
         self.agent.executed_thoughts.add(self._norm(thought))
         if self.agent.stage_mgr.stack:
             self.agent.stage_mgr.stack[-1].executed_thoughts.add(self._norm(thought))
         self.last_thought = str(thought)
 
-        # 首个 Action prompt
         obs = self.agent._prompt(self.current_node.scratchpad + f"\nThought: {self.last_thought}",
                                  "action",
                                  self.current_node.state)
         return obs, 0.0, False, self._info()
 
-    def step(self, action_json: Union[str, Dict[str, Any]]) -> Tuple[str, float, bool, Dict[str, Any]]:
-        """执行一轮：解析-执行-反思-阶段/分支推进-生成 Thought-返回下个 Action prompt。"""
+    def step(self, action_or_text: Union[str, Dict[str, Any]]) -> Tuple[str, float, bool, Dict[str, Any]]:
+        """执行一轮：解析/执行/反思/阶段推进，并按 external_thought 决定下一个 prompt 类型。"""
         assert self.current_node is not None, "请先调用 reset()。"
         agent = self.agent
-        total_reward = 0.0
-        done = False
-        prev_stage_idx = self._cur_stage_idx()  # 用于本 step 内阶段切换奖励
 
-        # ===== 外部反思阶段 =====
+        # 计算阶段奖励的“前态”
+        prev_stage_idx = self._cur_stage_idx()
+
+        # ====== ① Thought 相位：把 policy 的文本当作 Thought（不做任何新逻辑，只复用现有的去重/反思流程） ======
+        if self.external_thought and self.phase == "thought":
+            # 先返还上一轮 action 的镜像奖励（若有）
+            total_reward = float(self._mirror_reward_buffer or 0.0)
+            self._mirror_reward_buffer = 0.0
+
+            obs, done, _ = self._consume_external_thought(str(action_or_text))
+            # Thought 步本身不触发阶段推进，因此不追加 stage 奖励；若进入反思，预算/阶段变化会在后续步骤里体现
+            return ("" if done else obs), total_reward, done, self._info()
+
+        # ====== ② 反思相位（外部化） ======
         if self.external_reflection and self.phase == "reflection":
             ctx = self._ref_ctx or {}
             node = ctx.get("node", self.current_node)
             parent_ref = ctx.get("attach_to") or node
-            # 1) 从 policy 的回复里拿到 JSON（两行/只 JSON 都可）
-            reason_line = ""
-            summary = ""
-            raw_json_text = None
-            if isinstance(action_json, str):
-                lines = [l for l in action_json.splitlines() if l.strip()]
-                reason_line = next((l for l in lines if l.lower().startswith("reason")), "")
 
-                def _pick_summary(ls):
-                    for l in ls:
-                        s = l.strip()
-                        # 跳过纯 JSON 或 Action/JSON 前缀
-                        if not s or s[0] == "{" or s.lower().startswith(("action:", "json:")):
-                            continue
-                        return s
-                    return ""
-
-                summary = (reason_line or _pick_summary(lines)).strip()[:200]
-                # 交给 GraphAgent._parse_action 做“平衡括号+容错”
-                raw_json_text = action_json
+            # a) 从 policy 的回复里拿 JSON（两行/只 JSON 都可），交给原解析器
+            if isinstance(action_or_text, dict):
+                raw_json_text = json.dumps(action_or_text, ensure_ascii=False)
             else:
-                raw_json_text = json.dumps(action_json, ensure_ascii=False)
-            # 2) 用原始解析器（它内部也会容错提取 JSON）
+                raw_json_text = str(action_or_text)
             try:
                 new_a = agent._parse_action(raw_json_text)
             except Exception:
@@ -362,19 +378,20 @@ class TotEnv:
                     err_obs,
                     attach_to=ctx.get("attach_to"),
                 )
-                total_reward += inner_r
+                total_reward = float(inner_r or 0.0)
+                # 反思步可能导致 recover/自动切 stage，这里追加阶段奖励
                 total_reward += self._stage_reward_delta(prev_stage_idx)
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
 
-            # 3) 执行反思给出的 JSON（完全复用 _exec_single）
+            # b) 执行纠正 JSON（完全复用 _exec_single）
             new_state = copy.deepcopy(node.state)
             ob2, dn2, an2, _, progress, _ = agent._exec_single(new_a, new_state)
             agent._log("observation", str(ob2))
 
-            # 4) 构建带 [Reflection] 标记的子节点（字段与原实现一致）
             stage = agent.stage_mgr.stack[-1]
-            json_line = TotEnv._extract_json_block(raw_json_text) or json.dumps(new_a, ensure_ascii=False)
-            child_delta = f"[Reflection] {summary}\nAction: {json_line}\nObservation: {ob2}"
+            json_line = self._extract_json_block(raw_json_text) or json.dumps(new_a, ensure_ascii=False)
+            # 仅拼接 delta —— 不引入新逻辑
+            child_delta = f"[Reflection] {str(raw_json_text).splitlines()[0][:200]}\nAction: {json_line}\nObservation: {ob2}"
             child = SearchNode(
                 new_state,
                 child_delta,
@@ -390,46 +407,47 @@ class TotEnv:
             if not child.failed:
                 self._swap_to(child)
 
-            # 5) 终局：与原逻辑完全一致
+            # c) 终局
             if dn2:
-                self.agent.finished = True
-                self.agent.answer = an2 or ""
-                self.agent.best_path = child.scratchpad
-                self.agent.score = self._final_reward(self.agent.answer)
+                agent.finished = True
+                agent.answer = an2 or ""
+                agent.best_path = child.scratchpad
+                agent.score = self._final_reward(agent.answer)
                 self._sync_finish_backbone(child)
-                total_reward += self.agent.score
-                # 仅出于信息一致性：终局也显式回到 action 相位
-                self.phase = "action"
-                self._ref_ctx = None
+                total_reward = agent.score
+                # 反思步导致的阶段切换也计入本步
                 total_reward += self._stage_reward_delta(prev_stage_idx)
+                # 若 external_thought=True，这份奖励本应镜像给“上一个 thought”，但 episode 结束了：
+                # 我们不改变奖励流，仅在 info 里告知。
+                self._last_action_reward_for_info = total_reward
                 return "", total_reward, True, self._info()
 
-            # 6) 仍失败 ⇒ 继续给下一轮反思提示（预算继续在 _enter_reflection 里扣）
+            # d) 未终局：可能继续反思或进入下一轮
             if child.failed:
-                # 把错误码上浮到父节点，并作为一次性错误码抛出
                 if new_state.get("last_err_code"):
                     node.state["last_err_code"] = new_state.get("last_err_code")
                     self._transient_err_code = new_state.get("last_err_code")
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     node, new_a, ob2, attach_to=child
                 )
-                total_reward += inner_r
+                total_reward = float(inner_r or 0.0)
                 total_reward += self._stage_reward_delta(prev_stage_idx)
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
 
-            # 7) 反思修正成功但未终局 ⇒ 退出反思态，按原逻辑生成新 Thought 与下一步 Action prompt
-            self.phase = "action"; self._ref_ctx = None
-            obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
-            total_reward += inner_r
+            # e) 修正成功未终局 ⇒ 切回 thought 或继续内部 thought（取决于 external_thought）
+            obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
+            total_reward = float(inner_r or 0.0)
             total_reward += self._stage_reward_delta(prev_stage_idx)
             return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
-        # 1) 解析 JSON（或直接使用 dict）
+        # ====== ③ Action 相位 ======
+        total_reward = 0.0
+        # 解析 action JSON（或直接使用 dict），调用 GraphAgent 现有解析器
         try:
-            if isinstance(action_json, dict):
-                action_obj = action_json
+            if isinstance(action_or_text, dict):
+                action_obj = action_or_text
             else:
-                action_obj = agent._parse_action(action_json)
+                action_obj = agent._parse_action(action_or_text)
         except Exception as e:
             err_obs = "parse error: Could not parse your JSON."
             self.current_node.state["last_err_code"] = "parse"
@@ -437,7 +455,7 @@ class TotEnv:
             failed = SearchNode(
                 copy.deepcopy(self.current_node.state),
                 delta=(
-                    f"Thought: {self.last_thought}\nAction: {action_json}\nObservation: {err_obs}"
+                    f"Thought: {self.last_thought}\nAction: {action_or_text}\nObservation: {err_obs}"
                 ),
                 depth=self.current_node.depth + 1,
                 parent=self.current_node,
@@ -449,17 +467,20 @@ class TotEnv:
             if self.external_reflection:
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     self.current_node,
-                    {"_raw_aline": action_json, "_error": str(e)},
+                    {"_raw_aline": action_or_text, "_error": str(e)},
                     err_obs,
                     attach_to=failed,
                 )
-                total_reward += inner_r
+                total_reward += float(inner_r or 0.0)
                 total_reward += self._stage_reward_delta(prev_stage_idx)
+                # Action 步的奖励会被镜像给下一轮 Thought
+                self._mirror_reward_buffer = total_reward
+                self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
             else:
                 ref = agent._reflection_and_retry(
                     self.current_node,
-                    {"_raw_aline": action_json, "_error": str(e)},
+                    {"_raw_aline": action_or_text, "_error": str(e)},
                     err_obs,
                     max_ref=getattr(agent, "max_steps", 8),
                     failed_child=failed,
@@ -467,34 +488,42 @@ class TotEnv:
                 if ref:
                     self._swap_to(ref)
                     if getattr(ref, "finished", False):
-                        # ★ 终局对齐：写回 & Backbone 同步
-                        self.agent.finished = True
-                        self.agent.answer = getattr(ref, "answer", "")
-                        self.agent.best_path = ref.scratchpad
-                        self.agent.score = self._final_reward(self.agent.answer)
+                        agent.finished = True
+                        agent.answer = getattr(ref, "answer", "")
+                        agent.best_path = ref.scratchpad
+                        agent.score = self._final_reward(agent.answer)
                         self._sync_finish_backbone(ref)
-                        total_reward += self.agent.score
+                        total_reward += agent.score
                         total_reward += self._stage_reward_delta(prev_stage_idx)
+                        # 镜像缓存
+                        self._mirror_reward_buffer = total_reward
+                        self._last_action_reward_for_info = total_reward
                         return "", total_reward, True, self._info()
-                    # 反思成功但未终局：内部先 Thought → 返回下个 Action prompt
-                    obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
-                    total_reward += inner_r
+                    # 未终局：进入下一轮 thought 或内部 thought
+                    obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
+                    total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
+                    # 镜像缓存
+                    self._mirror_reward_buffer = total_reward
+                    self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
                 else:
-                    # recover 尝试
                     nxt = agent.stage_mgr.recover()
                     if not nxt:
                         agent.stopped = True
                         total_reward += self._stage_reward_delta(prev_stage_idx)
+                        self._mirror_reward_buffer = total_reward
+                        self._last_action_reward_for_info = total_reward
                         return "Observation: parse error could not be resolved. (Terminated)", total_reward, True, self._info()
                     self.current_node = nxt
-                    obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
-                    total_reward += inner_r
+                    obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
+                    total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
+                    self._mirror_reward_buffer = total_reward
+                    self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
-        # 2) 执行动作
+        # 执行动作（完全复用 _exec_single）
         new_state = copy.deepcopy(self.current_node.state)
         ob_text, done_flag, ans, _, progress, _ = agent._exec_single(action_obj, new_state)
         agent._log("observation", str(ob_text))
@@ -519,19 +548,21 @@ class TotEnv:
         if not child.failed:
             self._swap_to(child)
 
-        # 3) 终局
+        # 终局
         if done_flag:
-            # ★ 终局对齐：写回 & Backbone 同步
-            self.agent.finished = True
-            self.agent.answer = ans or ""
-            self.agent.best_path = child.scratchpad
-            self.agent.score = self._final_reward(self.agent.answer)
+            agent.finished = True
+            agent.answer = ans or ""
+            agent.best_path = child.scratchpad
+            agent.score = self._final_reward(agent.answer)
             self._sync_finish_backbone(child)
-            total_reward += self.agent.score
+            total_reward += agent.score
             total_reward += self._stage_reward_delta(prev_stage_idx)
+            # 这份奖励镜像给“下一轮 Thought”，但 episode 已终止：只写 info，不另行返还
+            self._mirror_reward_buffer = total_reward
+            self._last_action_reward_for_info = total_reward
             return "", total_reward, True, self._info()
 
-        # 4) 执行报错 → 反思修复
+        # 执行报错 → 反思修复
         if child.failed:
             if new_state.get("last_err_code"):
                 self.current_node.state["last_err_code"] = new_state.get("last_err_code")
@@ -540,8 +571,10 @@ class TotEnv:
                 obs_ref, done_ref, inner_r = self._enter_reflection(
                     self.current_node, action_obj, ob_text, attach_to=child
                 )
-                total_reward += inner_r
+                total_reward += float(inner_r or 0.0)
                 total_reward += self._stage_reward_delta(prev_stage_idx)
+                self._mirror_reward_buffer = total_reward
+                self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
             else:
                 ref = agent._reflection_and_retry(
@@ -554,18 +587,21 @@ class TotEnv:
                 if ref:
                     self._swap_to(ref)
                     if getattr(ref, "finished", False):
-                        # ★ 终局对齐：写回 & Backbone 同步
-                        self.agent.finished = True
-                        self.agent.answer = getattr(ref, "answer", "")
-                        self.agent.best_path = ref.scratchpad
-                        self.agent.score = self._final_reward(self.agent.answer)
+                        agent.finished = True
+                        agent.answer = getattr(ref, "answer", "")
+                        agent.best_path = ref.scratchpad
+                        agent.score = self._final_reward(agent.answer)
                         self._sync_finish_backbone(ref)
-                        total_reward += self.agent.score
+                        total_reward += agent.score
                         total_reward += self._stage_reward_delta(prev_stage_idx)
+                        self._mirror_reward_buffer = total_reward
+                        self._last_action_reward_for_info = total_reward
                         return "", total_reward, True, self._info()
-                    obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
-                    total_reward += inner_r
+                    obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
+                    total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
+                    self._mirror_reward_buffer = total_reward
+                    self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
                 else:
                     # 分支失败：移除并 recover
@@ -579,27 +615,36 @@ class TotEnv:
                     if not nxt:
                         agent.stopped = True
                         total_reward += self._stage_reward_delta(prev_stage_idx)
+                        self._mirror_reward_buffer = total_reward
+                        self._last_action_reward_for_info = total_reward
                         return "Observation: All search branches failed. (Terminated)", total_reward, True, self._info()
                     self.current_node = nxt
-                    obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
-                    total_reward += inner_r
+                    obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
+                    total_reward += float(inner_r or 0.0)
                     total_reward += self._stage_reward_delta(prev_stage_idx)
+                    self._mirror_reward_buffer = total_reward
+                    self._last_action_reward_for_info = total_reward
                     return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
-        # 5) 阶段预算 → tick/recover（可能自动切阶段/换分支）
+        # 阶段预算 → tick/recover（可能自动切阶段/换分支）
         exhausted = (agent.stage_mgr.tick() <= 0)
         if exhausted:
             nxt = agent.stage_mgr.recover()
             if not nxt:
                 agent.stopped = True
                 total_reward += self._stage_reward_delta(prev_stage_idx)
+                self._mirror_reward_buffer = total_reward
+                self._last_action_reward_for_info = total_reward
                 return "Observation: Stage budget exhausted, no solution found.", total_reward, True, self._info()
             self.current_node = nxt
 
-        # 6) 继续：内部 Thought → 下个 Action prompt
-        obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
-        total_reward += inner_r
+        # 继续：进入下一轮（external_thought 决定返回 thought 还是 action 提示）
+        obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
+        total_reward += float(inner_r or 0.0)
         total_reward += self._stage_reward_delta(prev_stage_idx)
+        # 把本轮 action 的总奖励缓存，下一轮 Thought 原值返还
+        self._mirror_reward_buffer = total_reward
+        self._last_action_reward_for_info = total_reward
         return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
     def close(self):
@@ -617,32 +662,24 @@ class TotEnv:
         """
         终局奖励 = max(EM, GPT-4 语义评分)
         - EM: 1.0 if EM(answer, gt) else 0.0
-        - GPT: 调用 gpt4_score(question, gt, answer)，不做兜底/回退
+        - GPT: 调用 gpt4_score(question, gt, answer)
         """
         if gpt4_score is None:
             raise RuntimeError("gpt4_eval.gpt4_score 不可用；请确认已安装 openai 并提供 OPENAI_API_KEY。")
 
         gt = self.cur_answer or ""
-        # 计算两路分数
         em = 1.0 if EM(answer, gt) else 0.0
         gpt = float(gpt4_score(self.cur_question or "", gt, answer or ""))
-        # 夹到 [0,1]，再取最大
         gpt = 0.0 if gpt < 0.0 else (1.0 if gpt > 1.0 else gpt)
         return em if em >= gpt else gpt
 
-    def _next_action_prompt_after_internal_thought(self) -> Tuple[str, bool, float]:
-        """
-        生成 Thought 后返回 (下个 Action prompt, done, extra_reward)。
-        若内部『反思』直接终局，done=True，并返回空 prompt 与最终奖励（交由上层 step 聚合 stage_reward 后返回）。
-        """
-        # 生成 Thought
-        t = self.agent._call_llm(
-            self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
-            phase="thought",
-        )
+    # === external_thought=True：消费外部 Thought 文本（完全复用原有去重/反思逻辑） ===
+    def _consume_external_thought(self, thought_text: str) -> Tuple[str, bool, float]:
+        t = str(thought_text or "")
         t_norm = self._norm(t)
+
+        # 重复 Thought -> 标错 + 反思（逻辑与 _next_action_prompt_after_internal_thought 一致）
         if t_norm in self.agent.executed_thoughts:
-            # 重复 Thought -> 标错 + 反思；反思可能直接终局
             self.current_node.state["last_err_code"] = "duplicate_thought"
             err_obs = self._safe_error("duplicate_thought")
             failed = SearchNode(
@@ -661,8 +698,8 @@ class TotEnv:
                     err_obs,
                     attach_to=failed,
                 )
-                # 这里直接把“外部反思 prompt”作为下一步 observation 交回上层
-                return ("" if done_ref else obs_ref), done_ref, inner_r
+                # 进入反思：仍然返回反思提示（不做额外奖励）
+                return ("" if done_ref else obs_ref), done_ref, float(inner_r or 0.0)
             else:
                 ref = self.agent._reflection_and_retry(
                     self.current_node,
@@ -674,30 +711,107 @@ class TotEnv:
                 if ref:
                     self._swap_to(ref)
                     if getattr(ref, "finished", False):
-                        # ★ 终局对齐：写回 & Backbone 同步
                         self.agent.finished = True
                         self.agent.answer = getattr(ref, "answer", "")
                         self.agent.best_path = ref.scratchpad
                         self.agent.score = self._final_reward(self.agent.answer)
                         self._sync_finish_backbone(ref)
-                        # 直接终局：返回 done=True 和最终奖励（上层会再加 stage 奖励）
+                        # 终局：返回空 prompt + 最终奖励（上层会再加本步 stage 奖励）
                         return "", True, self.agent.score
-                    # 未终局：继续生成新的 Thought
+                    # 未终局：进入下一轮
+                    # external_thought 模式下，此处应返回“下一 Thought 提示”
+                    self.phase = "thought"
+                    prompt = self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state)
+                    return prompt, False, 0.0
+                else:
+                    return "Observation: duplicate thought could not be resolved. (Terminated)", True, 0.0
+
+        # 记录 Thought，并切换到 Action 相位
+        self.agent.executed_thoughts.add(t_norm)
+        if self.agent.stage_mgr.stack:
+            self.agent.stage_mgr.stack[-1].executed_thoughts.add(t_norm)
+        self.last_thought = str(t)
+        self.phase = "action"
+
+        # 返回下个 Action prompt
+        prompt = self.agent._prompt(self.current_node.scratchpad + f"\nThought: {self.last_thought}",
+                                    "action",
+                                    self.current_node.state)
+        return prompt, False, 0.0
+
+    # === 根据 external_thought 决定“内部操作后的下一步提示” ===
+    def _next_prompt_after_internal_ops(self) -> Tuple[str, bool, float]:
+        """
+        - external_thought=True : 返回 thought-phase prompt（不在环境内部生成 Thought）
+        - external_thought=False: 兼容旧逻辑，生成 Thought 后再返回 action-phase prompt
+        """
+        if self.external_thought:
+            self.phase = "thought"
+            prompt = self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state)
+            return prompt, False, 0.0
+        else:
+            # 旧逻辑：调用 _next_action_prompt_after_internal_thought（环境内部生成 Thought）
+            return self._next_action_prompt_after_internal_thought()
+
+    def _next_action_prompt_after_internal_thought(self) -> Tuple[str, bool, float]:
+        """
+        （兼容旧逻辑）内部生成 Thought，随后返回下个 Action prompt。
+        若内部『反思』直接终局，done=True，并返回最终奖励（上层会再加 stage 奖励）。
+        """
+        t = self.agent._call_llm(
+            self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
+            phase="thought",
+        )
+        t_norm = self._norm(t)
+        if t_norm in self.agent.executed_thoughts:
+            self.current_node.state["last_err_code"] = "duplicate_thought"
+            err_obs = self._safe_error("duplicate_thought")
+            failed = SearchNode(
+                copy.deepcopy(self.current_node.state),
+                delta=f"Thought: {t}\nObservation: {err_obs}",
+                depth=self.current_node.depth + 1,
+                parent=self.current_node,
+                backbone_log=self._stage_bb(),
+            )
+            failed.failed = True
+            self.current_node.children.append(failed)
+            if self.external_reflection:
+                obs_ref, done_ref, inner_r = self._enter_reflection(
+                    self.current_node,
+                    {"name": "Thought", "args": {"text": str(t)}},
+                    err_obs,
+                    attach_to=failed,
+                )
+                return ("" if done_ref else obs_ref), done_ref, float(inner_r or 0.0)
+            else:
+                ref = self.agent._reflection_and_retry(
+                    self.current_node,
+                    {"name": "Thought", "args": {"text": str(t)}},
+                    err_obs,
+                    max_ref=getattr(self.agent, "max_steps", 8),
+                    failed_child=failed,
+                )
+                if ref:
+                    self._swap_to(ref)
+                    if getattr(ref, "finished", False):
+                        self.agent.finished = True
+                        self.agent.answer = getattr(ref, "answer", "")
+                        self.agent.best_path = ref.scratchpad
+                        self.agent.score = self._final_reward(self.agent.answer)
+                        self._sync_finish_backbone(ref)
+                        return "", True, self.agent.score
                     t = self.agent._call_llm(
                         self.agent._prompt(self.current_node.scratchpad, "thought", self.current_node.state),
                         phase="thought",
                     )
                 else:
-                    # 无法修复：返回终止（无额外奖励）
                     return "Observation: duplicate thought could not be resolved. (Terminated)", True, 0.0
 
-        # 记录 Thought
-        self.agent.executed_thoughts.add(self._norm(t))
+        self.agent.executed_thoughts.add(t_norm)
         if self.agent.stage_mgr.stack:
-            self.agent.stage_mgr.stack[-1].executed_thoughts.add(self._norm(t))
+            self.agent.stage_mgr.stack[-1].executed_thoughts.add(t_norm)
         self.last_thought = str(t)
 
-        # 返回下个 Action prompt
         prompt = self.agent._prompt(self.current_node.scratchpad + f"\nThought: {self.last_thought}",
                                     "action",
                                     self.current_node.state)
@@ -756,15 +870,16 @@ class TotEnv:
         info["stopped"] = bool(getattr(self.agent, "stopped", False))
         info["answer"] = getattr(self.agent, "answer", "")
         info["score"] = float(getattr(self.agent, "score", 0.0))
-        # 仅在当前步抛出一次错误码（若无一次性错误码，则回退到当前节点 state）
         code_once = self._transient_err_code
         if code_once is None and self.current_node:
             code_once = self.current_node.state.get("last_err_code")
         info["last_err_code"] = code_once
-        # 读后即清空，避免下一步重复扣罚
         self._transient_err_code = None
         info["phase"] = getattr(self, "phase", "action")
         info["reflection_attempt"] = int(getattr(self, "_ref_attempt", 0))
+        info["last_action_reward"] = float(getattr(self, "_last_action_reward_for_info", 0.0))
+        # 若 episode 终局时仍有一份“待镜像”的奖励，这里明示出来（不重复发放）
+        info["mirrored_reward_for_last_thought"] = float(self._mirror_reward_buffer or 0.0)
 
         if sm and sm.stack:
             st = sm.stack[-1]
@@ -784,7 +899,6 @@ class TotEnv:
             })
         return info
 
-    # === 仅用于把 policy 的两行反思里提取第一段 JSON，逻辑与 GraphAgent 中一致（用于日志回显，不参与解析） ===
     @staticmethod
     def _extract_json_block(txt: str) -> Optional[str]:
         stack, start = [], None
@@ -808,27 +922,21 @@ class TotEnv:
         attach_to: Optional[SearchNode] = None,
     ) -> Tuple[str, bool, float]:
         """
-        外部化反思的入口：保留 GraphAgent._reflection_and_retry 的预算/提示语义，
-        只是把 LLM 生成的“反思两行”交给 policy。
-        attach_to 指定反思结果应挂接的节点（默认为失败发生处）。
-        返回 (obs, done, extra_reward)。extra_reward 一律 0，由 step 统一加 stage 奖励。
+        外部化反思入口：严格复用 GraphAgent 的预算/提示/执行流程。
+        仅把“反思两行”提示交给 policy，环境不改动既有语义。
         """
-        # 与原逻辑一致：先扣一次阶段预算
         ret = self.agent.stage_mgr.tick()
         if ret <= 0:
-            # 预算耗尽时交给 recover（与原逻辑一致）
             nxt = self.agent.stage_mgr.recover()
             if not nxt:
                 self.agent.stopped = True
                 return "Observation: reflection budget exhausted, no solution found.", True, 0.0
             self.current_node = nxt
-            # 预算用尽→中止反思，切回 action
-            self.phase = "action"
+            self.phase = "action" if not self.external_thought else "thought"
             self._ref_ctx = None
-            obs, inner_done, inner_r = self._next_action_prompt_after_internal_thought()
-            return ("" if inner_done else obs), inner_done, inner_r
+            obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
+            return ("" if inner_done else obs), inner_done, float(inner_r or 0.0)
 
-        # 切到反思阶段并保存上下文
         self.phase = "reflection"
         self._ref_ctx = {
             "node": node,
@@ -838,11 +946,9 @@ class TotEnv:
         }
         self._ref_attempt += 1
 
-        # 用原生的反思提示模板（**不**再调用 LLM；交给 policy 回答）
         rprompt = self.agent._reflection_text_prompt(node, fail_action, fail_obs, self._ref_attempt)
         return rprompt, False, 0.0
 
-    # ---------- NEW: 终局骨干同步（与 GraphAgent.run 完全一致） ----------
     def _sync_finish_backbone(self, node: SearchNode) -> None:
         """把最后一步 delta 追入 static_backbone 并裁剪，避免和 run() 语义漂移。"""
         try:
@@ -853,42 +959,4 @@ class TotEnv:
             st.static_backbone = (st.static_backbone + (node.delta or ""))[-char_budget:]
             st.static_backbone = self.agent.stage_mgr._trim_to_token_limit(st.static_backbone, lim_tok)
         except Exception:
-            # 同步失败不应影响流程
             pass
-
-
-"""
-使用说明（示例）：
-
-1) 构造环境（使用你仓库的 LLM Factory - llama 3.1）：
-------------------------------------------------
-from tot.env.rl_env import TotEnv
-env = TotEnv(
-    dataset_name="goodreads",
-    llm_config={"preset": "llama31"},  # 你 llm_factory 支持的预设名；无需硬编码路径
-    eval_mode="exact",
-    stage_reward=0.0,  # 保持与 run 等价；如需“进入新 stage 给奖励”，可设为 >0
-)
-
-2) 采样一个任务并拿到首个 Action prompt：
------------------------------------------
-obs, r, done, info = env.reset()  # obs 是完整的 Action 阶段 prompt（含最新 Thought）
-
-3) 让策略模型（如 TRL 的 PPO）根据 obs 生成一个 JSON 字符串动作：
---------------------------------------------------------------
-action = model.generate_json(obs)  # 伪代码：你会用 TRL 的 generate 完成
-next_obs, reward, done, info = env.step(action)
-
-4) 循环到 done=True；reward 默认仅在终局给 0/1（Exact-Match）。如你传了 stage_reward>0，
-   每次自动进入新 stage 时也会给一次中间奖励（保持可选，不影响复刻一致性）。
-
-5) 结束后清理（可选）：
-----------------------
-env.close()
-
-与 TRL 对接要点：
-- 你把 env.reset() 返回的字符串 prompt 喂给 policy（LLM），令其“只输出一个 JSON”。
-- env.step(action_json) 会执行/反思/切换分支/推进阶段，返回下一个 prompt。
-- TRL 的 reward_fn 中，直接用 env.step 的 reward 即可（你也可以自定义混合奖励）。
-"""
-
