@@ -614,14 +614,21 @@ class TotEnv:
     # ---------------- 内部工具 ----------------
 
     def _final_reward(self, answer: str) -> float:
-        gt = self.cur_answer
-        mode = getattr(self.agent, "eval_mode", self.eval_mode)
-        if mode == "gpt4" and gpt4_score is not None:
-            try:
-                return float(gpt4_score(self.cur_question, gt, answer))
-            except Exception:
-                pass
-        return 1.0 if EM(answer, gt) else 0.0
+        """
+        终局奖励 = max(EM, GPT-4 语义评分)
+        - EM: 1.0 if EM(answer, gt) else 0.0
+        - GPT: 调用 gpt4_score(question, gt, answer)，不做兜底/回退
+        """
+        if gpt4_score is None:
+            raise RuntimeError("gpt4_eval.gpt4_score 不可用；请确认已安装 openai 并提供 OPENAI_API_KEY。")
+
+        gt = self.cur_answer or ""
+        # 计算两路分数
+        em = 1.0 if EM(answer, gt) else 0.0
+        gpt = float(gpt4_score(self.cur_question or "", gt, answer or ""))
+        # 夹到 [0,1]，再取最大
+        gpt = 0.0 if gpt < 0.0 else (1.0 if gpt > 1.0 else gpt)
+        return em if em >= gpt else gpt
 
     def _next_action_prompt_after_internal_thought(self) -> Tuple[str, bool, float]:
         """
