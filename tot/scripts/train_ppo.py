@@ -1,145 +1,70 @@
 # -*- coding: utf-8 -*-
+# 说明：
+# - 只惩罚“出错的输出”（action/重复 thought/反思里的纠正 JSON 仍 parse fail），不惩罚“处在 reflection 相位”的步。
+# - 支持 GPT4 优先 + EM 兜底的终局奖励（可开关）。
+# - 支持 4bit/LoRA，chat 模板/普通模式编码切换，调试日志完整。
 
-import os, sys, argparse, random, torch, json, logging, inspect
-from datetime import datetime
-from typing import List, Optional, Dict
-
-import trl
-from torch.utils.data import Dataset
-from transformers import AutoTokenizer, BitsAndBytesConfig, DataCollatorWithPadding, GenerationConfig
-from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
+import os, json, time, logging, argparse
+import torch
+from trl import PPOConfig, PPOTrainer, AutoModelForCausalLMWithValueHead, create_reference_model
+from transformers import AutoTokenizer, BitsAndBytesConfig
 from peft import LoraConfig
 
-# 让 "python -m tot.scripts.train_ppo" 能 import 包
-THIS = os.path.abspath(__file__)
-REPO_ROOT = os.path.dirname(os.path.dirname(THIS))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+from tot.chat_hf_wrapper import ChatHFWrapper   # ☆ 用于对话模板编码（支持注入已有策略，生成走底座 LM）
+from your_pkg.tot_env import TotEnv             # ☆ 你的环境
 
-from tot.env.rl_env import TotEnv
-# 用别名确保兼容不同分支的 llm_factory 实现
-from tot.llm_factory import get_llm as get_llm_backend
+# -------------------- logging --------------------
+def setup_logger():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
+# -------------------- policy / tok --------------------
+def build_policy_and_tok(model_id, load_in_4bit=False, lora=None, dtype="bf16", attn_impl="auto"):
+    # 1) tokenizer
+    tok = AutoTokenizer.from_pretrained(model_id, use_fast=True, trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
 
-# ---------------- 工具：日志、随机、CUDA GC ----------------
-def setup_logging(outdir: str, level: str):
-    os.makedirs(outdir, exist_ok=True)
-    lv = getattr(logging, level.upper(), logging.INFO)
-    logging.basicConfig(
-        level=lv,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.FileHandler(os.path.join(outdir, "train.log"), encoding="utf-8"),
-        ],
-    )
-    logging.info("Log level = %s", level.upper())
+    # 2) 量化/精度
+    if dtype == "bf16":
+        td = torch.bfloat16
+    elif dtype == "fp16":
+        td = torch.float16
+    else:
+        td = torch.float32
 
-
-def set_seed(seed: int):
-    random.seed(seed)
-    try:
-        import numpy as np; np.random.seed(seed)
-    except Exception:
-        pass
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def maybe_cuda_gc(tag: str = ""):
-    try:
-        import gc as _gc
-        flag = os.getenv("TOT_CUDA_GC", "auto").lower()
-        if flag in {"0", "false", "off", ""}:
-            return
-        if flag in {"1", "true", "on"}:
-            torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(); _gc.collect()
-            logging.info("[GC] force GC %s", tag); return
-        if torch.cuda.is_available():
-            alloc = torch.cuda.memory_allocated()
-            reserv = torch.cuda.memory_reserved()
-            frag = reserv - alloc
-            if frag > 6 * 1024**3 or (reserv > 0 and frag / reserv > 0.40):
-                torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(); _gc.collect()
-                logging.info("[GC] auto GC %s | alloc=%.1fG reserved=%.1fG frag=%.1fG",
-                             tag, alloc/1e9, reserv/1e9, frag/1e9)
-    except Exception as e:
-        logging.debug("[GC] skipped (%s)", e)
-
-
-# ---------------- 小工具 ----------------
-def _maybe_trunc(s: str, max_chars: Optional[int], mark: str = " …[truncated]") -> str:
-    if not isinstance(s, str):
-        s = "" if s is None else str(s)
-    if not max_chars or max_chars <= 0:
-        return s
-    return s if len(s) <= max_chars else (s[:max_chars] + mark)
-
-def _count_tokens_safe(llm, text: str) -> int:
-    try:
-        enc = getattr(getattr(llm, "enc", None), "encode", None)
-        if callable(enc):
-            return len(enc(text or ""))
-    except Exception:
-        pass
-    try:
-        return len((text or "").split())
-    except Exception:
-        return len(text or "")
-
-def _one_line(s: str) -> str:
-    try:
-        return " ".join((s or "").split())
-    except Exception:
-        return str(s)
-
-def ensure_dir(p: str):
-    os.makedirs(p, exist_ok=True)
-
-
-# ---------------- (Q)LoRA/权重加载 ----------------
-def build_peft_config(args) -> LoraConfig | None:
-    if args.peft == "none":
-        return None
-    targets = [x.strip() for x in (args.lora_target or "").split(",") if x.strip()]
-    if not targets:
-        targets = ["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"]
-    peft_cfg = LoraConfig(
-        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
-        bias="none", target_modules=targets, task_type="CAUSAL_LM",
-    )
-    logging.info("[PEFT] enabled=%s r=%d alpha=%d dropout=%.3f targets=%s",
-                 args.peft, args.lora_r, args.lora_alpha, args.lora_dropout, ",".join(targets))
-    return peft_cfg
-
-
-def build_policy_and_tokenizer(model_path: str, load_in_4bit: bool, load_in_8bit: bool,
-                               torch_dtype: str, peft_cfg: LoraConfig | None,
-                               gradient_checkpointing: bool, attn_impl: str):
-    dtype_map = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
-    dtype = dtype_map.get(torch_dtype, torch.float16)
     qconf = None
     if load_in_4bit:
-        qconf = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                   bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
-    elif load_in_8bit:
-        qconf = BitsAndBytesConfig(load_in_8bit=True)
+        qconf = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16
+        )
 
-    model_kwargs = dict(device_map="auto")
-    if qconf is not None:
-        model_kwargs["quantization_config"] = qconf
-    else:
-        model_kwargs["torch_dtype"] = dtype
+    # 3) LoRA（仅套底座 Transformer 的注意力/MLP；不套 v_head）
+    peft_cfg = None
+    if lora is not None:
+        peft_cfg = LoraConfig(
+            r=lora.get("r", 16),
+            lora_alpha=lora.get("alpha", 32),
+            lora_dropout=lora.get("dropout", 0.05),
+            bias="none",
+            target_modules=lora.get("target", ["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"]),
+            task_type="CAUSAL_LM"
+        )
 
+    # 4) 策略（带价值头）
     policy = AutoModelForCausalLMWithValueHead.from_pretrained(
-        model_path, peft_config=peft_cfg, **model_kwargs
+        model_id,
+        device_map="auto",
+        torch_dtype=None if qconf else td,
+        quantization_config=qconf,
+        peft_config=peft_cfg,
+        trust_remote_code=True,
     )
-    tok = AutoTokenizer.from_pretrained(model_path, use_fast=True)
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-    base = policy.pretrained_model if hasattr(policy, "pretrained_model") else policy
+    base = getattr(policy, "pretrained_model", policy)
     try:
+        # 训练更稳：反向关闭 use_cache（生成时 PPO 会处理）
         base.config.use_cache = False
         if attn_impl == "flash2":
             base.config._attn_implementation = "flash_attention_2"
@@ -147,404 +72,309 @@ def build_policy_and_tokenizer(model_path: str, load_in_4bit: bool, load_in_8bit
             base.config._attn_implementation = "sdpa"
     except Exception:
         pass
-    if gradient_checkpointing:
-        try:
-            base.gradient_checkpointing_enable()
-            logging.info("[Model] gradient checkpointing enabled.")
-        except Exception as e:
-            logging.warning("enable gradient checkpointing failed: %s", e)
-    logging.info("[Model] loaded: %s | 4bit=%s 8bit=%s dtype=%s peft=%s",
-                 model_path, bool(load_in_4bit), bool(load_in_8bit), str(dtype), "yes" if peft_cfg else "no")
+
     return policy, tok, qconf
 
-
-# ---------------- TRL generate/step 适配 ----------------
-def _ppo_generate(ppo, input_ids, **gen_kwargs):
-    g = getattr(ppo, "generate", None)
-    if callable(g): return g(input_ids, **gen_kwargs)
-    base = ppo.model.pretrained_model if hasattr(ppo.model, "pretrained_model") else ppo.model
-    return base.generate(input_ids=input_ids, **gen_kwargs)
-
-def _ppo_step(ppo, queries, responses, rewards):
+def build_ref(policy):
+    # 用 TRL 的 clone & freeze，结构完全匹配，KL 更稳
+    ref = create_reference_model(policy)
+    # 对齐 generation_config（部分版本必需）
     try:
-        return ppo.step(queries, responses, rewards)
-    except TypeError:
-        return ppo.step(query_tensors=queries, response_tensors=responses, rewards=rewards)
+        gen_cfg = getattr(ref, "generation_config", None) or getattr(policy, "generation_config", None)
+        if gen_cfg is not None:
+            ref.generation_config = gen_cfg
+    except Exception:
+        pass
+    return ref
 
+# -------------------- 训练期 reward 函数 --------------------
+def install_reward_fn(env_class: type, mode: str = "gpt4_em"):
+    """
+    在不改环境源码的前提下，猴补 TotEnv._final_reward：
+      - gpt4_em：GPT4 打分优先，异常/不可用时回退 EM；最终取 max(EM, GPT)
+      - em：仅 EM（便宜且可重复）
+    """
+    from tot.agent.GraphAgent import EM as _EM
+    try:
+        from gpt4_eval import gpt4_score
+    except Exception:
+        gpt4_score = None
 
-# ---------------- generation_config 兼容补丁 ----------------
-def _ensure_generation_config_on_wrapper(wrapper_model, tok):
-    """
-    给 TRL 的 AutoModelForCausalLMWithValueHead 补上 .generation_config，
-    指向其底层 pretrained_model 的 generation_config；若没有则基于 config 构造。
-    """
-    base = wrapper_model.pretrained_model if hasattr(wrapper_model, "pretrained_model") else wrapper_model
-    gen_cfg = getattr(wrapper_model, "generation_config", None)
-    if gen_cfg is None:
-        gen_cfg = getattr(base, "generation_config", None)
-    if gen_cfg is None and hasattr(base, "config"):
+    def _only_em(self, answer: str) -> float:
+        gt = self.cur_answer or ""
+        return 1.0 if _EM(answer or "", gt) else 0.0
+
+    def _gpt4_or_em(self, answer: str) -> float:
+        gt = self.cur_answer or ""
+        if not gt:
+            return 0.0
+        em = 1.0 if _EM(answer or "", gt) else 0.0
+        if gpt4_score is None:
+            return em
         try:
-            gen_cfg = GenerationConfig.from_model_config(base.config)
+            g = float(gpt4_score(self.cur_question or "", gt, answer or ""))
+            g = 0.0 if g < 0.0 else (1.0 if g > 1.0 else g)
         except Exception:
-            gen_cfg = GenerationConfig()
-    # 兜底补齐 eos/pad
-    if tok is not None:
-        if getattr(gen_cfg, "eos_token_id", None) is None and tok.eos_token_id is not None:
-            gen_cfg.eos_token_id = tok.eos_token_id
-        if getattr(gen_cfg, "pad_token_id", None) is None and tok.pad_token_id is not None:
-            gen_cfg.pad_token_id = tok.pad_token_id
-    wrapper_model.generation_config = gen_cfg
+            g = None
+        return max(em, g) if g is not None else em
 
+    if mode == "em":
+        env_class._final_reward = _only_em
+        logging.info("[Reward] use EM only.")
+    else:
+        env_class._final_reward = _gpt4_or_em
+        logging.info("[Reward] use GPT4 score with EM fallback.")
 
-# ---------------- QA 文件加载 ----------------
-def load_qa_file(path: str) -> List[Dict[str, str]]:
-    if not path: return []
-    if not os.path.isfile(path): raise FileNotFoundError(f"--qa-file not found: {path}")
-    with open(path, "r", encoding="utf-8") as f: raw = f.read().strip()
-    out: List[Dict[str, str]] = []
-    try:
-        if raw.startswith("["):
-            for it in json.loads(raw):
-                q = (it or {}).get("question",""); a = (it or {}).get("answer","")
-                if q: out.append({"question": q, "answer": a})
-            return out
-    except Exception: pass
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line: continue
-        try:
-            it = json.loads(line); q = (it or {}).get("question",""); a = (it or {}).get("answer","")
-            if q: out.append({"question": q, "answer": a})
-        except Exception: continue
-    return out
+# -------------------- 编码（chat/普通） --------------------
+def encode_query(obs: str, tok: AutoTokenizer, device, chat_mode: str, chat_helper: ChatHFWrapper|None):
+    """
+    chat_mode: "auto"（有模板就用）|"on"|"off"
+    chat_helper: 若传入，用它的 build_query_ids（含滑窗截断）；否则退回 tok.apply_chat_template
+    """
+    def has_template(tk): return hasattr(tk, "apply_chat_template")
+    use_chat = (chat_mode == "on") or (chat_mode == "auto" and has_template(tok))
 
+    if use_chat:
+        messages = [{"role": "user", "content": obs}]
+        if chat_helper is not None:
+            ids = chat_helper.build_query_ids(messages, device=device, add_generation_prompt=True)
+            return ids
+        # 兜底：直接用 tokenizer 的模板
+        text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        return tok(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+    else:
+        return tok(obs, return_tensors="pt", add_special_tokens=True).input_ids.to(device)
 
-# ---------------- 主程序 ----------------
+# -------------------- 错误惩罚（只罚“出错的输出”） --------------------
+def build_penalty_map(args):
+    return {
+        "parse": float(args.penalty_parse),                   # JSON 解析失败（含反思里的纠正 JSON 解析失败）
+        "duplicate_thought": float(args.penalty_dup_thought), # Thought 重复
+        "tool_error": float(args.penalty_tool),               # 工具错误（若你的环境会返回）
+        # 可继续扩展新的错误码...
+    }
+
+def apply_error_shaping(base_reward: float, info: dict, penalty_map: dict) -> tuple[float, float, str]:
+    """
+    只在“当前这一步的输出有明确错误码”时扣分。
+    不因为进入 reflection 就扣（避免冤罚）。
+    返回：(最终奖励, 施加的惩罚值, 错误码或 None)
+    """
+    r = float(base_reward)
+    err = info.get("last_err_code")
+    if not err:
+        return r, 0.0, None
+    penalty = float(penalty_map.get(err, 0.0))
+    return r - penalty, penalty, err
+
+# -------------------- 可训练参数检查（v_head/LoRA） --------------------
+def print_trainable_summary(policy):
+    total = sum(p.numel() for p in policy.parameters())
+    trainable = sum(p.numel() for p in policy.parameters() if p.requires_grad)
+    logging.info("[Trainable] %.2f%% params trainable (%d/%d)",
+                 100.0*trainable/total, trainable, total)
+
+    if hasattr(policy, "v_head"):
+        v_params = list(policy.v_head.parameters())
+        v_trainable = any(p.requires_grad for p in v_params)
+        v_dtype = list({str(p.dtype) for p in v_params})
+        v_device = list({str(p.device) for p in v_params})
+        logging.info("[v_head] trainable=%s dtype=%s device=%s", v_trainable, v_dtype, v_device)
+    else:
+        logging.info("[v_head] not found")
+
+    # LoRA 模块一览（如有）
+    has_lora = False
+    for n, p in policy.named_parameters():
+        if p.requires_grad and ("lora" in n.lower()):
+            logging.info("[LoRA] %s %s", n, tuple(p.shape)); has_lora = True
+    if not has_lora:
+        logging.info("[LoRA] no trainable lora modules detected")
+
+# -------------------- main --------------------
 def main():
-    ap = argparse.ArgumentParser("PPO training with TotEnv (TRL 原生)")
-    # —— 与 run.sh 风格一致：位置参数 dataset + 输出目录 ——
-    ap.add_argument("dataset", help="数据集名（tot/data/<dataset>/ 下应有 graph.json、data.json|jsonl）")
-    ap.add_argument("outdir",  help="输出目录（保存 checkpoint/日志）")
-    # —— llm_factory 风格参数 ——
-    ap.add_argument("--llm_backend", "--llm-backend", default="hf_chat", choices=["hf_chat","hf_local","openai"])
-    ap.add_argument("--model_path", "--model-path", "--model", required=True)
+    setup_logger()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-id", required=True)
+    ap.add_argument("--dataset", default=None)                 # TotEnv 内部会按数据集名加载
+    ap.add_argument("--outdir", default="ppo_runs")            # 保存日志/ckpt
+    ap.add_argument("--chat-template", default="auto", choices=["auto","on","off"])
+
+    # 生成长度（按相位可分开）
+    ap.add_argument("--max-new-thought", type=int, default=64)
+    ap.add_argument("--max-new-action", type=int, default=128)
+    ap.add_argument("--max-new-reflection", type=int, default=192)
+
     ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--max_steps", "--max-steps", type=int, default=None)
-    # —— 精度/量化 ——
+
+    # PPO
+    ap.add_argument("--lr", type=float, default=5e-6)
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--mini-batch", type=int, default=4)
+    ap.add_argument("--ppo-epochs", type=int, default=4)
+    ap.add_argument("--target-kl", type=float, default=0.1)
+    ap.add_argument("--init-kl", type=float, default=0.05)
+
+    # 量化/精度/LoRA
     ap.add_argument("--load-in-4bit", action="store_true")
-    ap.add_argument("--load-in-8bit", action="store_true")
-    ap.add_argument("--torch-dtype", default="float16", choices=["float16","bfloat16","float32"])
-    ap.add_argument("--gradient-checkpointing", action="store_true")
+    ap.add_argument("--dtype", default="bf16", choices=["bf16","fp16","fp32"])
     ap.add_argument("--attn-impl", default="auto", choices=["auto","flash2","sdpa"])
-    # —— 环境与奖励 ——
-    ap.add_argument("--use-planner", action="store_true")
-    ap.add_argument("--stage-reward", type=float, default=0.0)
-    # 这里 eval-mode 仅作为标志，TotEnv.final_reward 已强制用 GPT-4
-    ap.add_argument("--eval-mode", choices=["gpt4"], default="gpt4")
-    # —— PEFT/LoRA ——
-    ap.add_argument("--peft", default="none", choices=["none","lora","qlora"])
-    ap.add_argument("--lora-r", type=int, default=16)
-    ap.add_argument("--lora-alpha", type=int, default=32)
-    ap.add_argument("--lora-dropout", type=float, default=0.05)
-    ap.add_argument("--lora-target", type=str, default="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj")
-    # —— PPO 超参 ——
-    ap.add_argument("--max-episodes", type=int, default=200)
-    ap.add_argument("--max-new-tokens", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=1e-5)
-    ap.add_argument("--ppo-epochs", type=int, default=1)
-    ap.add_argument("--save-every", type=int, default=50)
-    ap.add_argument("--seed", type=int, default=42)
-    # —— 反思阶段生成长度（往往长于纯 JSON） ——
-    ap.add_argument("--max-new-tokens-reflection", type=int, default=None,
-                    help="缺省=2×--max-new-tokens（且至少 96）")
-    # —— 失败 shaping（轻微负奖励，可设 0 关闭） ——
-    ap.add_argument("--fail-penalty", type=float, default=0.02,
-                    help="当 info.last_err_code 存在且未 done 时，额外施加的负奖励幅度；设为 0 可关闭")
-    # —— 调试/日志 —— 
-    ap.add_argument("--loglevel", default="INFO")
-    ap.add_argument("--debug-save", action="store_true")
-    ap.add_argument("--prompt-max-chars", type=int, default=1200)
-    ap.add_argument("--dump-prompts-full", action="store_true")
-    ap.add_argument("--print-every-step", action="store_true")
-    # —— 小训练集补丁 —— 
-    ap.add_argument("--qa-file", type=str, default=None)
-    ap.add_argument("--qa-mode", type=str, default="sequence", choices=["sequence","random"])
-    # —— 训练轨迹 pretty 输出 —— 
-    ap.add_argument("--save-train-traj", action="store_true")
+    ap.add_argument("--use-lora", action="store_true")
+
+    # 错误惩罚（分类型）
+    ap.add_argument("--penalty-parse", type=float, default=0.5)
+    ap.add_argument("--penalty-dup-thought", type=float, default=0.1)
+    ap.add_argument("--penalty-tool", type=float, default=0.2)
+
+    # 奖励度量（终局）
+    ap.add_argument("--reward-metric", default="gpt4_em", choices=["gpt4_em","em"])
+
+    # 训练控制与日志
+    ap.add_argument("--log-jsonl", default="ppo_steps.jsonl")
+    ap.add_argument("--print-every", type=int, default=10)
+    ap.add_argument("--max-total-steps", type=int, default=0)  # 0=无限循环
     args = ap.parse_args()
 
-    if args.llm_backend != "hf_chat":
-        raise SystemExit("当前训练脚本仅支持 --llm_backend=hf_chat（本地可训练模型）。")
-
-    set_seed(args.seed)
-    setup_logging(args.outdir, args.loglevel)
-    logging.info(
-        "[Versions] transformers=%s | trl=%s | accelerate=%s",
-        getattr(__import__('transformers'), '__version__', '?'),
-        getattr(trl, '__version__', '?'),
-        getattr(__import__('accelerate'), '__version__', '?'),
-    )
     os.makedirs(args.outdir, exist_ok=True)
+    jsonl_path = os.path.join(args.outdir, args.log_jsonl)
 
-    # I/O：debug JSONL
-    steps_fp = open(os.path.join(args.outdir, "train_steps.jsonl"), "a", encoding="utf-8") if args.debug_save else None
-    epis_fp  = open(os.path.join(args.outdir, "train_episodes.jsonl"), "a", encoding="utf-8") if args.debug_save else None
-
-    # 环境变量里的裁剪提示预算（如有）
-    clip_ctx = os.environ.get("TOT_CLIP_PROMPT_TOKENS")
-    clip_head = os.environ.get("TOT_CLIP_HEAD")
-    logging.info("[PromptClip] TOKENS=%s HEAD=%s", clip_ctx, clip_head)
-
-    # LoRA/QLoRA 处理：qlora 自动开启 4bit
-    if args.peft == "qlora" and not args.load_in_4bit:
-        logging.info("[PEFT] qlora -> auto enable 4bit quantization.")
-        args.load_in_4bit = True
-    peft_cfg = build_peft_config(args)
-
-    # 1) 策略模型 & 分词器
-    policy, tok, qconf = build_policy_and_tokenizer(
-        model_path=args.model_path,
-        load_in_4bit=args.load_in_4bit,
-        load_in_8bit=args.load_in_8bit,
-        torch_dtype=args.torch_dtype,
-        peft_cfg=peft_cfg,
-        gradient_checkpointing=args.gradient_checkpointing,
-        attn_impl=args.attn_impl,
+    # 1) 策略/分词器（含量化/LoRA）
+    lora_cfg = dict(r=16, alpha=32, dropout=0.05) if args.use_lora else None
+    policy, tok, qconf = build_policy_and_tok(
+        args.model_id, load_in_4bit=args.load_in_4bit, lora=lora_cfg, dtype=args.dtype, attn_impl=args.attn_impl
     )
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    print_trainable_summary(policy)
 
-    # 2) PPO 配置（TRL 原生）
-    ppo_cfg = PPOConfig()
-    desired = {
-        "learning_rate": args.lr,
-        "batch_size": 1,
-        "mini_batch_size": 1,
-        "forward_batch_size": 1,     # 某些小版本用这个
-        "ppo_epochs": args.ppo_epochs,
-        "num_ppo_epochs": args.ppo_epochs,  # 另一些小版本用这个
-        "adap_kl_ctrl": True,
-        "init_kl_coef": 0.02,
-    }
-    supported = []
-    for k, v in desired.items():
-        if hasattr(ppo_cfg, k):
-            try:
-                setattr(ppo_cfg, k, v); supported.append(k)
-            except Exception:
-                pass
-    try:
-        if getattr(ppo_cfg, "stop_token_id", None) is None and tok.eos_token_id is not None:
-            setattr(ppo_cfg, "stop_token_id", tok.eos_token_id)
-    except Exception:
-        pass
-    logging.info("[PPOConfig] set fields: %s",
-                 ", ".join(f"{k}={getattr(ppo_cfg,k)}" for k in supported) or "none")
+    # 2) 参考（KL）
+    ref = build_ref(policy)
 
-    # 3) 参考模型（KL 约束）
-    ref = AutoModelForCausalLMWithValueHead.from_pretrained(
-        args.model_path,
-        device_map="auto",
-        torch_dtype=(policy.pretrained_model.dtype if hasattr(policy, "pretrained_model") else torch.float16)
-                    if qconf is None else None,
-        quantization_config=(qconf if qconf is not None
-                             else getattr(policy.pretrained_model, "quantization_config", None)),
+    # 3) PPO
+    ppo_cfg = PPOConfig(
+        learning_rate=args.lr,
+        batch_size=args.batch_size,
+        mini_batch_size=args.mini_batch,
+        ppo_epochs=args.ppo_epochs,
+        target_kl=args.target_kl,
+        init_kl_coef=args.init_kl,
+        adap_kl_ctrl=True,
     )
+    ppo = PPOTrainer(config=ppo_cfg, model=policy, ref_model=ref, tokenizer=tok)
+    device = ppo.accelerator.device
 
-    # 3.5) **关键补丁**：给 policy/ref 包装器补上 generation_config，避免 PPOTrainer 报错
-    _ensure_generation_config_on_wrapper(policy, tok)
-    _ensure_generation_config_on_wrapper(ref, tok)
+    # 4) 环境（注入同一策略到 ChatHFWrapper：生成统一走底座 LM，不用价值头）
+    chat_helper = ChatHFWrapper(model=policy, tokenizer=tok)
+    # 训练期：装载“GPT4优先 + EM兜底”或“纯 EM”奖励
+    install_reward_fn(TotEnv, mode=args.reward_metric)
 
-    # 4) 数据占位（某些 TRL 版本要求 dataset/data_collator）
-    class _TinyRolloutDataset(Dataset):
-        def __init__(self, tok, n=8):
-            self.input_ids, self.attn = tok("hello", return_tensors="pt").values()
-            self.n = n
-        def __len__(self): return self.n
-        def __getitem__(self, idx):
-            return {"input_ids": self.input_ids[0], "attention_mask": self.attn[0]}
-
-    train_ds  = _TinyRolloutDataset(tok, n=8)
-    collator  = DataCollatorWithPadding(tokenizer=tok, padding=True, return_tensors="pt")
-
-    # 5) 初始化 PPOTrainer（TRL 0.21.x 兼容：args + processing_class 优先）
-    sig = inspect.signature(PPOTrainer.__init__)
-    kwargs = {}
-
-    # 处理 tokenizer/processing_class 参数名差异
-    if "processing_class" in sig.parameters:
-        kwargs["processing_class"] = tok
-    elif "tokenizer" in sig.parameters:
-        kwargs["tokenizer"] = tok
-    else:
-        raise RuntimeError("当前 TRL 版本不暴露 tokenizer/processing_class 参数，请检查 trl 版本。")
-
-    # 处理 dataset 参数名差异
-    if "train_dataset" in sig.parameters:
-        kwargs["train_dataset"] = train_ds
-    elif "dataset" in sig.parameters:
-        kwargs["dataset"] = train_ds
-    else:
-        raise RuntimeError("当前 TRL 版本不接受 dataset/train_dataset 参数，请检查 trl 版本。")
-
-    # 最终构造（关键：用 args= 而不是 config=）
-    ppo = PPOTrainer(
-        args=ppo_cfg,            # ← 由 config= 改为 args=
-        model=policy,
-        ref_model=ref,
-        data_collator=collator,
-        **kwargs,
-    )
-    logging.info("[PPO] ready (TRL=%s).", getattr(__import__('trl'), "__version__", '?'))
-
-    # 6) 构建环境（TotEnv 保留，final reward 用 GPT-4）
-    llm = get_llm_backend(args.llm_backend, model_path=args.model_path)
     env = TotEnv(
         dataset_name=args.dataset,
-        llm=llm,
-        eval_mode=args.eval_mode,   # 仅标志；_final_reward 已强制 GPT-4
-        stage_reward=args.stage_reward,
-        use_planner=args.use_planner,
+        llm=chat_helper,
+        external_thought=True,
+        external_reflection=True,
+        stage_reward=0.0,         # 如需阶段奖励，可在这里设置
+        eval_mode="gpt4",         # 仅标签；最终奖励由我们猴补的 _final_reward 决定
     )
 
-    # 反思阶段最大生成长度：缺省 = 2×action，且至少 96
-    max_new_ref = (args.max_new_tokens_reflection
-                   if args.max_new_tokens_reflection is not None
-                   else max(96, args.max_new_tokens * 2))
-
-    # 7) 训练主循环
-    traj_dir = os.path.join(args.outdir, "train_traj")
-    for ep in range(1, args.max_episodes + 1):
-        if qa_list := (load_qa_file(args.qa_file) if args.qa_file else []):
-            i = (ep - 1) % len(qa_list) if args.qa_mode == "sequence" else random.randint(0, len(qa_list) - 1)
-            q = qa_list[i]["question"]; gt = qa_list[i].get("answer", "")
-            obs, _, done, info0 = env.reset(question=q, answer=gt)
-            logging.info("[Episode %d] start. (qa-file) idx=%d question=%s", ep, i, _one_line(q)[:160])
+    # 5) 生成参数（按当前相位选择 max_new_*）
+    def cur_gen_kwargs(phase: str):
+        if phase == "thought":
+            mx = args.max_new_thought
+        elif phase == "reflection":
+            mx = args.max_new_reflection
         else:
-            obs, _, done, info0 = env.reset()
-            logging.info("[Episode %d] start. init_stage=%s", ep, info0.get("stage_index", None))
+            mx = args.max_new_action
+        return dict(
+            max_new_tokens=mx,
+            do_sample=True,
+            temperature=args.temperature,
+            pad_token_id=tok.pad_token_id,
+            eos_token_id=tok.eos_token_id,
+        )
 
-        phase = info0.get("phase", "action")
-        stage_prev = info0.get("stage_index", None)
-        total_r, step = 0.0, 0
+    # 6) 主循环
+    f = open(jsonl_path, "a", encoding="utf-8")
+    obs, _, done, info = env.reset(sample="sequence")
+    step_idx = 0
+    penalty_map = build_penalty_map(args)
 
-        traj_fp = None
-        if args.save_train_traj:
-            ensure_dir(traj_dir)
-            traj_fp = open(os.path.join(traj_dir, f"ep{ep}_pretty.txt"), "w", encoding="utf-8")
+    try:
+        while True:
+            step_idx += 1
+            phase = info.get("phase", "action")  # 本步要生成的相位
+            q_ids = encode_query(obs, tok, device, args.chat_template, chat_helper)
 
-        while not done:
-            step += 1
-            if args.max_steps and step > args.max_steps:
-                break
+            # 生成（用 PPO 的 generate；内部会对齐 dtype/设备。采样只走“响应段”）
+            with torch.no_grad():
+                out_ids = ppo.generate(q_ids, **cur_gen_kwargs(phase))
+            resp_ids = out_ids[0, q_ids.size(1):]
+            response = tok.decode(resp_ids, skip_special_tokens=True)
 
-            # 直接把 env 的状态作为 user 内容构造输入
-            msgs = [{"role": "user", "content": obs}]
-            prompt_tensor = tok.apply_chat_template(
-                msgs, add_generation_prompt=True, return_tensors="pt"
-            ).to(ppo.accelerator.device)
+            # 环境交互 -> 奖励（镜像奖励已在 env 内部处理）
+            next_obs, base_r, done, info = env.step(response)
 
-            # 记录 input prompt
-            prompt_in = obs or ""
-            prompt_in_len = len(prompt_in)
-            prompt_in_tok = _count_tokens_safe(env.agent.llm, prompt_in)
-            prompt_log_text = (prompt_in if args.dump_prompts_full
-                               else _maybe_trunc(prompt_in, args.prompt_max_chars))
+            # ☆ 只在“当前这一步出现错误码”时扣分（覆盖：action 出错 / thought 重复 / 反思纠正 JSON 解析失败）
+            final_r, penalty, err_code = apply_error_shaping(float(base_r), info, penalty_map)
 
-            # 生成（反思相位可更长）
-            gen = _ppo_generate(
-                ppo,
-                prompt_tensor,
-                max_new_tokens=(args.max_new_tokens if phase == "action" else max_new_ref),
-                do_sample=True,
-                temperature=args.temperature,
-                pad_token_id=tok.eos_token_id, eos_token_id=tok.eos_token_id,
-            )
-            new_tokens = gen[0, prompt_tensor.shape[1]:]
-            raw_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
-
-            # 与环境交互（reward 由 TotEnv 给出；终局会调用 GPT-4 评分）
-            action_payload = raw_text
-            nxt, r, done, info = env.step(action_payload)
-
-            # 失败 shaping（保持原逻辑）
-            step_reward = float(r)
-            if (not done) and info.get("last_err_code") and args.fail_penalty > 0:
-                step_reward -= float(args.fail_penalty)
-            total_r += step_reward
-
-            # PPO 单步更新（TRL 原生）
-            _ppo_step(
-                ppo,
-                [prompt_tensor[0]],
-                [new_tokens],
-                [torch.tensor(step_reward, device=new_tokens.device, dtype=torch.float32)],
+            # PPO 单步更新（只对“响应 token”计 PPO/KL）
+            ppo.step(
+                query_tensors=[q_ids[0]],
+                response_tensors=[resp_ids],
+                rewards=[torch.tensor(final_r, dtype=torch.float32, device=device)],
+                masks=[torch.ones_like(resp_ids, dtype=torch.bool)]
             )
 
-            # 训练侧逐步记录
-            if args.debug_save and steps_fp:
-                rec = {
-                    "episode": ep, "step": step,
-                    "phase_before": phase, "phase_after": info.get("phase"),
-                    "stage_index": info.get("stage_index"), "stage_count": info.get("stage_count"),
-                    "stage_hint": info.get("stage_hint"), "branch_idx": info.get("branch_idx"),
-                    "branches": info.get("branches"), "last_err_code": info.get("last_err_code"),
-                    "prompt_in": prompt_log_text, "prompt_in_len": prompt_in_len, "prompt_in_tok": prompt_in_tok,
-                    "prompt_truncated": (not args.dump_prompts_full and prompt_in_len > (args.prompt_max_chars or 0)),
-                    "action_text": action_payload, "reward": float(step_reward), "done": bool(done),
-                }
-                steps_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            # Debug：写 JSONL
+            stats = dict(
+                t=step_idx,
+                phase_before=phase,
+                phase_after=info.get("phase"),
+                r_raw=float(base_r),
+                penalty=float(penalty),
+                r_final=float(final_r),
+                err_code=err_code,
+                stage=info.get("stage_index"),
+                kl=float(getattr(getattr(ppo, "current_kl", None), "value", -1.0)),
+                lr=float(getattr(ppo.optimizer, "param_groups", [{}])[0].get("lr", -1.0)),
+                mem_alloc=float(torch.cuda.memory_allocated()/1e9) if torch.cuda.is_available() else 0.0,
+                mem_reserved=float(torch.cuda.memory_reserved()/1e9) if torch.cuda.is_available() else 0.0,
+                done=bool(done),
+            )
+            f.write(json.dumps(stats, ensure_ascii=False) + "\n"); f.flush()
 
-            # 控制台 pretty（可选）
-            if args.print_every_step:
-                logging.info("[EP=%d STEP=%d] REWARD=%.6f DONE=%s | PHASE %s->%s | STAGE %s->%s | ERR=%s",
-                             ep, step, step_reward, bool(done), phase, info.get("phase"),
-                             stage_prev, info.get("stage_index"), info.get("last_err_code"))
-                logging.info("PROMPT: %s", prompt_log_text[:2000])
-                logging.info("ACTION: %s", _one_line(action_payload)[:1000])
-
-            # pretty 轨迹文件
-            if traj_fp is not None:
-                nxt_log_text = (nxt if args.dump_prompts_full else _maybe_trunc(nxt or "", args.prompt_max_chars))
-                hdr = (f"### t={step} | reward={step_reward:.6f} | done={bool(done)} "
-                       f"| phase={phase}->{info.get('phase')} | stage={stage_prev}->{info.get('stage_index')} "
-                       f"| err={info.get('last_err_code')}")
-                traj_fp.write(hdr + "\n")
-                traj_fp.write("STATE:\n"); traj_fp.write(prompt_log_text + ("" if prompt_log_text.endswith("\n") else "\n"))
-                traj_fp.write("ACTION: " + _one_line(action_payload) + "\n")
-                traj_fp.write("NEXT_STATE: " + _one_line(nxt_log_text) + "\n")
-                traj_fp.write("-" * 80 + "\n")
+            if args.print_every and step_idx % args.print_every == 0:
+                logging.info(
+                    "[step=%d] phase=%s -> %s | r=%.4f raw=%.4f - penalty=%.3f | err=%s | KL=%.4f | mem=%.1f/%.1f GB",
+                    step_idx, phase, info.get("phase"),
+                    stats["r_final"], stats["r_raw"], stats["penalty"], stats["err_code"],
+                    stats["kl"], stats["mem_alloc"], stats["mem_reserved"]
+                )
 
             # 下一轮
-            obs = nxt
-            stage_prev = info.get("stage_index", stage_prev)
-            phase = info.get("phase", phase) or phase
+            if done:
+                obs, _, done, info = env.reset(sample="sequence")
+            else:
+                obs = next_obs
 
-        logging.info("[Episode %d] total_reward=%.3f finished=%s", ep, total_r, done)
-        if args.debug_save and epis_fp:
-            epis_fp.write(json.dumps({"episode": ep, "total_reward": float(total_r), "finished": bool(done)},
-                                     ensure_ascii=False) + "\n")
+            # 全局步数上限
+            if args.max_total_steps > 0 and step_idx >= args.max_total_steps:
+                break
+    finally:
+        f.close()
 
-        if traj_fp is not None:
-            traj_fp.close()
-
-        if ep % args.save_every == 0:
-            ckpt = os.path.join(args.outdir, f"ppo_ep{ep}")
-            ensure_dir(ckpt)
-            ppo.save_pretrained(ckpt)
-            logging.info("[SAVE] checkpoint -> %s", ckpt)
-        maybe_cuda_gc(tag=f"[ep={ep}]")
-
-    final_dir = os.path.join(args.outdir, f"ppo_final_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-    ensure_dir(final_dir)
-    ppo.save_pretrained(final_dir)
-    logging.info("[DONE] saved to: %s", final_dir)
-    # 关闭文件句柄
-    try:
-        if steps_fp: steps_fp.close()
-        if epis_fp:  epis_fp.close()
-    except Exception:
-        pass
-
+    # 可选：保存一次 checkpoint
+    ckpt = os.path.join(args.outdir, "ppo_final")
+    os.makedirs(ckpt, exist_ok=True)
+    ppo.save_pretrained(ckpt)
+    logging.info("[SAVE] checkpoint -> %s", ckpt)
 
 if __name__ == "__main__":
-    main()
+    main()替换为新版（TRL 0.21）：
 
+ppo.step(
+    queries=[q_ids[0]],
+    responses=[resp_ids],
+    scores=[torch.tensor(final_r, dtype=torch.float32, device=device)],
+    response_masks=[torch.ones_like(resp_ids, dtype=torch.bool)],
+)
