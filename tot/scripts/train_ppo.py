@@ -4,7 +4,6 @@ import os, sys, argparse, random, torch, json, logging
 from datetime import datetime
 from typing import List, Optional, Dict
 
-import torch.nn as nn
 from torch.utils.data import Dataset
 from transformers import AutoTokenizer, BitsAndBytesConfig, DataCollatorWithPadding, GenerationConfig
 from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
@@ -158,80 +157,7 @@ def build_policy_and_tokenizer(model_path: str, load_in_4bit: bool, load_in_8bit
     return policy, tok, qconf
 
 
-def rebind_env_llm_to_policy(env: TotEnv, policy, tok):
-    """让 env.agent.llm（hf_chat 包装器）共享 PPO 策略权重/分词器。"""
-    llm = getattr(env.agent, "llm", None)
-    if llm is None or not hasattr(llm, "invoke"):
-        raise RuntimeError("env.agent.llm 不存在或不兼容。请确认 --llm_backend=hf_chat。")
-    base = policy.pretrained_model if hasattr(policy, "pretrained_model") else policy
-    if hasattr(llm, "model"):     llm.model = base
-    if hasattr(llm, "tokenizer"): llm.tokenizer = tok
-    if hasattr(llm, "tok"):       llm.tok = tok
-    if hasattr(llm, "enc"):       llm.enc = tok
-    if hasattr(llm, "temperature"): llm.temperature = 0.0
-    logging.info("[Env] llm bound to policy: model=%s tok=%s", type(base).__name__, type(tok).__name__)
-
-
-# ---------------- TRL 0.21 兼容层 ----------------
-class _TinyRolloutDataset(Dataset):
-    """最小占位数据集：满足 TRL 0.21 的签名需求，不参与真实训练。"""
-    def __init__(self, tok, n=8):
-        self.tok = tok
-        self.n = n
-        self._sample = tok("hello", return_tensors="pt")
-    def __len__(self): return self.n
-    def __getitem__(self, idx):
-        return {
-            "input_ids": self._sample["input_ids"][0],
-            "attention_mask": self._sample["attention_mask"][0]
-        }
-
-class _PadCollator(DataCollatorWithPadding):
-    pass
-
-class _DummyRewardModel(nn.Module):
-    """占位 RM：返回全 0；真实奖励仍由环境给出并传入 ppo.step。"""
-    def __init__(self): super().__init__(); self.dummy = nn.Parameter(torch.zeros(1))
-    def forward(self, *args, **kwargs):
-        input_ids = kwargs.get("input_ids", None)
-        bsz = (input_ids.shape[0] if input_ids is not None
-               else (args[0].shape[0] if len(args)>0 and hasattr(args[0],"shape") else 1))
-        return torch.zeros(bsz, device=self.dummy.device, dtype=torch.float32)
-
-class _ValueModelWrapper(nn.Module):
-    """
-    让 value_model 看起来像一个 HuggingFace PreTrainedModel：
-    - base_model_prefix = "model"
-    - self.model 指向外部 backbone（冻结）
-    - self.config 同步 backbone.config
-    - 仅训练 v_head
-    """
-    base_model_prefix = "model"
-
-    def __init__(self, policy):
-        super().__init__()
-        pm = policy.pretrained_model if hasattr(policy, "pretrained_model") else policy
-        self.model = pm                              # 供 TRL 用于 getattr(value_model, value_model.base_model_prefix)
-        self.config = getattr(pm, "config", None)    # 兼容性：有些地方会访问 .config
-        hidden = int(getattr(self.config, "hidden_size", getattr(self.config, "hidden_dim", 4096)))
-        # 冻结骨干，只训练 v_head
-        for p in self.model.parameters():
-            p.requires_grad = False
-        self.v_head = nn.Linear(hidden, 1, bias=False)
-
-    def forward(self, input_ids=None, attention_mask=None, **kwargs):
-        out = self.model(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)
-        values = self.v_head(out.last_hidden_state).squeeze(-1)  # (B, T)
-        return values
-
-    # 一些 HF 接口的薄封装，防止下游偶尔取用
-    def get_input_embeddings(self):
-        return self.model.get_input_embeddings()
-
-    def set_input_embeddings(self, new_emb):
-        return self.model.set_input_embeddings(new_emb)
-
-
+# ---------------- TRL generate/step 适配 ----------------
 def _ppo_generate(ppo, input_ids, **gen_kwargs):
     g = getattr(ppo, "generate", None)
     if callable(g): return g(input_ids, **gen_kwargs)
@@ -260,7 +186,7 @@ def _ensure_generation_config_on_wrapper(wrapper_model, tok):
             gen_cfg = GenerationConfig.from_model_config(base.config)
         except Exception:
             gen_cfg = GenerationConfig()
-    # 最后兜底补齐 eos/pad
+    # 兜底补齐 eos/pad
     if tok is not None:
         if getattr(gen_cfg, "eos_token_id", None) is None and tok.eos_token_id is not None:
             gen_cfg.eos_token_id = tok.eos_token_id
@@ -294,7 +220,7 @@ def load_qa_file(path: str) -> List[Dict[str, str]]:
 
 # ---------------- 主程序 ----------------
 def main():
-    ap = argparse.ArgumentParser("PPO training with TotEnv (TRL 0.21 兼容)")
+    ap = argparse.ArgumentParser("PPO training with TotEnv (TRL 原生)")
     # —— 与 run.sh 风格一致：位置参数 dataset + 输出目录 ——
     ap.add_argument("dataset", help="数据集名（tot/data/<dataset>/ 下应有 graph.json、data.json|jsonl）")
     ap.add_argument("outdir",  help="输出目录（保存 checkpoint/日志）")
@@ -312,7 +238,8 @@ def main():
     # —— 环境与奖励 ——
     ap.add_argument("--use-planner", action="store_true")
     ap.add_argument("--stage-reward", type=float, default=0.0)
-    ap.add_argument("--eval-mode", choices=["exact","gpt4"], default="exact")
+    # 这里 eval-mode 仅作为标志，TotEnv.final_reward 已强制用 GPT-4
+    ap.add_argument("--eval-mode", choices=["gpt4"], default="gpt4")
     # —— PEFT/LoRA ——
     ap.add_argument("--peft", default="none", choices=["none","lora","qlora"])
     ap.add_argument("--lora-r", type=int, default=16)
@@ -378,7 +305,7 @@ def main():
         attn_impl=args.attn_impl,
     )
 
-    # 2) PPO 配置（先默认构造，再按存在字段赋值，兼容 TRL 0.21 的 __init__）
+    # 2) PPO 配置（TRL 原生）
     ppo_cfg = PPOConfig()
     desired = {
         "learning_rate": args.lr,
@@ -397,7 +324,6 @@ def main():
                 setattr(ppo_cfg, k, v); supported.append(k)
             except Exception:
                 pass
-    # 如果 TRL 读取 stop_token_id，则给它一个默认（通常设成 eos）
     try:
         if getattr(ppo_cfg, "stop_token_id", None) is None and tok.eos_token_id is not None:
             setattr(ppo_cfg, "stop_token_id", tok.eos_token_id)
@@ -415,59 +341,50 @@ def main():
         quantization_config=(qconf if qconf is not None
                              else getattr(policy.pretrained_model, "quantization_config", None)),
     )
-    ref_base = ref.pretrained_model if hasattr(ref, "pretrained_model") else ref
-    logging.info("[REF] dtype=%s quant=%s",
-                 getattr(ref_base, "dtype", None),
-                 "4/8bit" if qconf is not None else "fp")
 
     # 3.5) **关键补丁**：给 policy/ref 包装器补上 generation_config，避免 PPOTrainer 报错
     _ensure_generation_config_on_wrapper(policy, tok)
     _ensure_generation_config_on_wrapper(ref, tok)
 
-    # 4) TRL 0.21 需要的占位对象
-    train_ds  = _TinyRolloutDataset(tok, n=8)
-    collator  = _PadCollator(tokenizer=tok, padding=True, return_tensors="pt")
-    device    = next(policy.parameters()).device
-    reward_m  = _DummyRewardModel().to(device)
-    value_m   = _ValueModelWrapper(policy).to(device)
-    # 冻结 policy 自带的 v_head（只训练 value_model 的 v_head）
-    try:
-        for p in policy.v_head.parameters():
-            p.requires_grad_(False)
-    except Exception:
-        pass
+    # 4) 数据占位（某些 TRL 版本要求 dataset/data_collator）
+    class _TinyRolloutDataset(Dataset):
+        def __init__(self, tok, n=8):
+            self.input_ids, self.attn = tok("hello", return_tensors="pt").values()
+            self.n = n
+        def __len__(self): return self.n
+        def __getitem__(self, idx):
+            return {"input_ids": self.input_ids[0], "attention_mask": self.attn[0]}
 
-    # 5) 初始化 PPOTrainer（TRL 0.21 固定签名）
+    train_ds  = _TinyRolloutDataset(tok, n=8)
+    collator  = DataCollatorWithPadding(tokenizer=tok, padding=True, return_tensors="pt")
+
+    # 5) 初始化 PPOTrainer（**原生**签名）
     ppo = PPOTrainer(
-        args=ppo_cfg,
-        processing_class=tok,
+        config=ppo_cfg,
         model=policy,
         ref_model=ref,
-        reward_model=reward_m,
-        train_dataset=train_ds,
-        value_model=value_m,
+        tokenizer=tok,
+        dataset=train_ds,
         data_collator=collator,
     )
     logging.info("[PPO] ready (TRL=%s).", getattr(__import__("trl"), "__version__", "?"))
 
-    # 6) 构建环境 & 绑定权重
+    # 6) 构建环境（TotEnv 保留，final reward 用 GPT-4）
     llm = get_llm_backend(args.llm_backend, model_path=args.model_path)
     env = TotEnv(
         dataset_name=args.dataset,
         llm=llm,
-        eval_mode=args.eval_mode,
+        eval_mode=args.eval_mode,   # 仅标志；_final_reward 已强制 GPT-4
         stage_reward=args.stage_reward,
         use_planner=args.use_planner,
     )
-    rebind_env_llm_to_policy(env, policy, tok)
-    logging.info("[Env] dataset=%s stage_reward=%.3f planner=%s", args.dataset, args.stage_reward, args.use_planner)
 
     # 反思阶段最大生成长度：缺省 = 2×action，且至少 96
     max_new_ref = (args.max_new_tokens_reflection
                    if args.max_new_tokens_reflection is not None
                    else max(96, args.max_new_tokens * 2))
 
-    # 7) 训练主循环（奖励/阶段逻辑保持不变）
+    # 7) 训练主循环
     traj_dir = os.path.join(args.outdir, "train_traj")
     for ep in range(1, args.max_episodes + 1):
         if qa_list := (load_qa_file(args.qa_file) if args.qa_file else []):
@@ -493,7 +410,7 @@ def main():
             if args.max_steps and step > args.max_steps:
                 break
 
-            # 用 chat 模板构造输入（env._prompt 已含系统指令；此处仅作单轮 user 包装）
+            # 直接把 env 的状态作为 user 内容构造输入
             msgs = [{"role": "user", "content": obs}]
             prompt_tensor = tok.apply_chat_template(
                 msgs, add_generation_prompt=True, return_tensors="pt"
@@ -506,7 +423,7 @@ def main():
             prompt_log_text = (prompt_in if args.dump_prompts_full
                                else _maybe_trunc(prompt_in, args.prompt_max_chars))
 
-            # 生成
+            # 生成（反思相位可更长）
             gen = _ppo_generate(
                 ppo,
                 prompt_tensor,
@@ -518,7 +435,7 @@ def main():
             new_tokens = gen[0, prompt_tensor.shape[1]:]
             raw_text = tok.decode(new_tokens, skip_special_tokens=True).strip()
 
-            # 与环境交互（奖励仍完全来自环境）
+            # 与环境交互（reward 由 TotEnv 给出；终局会调用 GPT-4 评分）
             action_payload = raw_text
             nxt, r, done, info = env.step(action_payload)
 
@@ -528,7 +445,7 @@ def main():
                 step_reward -= float(args.fail_penalty)
             total_r += step_reward
 
-            # PPO 单步更新
+            # PPO 单步更新（TRL 原生）
             _ppo_step(
                 ppo,
                 [prompt_tensor[0]],
@@ -604,3 +521,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
