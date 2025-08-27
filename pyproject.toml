@@ -36,9 +36,6 @@ dependencies = [
     "sentencepiece",
     "safetensors",
     "peft==0.11.1",
-    "trl>=0.7.0,<0.22",              # 自适配覆盖 0.7.x ~ 0.21.x
-    "bitsandbytes>=0.43.2,<0.44",    # 4bit + .to() 需要 >=0.43.2
-    "triton>=2.3.1,<2.4",
 
     # Torch：不要在此钉 CUDA 轮子；用命令行从官方 index-url 单独安装
     "torch>=2.2",
