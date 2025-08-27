@@ -299,6 +299,9 @@ def main():
     step_idx = 0
     penalty_map = build_penalty_map(args)
 
+    # ☆ 新增：上一条 thought 的缓存（仅用于“复制 action 奖励”）
+    prev_thought = None   # (query_tensor, response_tensor)
+
     try:
         while True:
             step_idx += 1
@@ -317,7 +320,7 @@ def main():
             # ☆ 只在“当前这一步出现错误码”时扣分（覆盖：action 出错 / thought 重复 / 反思纠正 JSON 解析失败）
             final_r, penalty, err_code = apply_error_shaping(float(base_r), info, penalty_map)
 
-            # PPO 单步更新（只对“响应 token”计 PPO/KL）
+            # 先更新本步（thought/action/reflection 都照常）
             ppo.step(
                 queries=[q_ids[0]],
                 responses=[resp_ids],
@@ -325,7 +328,22 @@ def main():
                 response_masks=[torch.ones_like(resp_ids, dtype=torch.bool)]
             )
 
-            # Debug：写 JSONL
+            # ☆ 唯一新增逻辑：如果本步是 action，复制同一份奖励给“上一条 thought”
+            if phase == "action" and prev_thought is not None:
+                tq, tr = prev_thought
+                ppo.step(
+                    queries=[tq],
+                    responses=[tr],
+                    scores=[torch.tensor(final_r, dtype=torch.float32, device=device)],
+                    response_masks=[torch.ones_like(tr, dtype=torch.bool)]
+                )
+                prev_thought = None  # 用过一次就清掉，避免下个 action 再吃一遍
+
+            # 若本步是 thought，则把它存为“上一条 thought”
+            if phase == "thought":
+                prev_thought = (q_ids[0], resp_ids)
+
+            # Debug：写 JSONL（保持原字段，不新增开关/字段）
             stats = dict(
                 t=step_idx,
                 phase_before=phase,
@@ -354,6 +372,7 @@ def main():
             # 下一轮
             if done:
                 obs, _, done, info = env.reset(sample="sequence")
+                prev_thought = None  # 开新 episode 时清空
             else:
                 obs = next_obs
 
@@ -371,3 +390,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
