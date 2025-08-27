@@ -1,9 +1,10 @@
+# -*- coding: utf-8 -*-
 # tot/chat_hf_wrapper.py
 from __future__ import annotations
 
 import os
 import logging
-from typing import Optional, Union
+from typing import Optional, Union, List, Dict
 
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
@@ -60,24 +61,53 @@ def _safe_load_model(model_path: str, **kw):
         raise
 
 
+def _get_base_lm(m: torch.nn.Module) -> torch.nn.Module:
+    """
+    取得“底座 LM”：若是 TRL 的 ValueHead 包装，则为 m.pretrained_model；否则就是 m 本体。
+    """
+    return getattr(m, "pretrained_model", m)
+
+
 class ChatHFWrapper:
-    """Hugging Face 模型的对话版 Wrapper（基于 chat_template），内置【可配置滑窗软截断，默认 16k】与 FA2 自动选择。"""
+    """
+    Hugging Face 模型的对话包装（基于官方 chat_template）。
+    关键改动：
+      - 支持外部注入已构建的模型/分词器（含带价值头的策略：AutoModelForCausalLMWithValueHead）。
+      - 生成永远调用“底座 LM”的 .generate()（避免误用 value head）。
+
+    典型用法：
+      # 训练/评测：已构建策略（带价值头）
+      wrap = ChatHFWrapper(model=policy, tokenizer=tok)
+      reply = wrap.invoke("你好")
+
+      # 纯推理：内部自行加载
+      wrap = ChatHFWrapper(model_path="meta-llama/Llama-3.1-8B-Instruct")
+      reply = wrap.invoke("给个 JSON 示例", expect_json=True)
+    """
 
     def __init__(
         self,
-        model_path: str,
+        model_path: Optional[str] = None,
+        *,
+        model: Optional[torch.nn.Module] = None,          # ★ 允许外部注入（可带价值头）
+        tokenizer: Optional[AutoTokenizer] = None,        # ★ 允许外部注入
         dtype: str = "auto",
         device_map: str = "auto",
         max_new_tokens: int = 256,
         load_in_4bit: bool = False,
+        trust_remote_code: bool = True,
     ):
-        # tokenizer
-        self.tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        # ---------- tokenizer ----------
+        if tokenizer is not None:
+            self.tok = tokenizer
+        else:
+            assert model_path, "Either `tokenizer` or `model_path` must be provided."
+            self.tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust_remote_code)
         # 兼容其他组件可能访问的属性名
         self.tokenizer = self.tok
         self.enc = self.tok
 
-        # 采样控制（默认不开，自动逻辑见 invoke）
+        # 采样默认（可被 invoke 的 gen_kw 覆盖）
         self.do_sample = os.getenv("TOT_DO_SAMPLE", "0") == "1"
         self.temperature = float(os.getenv("TOT_TEMPERATURE", "0.7"))
         self.top_p = float(os.getenv("TOT_TOP_P", "0.95"))
@@ -85,95 +115,99 @@ class ChatHFWrapper:
         # 注意力实现（自动检测 FA2）
         self.attn_impl = _auto_pick_attn_impl()
         torch_dtype = _pick_dtype(dtype)
+        common_kwargs = dict(trust_remote_code=trust_remote_code, device_map=device_map)
 
-        common_kwargs = dict(trust_remote_code=True, device_map=device_map)
-
-        if load_in_4bit:
-            bnb_cfg = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_compute_dtype=torch.bfloat16,
-            )
-            try:
-                self.model = _safe_load_model(
-                    model_path,
-                    quantization_config=bnb_cfg,
-                    attn_implementation=self.attn_impl,
-                    **common_kwargs,
-                )
-            except Exception:
-                # 4bit 兜底
-                self.model = _safe_load_model(
-                    model_path,
-                    quantization_config=bnb_cfg,
-                    attn_implementation="sdpa",
-                    **common_kwargs,
-                )
+        # ---------- model / base ----------
+        if model is not None:
+            # 复用外部模型（可能是带价值头的 TRL 包装器）
+            self.model = model
         else:
-            try:
-                self.model = _safe_load_model(
-                    model_path,
-                    torch_dtype=torch_dtype,
-                    low_cpu_mem_usage=True,
-                    attn_implementation=self.attn_impl,
-                    **common_kwargs,
-                )
-            except Exception:
-                # 非 4bit 兜底
-                self.model = _safe_load_model(
-                    model_path,
-                    torch_dtype=torch_dtype,
-                    low_cpu_mem_usage=True,
-                    attn_implementation="sdpa",
-                    **common_kwargs,
-                )
-
-        # 只在 reflection 阶段用 eager（可选）
-        self._eager_model = None
-        if os.getenv("TOT_EAGER_REFLECTION", "0") == "1" and self.attn_impl != "eager":
-            eager_kwargs = dict(**common_kwargs)
+            # 内部加载普通 CausalLM（推理场景）
             if load_in_4bit:
-                eager_kwargs["quantization_config"] = getattr(self.model, "quantization_config", None)
-            else:
-                eager_kwargs["torch_dtype"] = torch_dtype
-                eager_kwargs["low_cpu_mem_usage"] = True
-            try:
-                self._eager_model = AutoModelForCausalLM.from_pretrained(
-                    model_path, attn_implementation="eager", **eager_kwargs
+                bnb_cfg = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=torch.bfloat16,
                 )
-            except Exception as e:
-                logger.warning("TOT_EAGER_REFLECTION eager model load failed: %s", e)
+                try:
+                    self.model = _safe_load_model(
+                        model_path, quantization_config=bnb_cfg,
+                        attn_implementation=self.attn_impl, **common_kwargs
+                    )
+                except Exception:
+                    self.model = _safe_load_model(
+                        model_path, quantization_config=bnb_cfg,
+                        attn_implementation="sdpa", **common_kwargs
+                    )
+            else:
+                try:
+                    self.model = _safe_load_model(
+                        model_path, torch_dtype=torch_dtype,
+                        low_cpu_mem_usage=True,
+                        attn_implementation=self.attn_impl, **common_kwargs
+                    )
+                except Exception:
+                    self.model = _safe_load_model(
+                        model_path, torch_dtype=torch_dtype,
+                        low_cpu_mem_usage=True,
+                        attn_implementation="sdpa", **common_kwargs
+                    )
+
+        # ★ 统一“底座 LM”
+        self.base = _get_base_lm(self.model)
+
+        # 只在 reflection 阶段用 eager（可选；需要有 model_path）
+        self._eager_model = None
+        self._eager_base = None
+        if os.getenv("TOT_EAGER_REFLECTION", "0") == "1":
+            if model_path:
+                eager_kwargs = dict(**common_kwargs)
+                if load_in_4bit:
+                    eager_kwargs["quantization_config"] = getattr(self.model, "quantization_config", None)
+                else:
+                    eager_kwargs["torch_dtype"] = torch_dtype
+                    eager_kwargs["low_cpu_mem_usage"] = True
+                try:
+                    self._eager_model = AutoModelForCausalLM.from_pretrained(
+                        model_path, attn_implementation="eager", **eager_kwargs
+                    )
+                    self._eager_base = _get_base_lm(self._eager_model)
+                except Exception as e:
+                    logger.warning("TOT_EAGER_REFLECTION eager model load failed: %s", e)
+            else:
+                logger.warning("TOT_EAGER_REFLECTION is on but `model_path` is None; skip eager model.")
 
         # KV cache / pad id 规范化
         try:
-            if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
-                self.model.config.use_cache = True
+            if hasattr(self.base, "config") and hasattr(self.base.config, "use_cache"):
+                self.base.config.use_cache = True
         except Exception:
             pass
 
         # 统一解析出一个合法的 int pad_id
-        self.pad_id: int = self._resolve_pad_id(self.model)
+        self.pad_id: int = self._resolve_pad_id(self.base)
         try:
-            self.model.generation_config.pad_token_id = self.pad_id
+            # 尽量把 pad 写回 generation_config
+            self.base.generation_config.pad_token_id = self.pad_id
         except Exception:
             pass
 
-        # channels_last（对 transformer 影响不大，但不伤身）
+        # channels_last（微优化）
         try:
-            self.model.to(memory_format=torch.channels_last)
+            self.base.to(memory_format=torch.channels_last)
         except Exception:
             pass
 
         self.max_new_tokens = max_new_tokens
 
-        attn_impl = getattr(getattr(self.model, "config", None), "_attn_implementation", None)
+        attn_impl = getattr(getattr(self.base, "config", None), "_attn_implementation", None)
         torch_version = getattr(torch, "__version__", "0")
         cuda_version = getattr(getattr(torch, "version", None), "cuda", None)
         logger.warning(
             "LLM ready: attn=%s, dtype=%s, torch=%s cuda=%s, alloc_conf=%s, do_sample=%s, temp=%s, top_p=%s, pad_id=%s",
             attn_impl,
-            str(getattr(self.model, "dtype", torch_dtype)),
+            str(getattr(self.base, "dtype", torch_dtype)),
             torch_version,
             cuda_version,
             os.getenv("PYTORCH_CUDA_ALLOC_CONF"),
@@ -186,6 +220,9 @@ class ChatHFWrapper:
     # ---------- helpers ----------
 
     def _select_model(self, purpose: Optional[str]):
+        """
+        返回“用于本次生成”的模型对象（可能是 eager 版本），但最终都会被取底座。
+        """
         if (
             os.getenv("TOT_EAGER_REFLECTION", "0") == "1"
             and (purpose or "").lower() in {"reflection", "reflect", "self_reflection"}
@@ -194,7 +231,14 @@ class ChatHFWrapper:
             return self._eager_model
         return self.model
 
-    def _as_int_token_id(self, v: Union[int, list, tuple, None]) -> Optional[int]:
+    @staticmethod
+    def _first_device_of_module(m: torch.nn.Module) -> torch.device:
+        try:
+            return next(m.parameters()).device
+        except Exception:
+            return torch.device("cpu")
+
+    def _as_int_token_id(self, v: Union[int, List[int], tuple, None]) -> Optional[int]:
         if v is None:
             return None
         if isinstance(v, (list, tuple)):
@@ -240,7 +284,7 @@ class ChatHFWrapper:
 
     def _clip_input_ids(self, ids: torch.Tensor, mdl, guard_tokens: int) -> torch.Tensor:
         """
-        在 'ids' 层面做滑窗软截断（默认 16k）：保留前 TOT_CLIP_HEAD + 末尾剩余，确保总长 ≤ 预算。
+        在 token 级做滑窗软截断（默认 16k）：保留前 TOT_CLIP_HEAD + 末尾剩余，确保总长 ≤ 预算。
         - 预算 = min(TOT_CLIP_PROMPT_TOKENS, 模型ctx) - guard_tokens
         环境变量：
           * TOT_CLIP_PROMPT_TOKENS  (默认 16384)
@@ -248,7 +292,7 @@ class ChatHFWrapper:
           * TOT_GEN_GUARD_TOKENS    (默认 max_new_tokens + 64)
         """
         try:
-            B, L = ids.shape
+            _, L = ids.shape
         except Exception:
             return ids
 
@@ -276,6 +320,44 @@ class ChatHFWrapper:
 
     # ---------- core ----------
 
+    def build_query_ids(
+        self,
+        messages: List[Dict[str, str]],
+        device: Optional[torch.device] = None,
+        *,
+        add_generation_prompt: bool = True,
+        clip_guard_tokens: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        仅做“官方 chat 模板 → token ids”（可选 head+tail 截断）。
+        训练时建议使用它，再用 PPO/策略模型生成；推理也可直接用 invoke。
+        """
+        # 选择底座 LM 以获取设备/上下文
+        base = self.base
+        if device is None:
+            try:
+                device = getattr(base, "device", None) or self._first_device_of_module(base)
+            except Exception:
+                device = torch.device("cpu")
+
+        try:
+            ids = self.tok.apply_chat_template(
+                messages,
+                add_generation_prompt=add_generation_prompt,
+                return_tensors="pt"
+            ).to(device)
+        except TypeError:
+            text = self.tok.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=add_generation_prompt
+            )
+            ids = self.tok(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+
+        # 可选：滑窗软截断
+        guard = int(os.getenv("TOT_GEN_GUARD_TOKENS",
+                              str((clip_guard_tokens if clip_guard_tokens is not None else self.max_new_tokens) + 64)))
+        ids = self._clip_input_ids(ids, base, guard_tokens=guard)
+        return ids
+
     def invoke(
         self,
         prompt: str,
@@ -285,26 +367,29 @@ class ChatHFWrapper:
         json_object: Optional[bool] = None,
         **gen_kw,
     ) -> str:
-        if expect_json and (json_object is None or json_object is True):
-            # 本地 chat 模型同样依赖提示词约束纯 JSON 输出
-            prompt = prompt.rstrip() + "\n\n(Respond in pure JSON only.)"
-
+        """
+        推理接口：走官方 chat 模板；生成**总用底座 LM**（避免 value head）。
+        训练阶段不建议用本方法（请用 PPO/Trainer.generate）。
+        """
         mdl = self._select_model(purpose)
+        base = _get_base_lm(mdl)  # ★ 底座 LM
 
+        # 设备
+        device = getattr(base, "device", None) or self._first_device_of_module(base)
+
+        # 构造对话 ids（只留一轮 user；有需要你可在外部传入 system/assistant 历史再用 build_query_ids）
         msgs = [{"role": "user", "content": prompt}]
-        # 用 chat_template 获取 ids，并与所选模型对齐到同一 device
-        ids = self.tok.apply_chat_template(
-            msgs, add_generation_prompt=True, return_tensors="pt"
-        ).to(mdl.device)
+        ids = self.build_query_ids(
+            msgs, device=device, add_generation_prompt=True,
+            clip_guard_tokens=int(gen_kw.get("max_new_tokens", self.max_new_tokens)) + 64
+        )
 
-        # 生成参数（默认不开采样）
+        # 生成参数（默认不开采样，可由 env/调用方覆盖）
         gen = dict(
             max_new_tokens=self.max_new_tokens,
             pad_token_id=self.pad_id,
             use_cache=True,
         )
-
-        # 允许 run.py/外部覆盖 self.do_sample/temperature/top_p
         do_sample_flag = bool(self.do_sample) or (os.getenv("TOT_DO_SAMPLE", "0") == "1")
         if do_sample_flag:
             gen.update(
@@ -312,12 +397,10 @@ class ChatHFWrapper:
                 temperature=float(self.temperature),
                 top_p=float(self.top_p),
             )
-
-        # 合并调用方传入的生成参数（GraphAgent 会把 CLI 的 temperature 传进来）
+        # 合并调用方参数
         gen.update(gen_kw)
 
-        # ---- 采样参数清洗：兼容 transformers 要求 temperature > 0 ----
-        # 读取 t / tp 为浮点或 None
+        # 采样参数清洗
         t = gen.get("temperature", None)
         tp = gen.get("top_p", None)
         try:
@@ -328,74 +411,46 @@ class ChatHFWrapper:
             tp = float(tp) if tp is not None else None
         except Exception:
             tp = None
-
-        # ⭐ 自动开启采样：只要显式给了 t>0 或 tp<1
         if not gen.get("do_sample", False):
             if (t is not None and t > 0.0) or (tp is not None and tp < 1.0):
                 gen["do_sample"] = True
-
-        # 不采样时，移除 temperature 与 top_p（避免 HF 仍注入 logits processors）
         if not gen.get("do_sample", False):
             if t is None or t <= 0.0:
                 gen.pop("temperature", None)
             if tp is not None and tp < 1.0:
                 gen.pop("top_p", None)
         else:
-            # 采样但 t<=0 的话给一个正的回退温度（用 wrapper 的默认或 0.2）
             if t is None or t <= 0.0:
                 fallback_t = self.temperature if (self.temperature and self.temperature > 0) else 0.2
                 gen["temperature"] = float(fallback_t)
 
-        # -------------------------------------------------------------
-
-        # 最后统一清洗 pad_token_id，确保是 int
+        # 最后统一清洗 pad_token_id
         p = gen.get("pad_token_id", self.pad_id)
         p = self._as_int_token_id(p)
         gen["pad_token_id"] = p if p is not None else self.pad_id
 
-        # ===== 滑窗软截断（head+tail, 默认 16k）=====
-        guard_tokens = int(os.getenv(
-            "TOT_GEN_GUARD_TOKENS",
-            str(int(gen.get("max_new_tokens", self.max_new_tokens)) + 64)
-        ))
-        pre_L = ids.shape[-1]
-        ids = self._clip_input_ids(ids, mdl, guard_tokens)
-        post_L = ids.shape[-1]
-
-        logger.debug(
-            "[LLM] phase=%s prompt_tokens=%s%s",
-            purpose or "-", post_L, "" if post_L == pre_L else f" (clipped from {pre_L})"
-        )
-        logger.debug(
-            "[LLM.gen] do_sample=%s temp=%s top_p=%s max_new_tokens=%s",
-            gen.get("do_sample"), gen.get("temperature"),
-            gen.get("top_p"), gen.get("max_new_tokens")
-        )
-
-        # 重新创建 mask（因 ids 可能被截断）
+        # attention mask
         try:
             attn_mask = torch.ones_like(ids, dtype=torch.long, device=ids.device)
         except Exception:
             pad_id = getattr(self, "pad_id", 0)
             try:
-                attn_mask = (ids != pad_id).to(
-                    dtype=torch.long, device=getattr(ids, "device", None)
-                )
+                attn_mask = (ids != pad_id).to(dtype=torch.long, device=getattr(ids, "device", None))
             except Exception:
                 attn_mask = ids
 
+        # 真正生成：★ 用底座 LM（与是否带 value head 无关）
         inf_ctx = getattr(torch, "inference_mode", None)
         from contextlib import nullcontext
         ctx = inf_ctx() if callable(inf_ctx) else nullcontext()
         with ctx:
             try:
-                out = mdl.generate(input_ids=ids, attention_mask=attn_mask, **gen)
+                out = base.generate(input_ids=ids, attention_mask=attn_mask, **gen)
             except TypeError:
-                out = mdl.generate(ids, attention_mask=attn_mask, **gen)
+                out = base.generate(ids, attention_mask=attn_mask, **gen)
 
         reply = self.tok.decode(out[0][ids.shape[-1]:], skip_special_tokens=True).strip()
 
-        # 可选：每次生成后轻清理（默认关）
         if os.getenv("TOT_CUDA_GC_SINGLE", "0") == "1":
             try:
                 torch.cuda.empty_cache()
@@ -404,8 +459,9 @@ class ChatHFWrapper:
             except Exception:
                 pass
 
-        # 显式释放局部对象
+        # 回收局部
         del ids, attn_mask, out
         return reply
+
 
 
