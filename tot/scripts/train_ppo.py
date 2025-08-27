@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 
-import os, sys, argparse, random, torch, json, logging
+import os, sys, argparse, random, torch, json, logging, inspect
 from datetime import datetime
 from typing import List, Optional, Dict
 
+import trl
 from torch.utils.data import Dataset
 from transformers import AutoTokenizer, BitsAndBytesConfig, DataCollatorWithPadding, GenerationConfig
 from trl import AutoModelForCausalLMWithValueHead, PPOConfig, PPOTrainer
@@ -277,6 +278,12 @@ def main():
 
     set_seed(args.seed)
     setup_logging(args.outdir, args.loglevel)
+    logging.info(
+        "[Versions] transformers=%s | trl=%s | accelerate=%s",
+        getattr(__import__('transformers'), '__version__', '?'),
+        getattr(trl, '__version__', '?'),
+        getattr(__import__('accelerate'), '__version__', '?'),
+    )
     os.makedirs(args.outdir, exist_ok=True)
 
     # I/O：debug JSONL
@@ -358,16 +365,35 @@ def main():
     train_ds  = _TinyRolloutDataset(tok, n=8)
     collator  = DataCollatorWithPadding(tokenizer=tok, padding=True, return_tensors="pt")
 
-    # 5) 初始化 PPOTrainer（**原生**签名）
+    # 5) 初始化 PPOTrainer（TRL 0.21.x 兼容：args + processing_class 优先）
+    sig = inspect.signature(PPOTrainer.__init__)
+    kwargs = {}
+
+    # 处理 tokenizer/processing_class 参数名差异
+    if "processing_class" in sig.parameters:
+        kwargs["processing_class"] = tok
+    elif "tokenizer" in sig.parameters:
+        kwargs["tokenizer"] = tok
+    else:
+        raise RuntimeError("当前 TRL 版本不暴露 tokenizer/processing_class 参数，请检查 trl 版本。")
+
+    # 处理 dataset 参数名差异
+    if "train_dataset" in sig.parameters:
+        kwargs["train_dataset"] = train_ds
+    elif "dataset" in sig.parameters:
+        kwargs["dataset"] = train_ds
+    else:
+        raise RuntimeError("当前 TRL 版本不接受 dataset/train_dataset 参数，请检查 trl 版本。")
+
+    # 最终构造（关键：用 args= 而不是 config=）
     ppo = PPOTrainer(
-        config=ppo_cfg,
+        args=ppo_cfg,            # ← 由 config= 改为 args=
         model=policy,
         ref_model=ref,
-        tokenizer=tok,
-        dataset=train_ds,
         data_collator=collator,
+        **kwargs,
     )
-    logging.info("[PPO] ready (TRL=%s).", getattr(__import__("trl"), "__version__", "?"))
+    logging.info("[PPO] ready (TRL=%s).", getattr(__import__('trl'), "__version__", '?'))
 
     # 6) 构建环境（TotEnv 保留，final reward 用 GPT-4）
     llm = get_llm_backend(args.llm_backend, model_path=args.model_path)
