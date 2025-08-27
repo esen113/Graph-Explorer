@@ -319,10 +319,10 @@ def main():
 
             # PPO 单步更新（只对“响应 token”计 PPO/KL）
             ppo.step(
-                query_tensors=[q_ids[0]],
-                response_tensors=[resp_ids],
-                rewards=[torch.tensor(final_r, dtype=torch.float32, device=device)],
-                masks=[torch.ones_like(resp_ids, dtype=torch.bool)]
+                queries=[q_ids[0]],
+                responses=[resp_ids],
+                scores=[torch.tensor(final_r, dtype=torch.float32, device=device)],
+                response_masks=[torch.ones_like(resp_ids, dtype=torch.bool)]
             )
 
             # Debug：写 JSONL
@@ -370,11 +370,4 @@ def main():
     logging.info("[SAVE] checkpoint -> %s", ckpt)
 
 if __name__ == "__main__":
-    main()替换为新版（TRL 0.21）：
-
-ppo.step(
-    queries=[q_ids[0]],
-    responses=[resp_ids],
-    scores=[torch.tensor(final_r, dtype=torch.float32, device=device)],
-    response_masks=[torch.ones_like(resp_ids, dtype=torch.bool)],
-)
+    main()
