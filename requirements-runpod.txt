@@ -1,27 +1,29 @@
-# === Core HF stack (pinned to your working set) ===
+# --- PyTorch + CUDA 12.4 ---
+# 用你的 install_torch_cu124.sh 安装 torch/vision/audio 之后，再装下面这些 Python 包
+
 transformers==4.55.4
-accelerate==1.4.0
 trl==0.21.0
 peft==0.11.1
+accelerate>=0.28,<0.35        # ← 修正
 huggingface-hub==0.34.4
-langchain==0.1.16
-langchain-openai==0.1.0
 safetensors==0.4.5
 tiktoken==0.7.0
-openai>=1,<2                    # 你既用 hf_chat 也有 OpenAIWrapper，就保留大版本锁
+openai>=1,<2
 
-# === Quantization / Low VRAM ===
-bitsandbytes==0.45.2
+# 量化 / 低显存
+bitsandbytes==0.45.2          # CUDA 12.x 适配；若本机 CUDA=12.1 也能用
+# 可选（不用也行；你 wrapper 会自动回退到 SDPA）
+# flash-attn==2.5.8.post1     # 需要与本机 CUDA/编译工具链匹配，装不动就别装
 
-# === Retrieval / Embeddings ===
+# Retrieval / Embeddings
 sentence-transformers==2.7.0
 faiss-cpu==1.8.0.post1 ; platform_machine != "arm64"
 
-# === Datasets (pulled by TRL; 固定以提高可重复性) ===
-datasets==4.0.0
-pyarrow==21.0.0
+# Datasets
+datasets>=2.18,<3             # ← 修正
+pyarrow>=14,<17               # ← 修正（例如 15.x）
 
-# === Utilities ===
+# Utilities
 tqdm==4.66.4
 jsonlines==4.0.0
 networkx==3.2.1
@@ -30,3 +32,8 @@ pandas==2.2.2
 inflect==7.2.1
 gdown==5.2.0
 sentencepiece==0.2.0
+
+# LangChain（保留）
+langchain==0.1.16
+langchain-openai==0.1.0
+
