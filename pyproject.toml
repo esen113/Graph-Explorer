@@ -35,7 +35,6 @@ dependencies = [
     "huggingface-hub>=0.23",
     "sentencepiece",
     "safetensors",
-    "peft==0.11.1",
 
     # Torch：不要在此钉 CUDA 轮子；用命令行从官方 index-url 单独安装
     "torch>=2.2",
