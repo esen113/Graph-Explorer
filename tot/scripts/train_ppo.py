@@ -1,17 +1,18 @@
 # -*- coding: utf-8 -*-
 # 说明：
 # - 只惩罚“出错的输出”（action/重复 thought/反思里的纠正 JSON 仍 parse fail），不惩罚“处在 reflection 相位”的步。
-# - 支持 GPT4 优先 + EM 兜底的终局奖励（可开关）。
+# - 默认把第 n 步 action 的奖励复制一份给它的上步 n‑1 thought（无开关）。
+# - 适配 TRL 0.21（PPOTrainer(args=..., processing_class=...) + step(..., scores, response_masks)）。
 # - 支持 4bit/LoRA，chat 模板/普通模式编码切换，调试日志完整。
 
-import os, json, time, logging, argparse
+import os, json, logging, argparse
 import torch
 from trl import PPOConfig, PPOTrainer, AutoModelForCausalLMWithValueHead, create_reference_model
 from transformers import AutoTokenizer, BitsAndBytesConfig
 from peft import LoraConfig
 
-from tot.chat_hf_wrapper import ChatHFWrapper   # ☆ 用于对话模板编码（支持注入已有策略，生成走底座 LM）
-from your_pkg.tot_env import TotEnv             # ☆ 你的环境
+from tot.chat_hf_wrapper import ChatHFWrapper   # 用于对话模板编码（支持注入已有策略，生成走底座 LM）
+from your_pkg.tot_env import TotEnv             # 你的环境
 
 # -------------------- logging --------------------
 def setup_logger():
@@ -54,6 +55,11 @@ def build_policy_and_tok(model_id, load_in_4bit=False, lora=None, dtype="bf16", 
         )
 
     # 4) 策略（带价值头）
+    #    注意：直接把注意力实现通过 from_pretrained 的参数传下去，避免改 config._attn_implementation 不生效
+    attn_impl_resolved = (
+        "flash_attention_2" if attn_impl == "flash2"
+        else attn_impl if attn_impl in {"sdpa", "eager", "auto"} else "auto"
+    )
     policy = AutoModelForCausalLMWithValueHead.from_pretrained(
         model_id,
         device_map="auto",
@@ -61,15 +67,13 @@ def build_policy_and_tok(model_id, load_in_4bit=False, lora=None, dtype="bf16", 
         quantization_config=qconf,
         peft_config=peft_cfg,
         trust_remote_code=True,
+        attn_implementation=attn_impl_resolved,
     )
+
     base = getattr(policy, "pretrained_model", policy)
     try:
-        # 训练更稳：反向关闭 use_cache（生成时 PPO 会处理）
+        # 训练更稳：反向关闭 use_cache（生成时无妨）
         base.config.use_cache = False
-        if attn_impl == "flash2":
-            base.config._attn_implementation = "flash_attention_2"
-        elif attn_impl == "sdpa":
-            base.config._attn_implementation = "sdpa"
     except Exception:
         pass
 
@@ -90,9 +94,9 @@ def build_ref(policy):
 # -------------------- 训练期 reward 函数 --------------------
 def install_reward_fn(env_class: type, mode: str = "gpt4_em"):
     """
-    在不改环境源码的前提下，猴补 TotEnv._final_reward：
+    猴补 TotEnv._final_reward：
       - gpt4_em：GPT4 打分优先，异常/不可用时回退 EM；最终取 max(EM, GPT)
-      - em：仅 EM（便宜且可重复）
+      - em：仅 EM
     """
     from tot.agent.GraphAgent import EM as _EM
     try:
@@ -191,6 +195,23 @@ def print_trainable_summary(policy):
     if not has_lora:
         logging.info("[LoRA] no trainable lora modules detected")
 
+# -------------------- save helper --------------------
+def save_ckpt(ppo: PPOTrainer, policy, path: str):
+    os.makedirs(path, exist_ok=True)
+    try:
+        # 新版 TRL
+        ppo.save_model(path)
+        logging.info("[SAVE] checkpoint via PPOTrainer.save_model -> %s", path)
+        return
+    except Exception:
+        pass
+    try:
+        # 兜底：只存策略模型（含 value head/LoRA 适配器）
+        policy.save_pretrained(path)
+        logging.info("[SAVE] checkpoint via policy.save_pretrained -> %s", path)
+    except Exception as e:
+        logging.warning("[SAVE] failed: %s", e)
+
 # -------------------- main --------------------
 def main():
     setup_logger()
@@ -207,7 +228,7 @@ def main():
 
     ap.add_argument("--temperature", type=float, default=0.7)
 
-    # PPO
+    # PPO（注意：TRL 0.21 用 num_ppo_epochs/kl_coef）
     ap.add_argument("--lr", type=float, default=5e-6)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--mini-batch", type=int, default=4)
@@ -239,7 +260,7 @@ def main():
 
     # 1) 策略/分词器（含量化/LoRA）
     lora_cfg = dict(r=16, alpha=32, dropout=0.05) if args.use_lora else None
-    policy, tok, qconf = build_policy_and_tok(
+    policy, tok, _ = build_policy_and_tok(
         args.model_id, load_in_4bit=args.load_in_4bit, lora=lora_cfg, dtype=args.dtype, attn_impl=args.attn_impl
     )
     if tok.pad_token_id is None:
@@ -249,7 +270,7 @@ def main():
     # 2) 参考（KL）
     ref = build_ref(policy)
 
-    # 3) PPO
+    # 3) PPO（TRL 0.21：用 args= + processing_class=）
     ppo_cfg = PPOConfig(
         learning_rate=args.lr,
         batch_size=args.batch_size,
@@ -259,21 +280,19 @@ def main():
         kl_estimator="k1",
         logging_steps=args.print_every,
     )
-    ppo = PPOTrainer(config=ppo_cfg, model=policy, ref_model=ref, tokenizer=tok)
+    ppo = PPOTrainer(args=ppo_cfg, model=policy, ref_model=ref, processing_class=tok)
     device = ppo.accelerator.device
 
     # 4) 环境（注入同一策略到 ChatHFWrapper：生成统一走底座 LM，不用价值头）
     chat_helper = ChatHFWrapper(model=policy, tokenizer=tok)
-    # 训练期：装载“GPT4优先 + EM兜底”或“纯 EM”奖励
     install_reward_fn(TotEnv, mode=args.reward_metric)
-
     env = TotEnv(
         dataset_name=args.dataset,
         llm=chat_helper,
         external_thought=True,
         external_reflection=True,
-        stage_reward=0.0,         # 如需阶段奖励，可在这里设置
-        eval_mode="gpt4",         # 仅标签；最终奖励由我们猴补的 _final_reward 决定
+        stage_reward=0.0,
+        eval_mode="gpt4",   # 标签而已；真正的终局奖励由我们猴补的 _final_reward 决定
     )
 
     # 5) 生成参数（按当前相位选择 max_new_*）
@@ -298,51 +317,52 @@ def main():
     step_idx = 0
     penalty_map = build_penalty_map(args)
 
-    # ☆ 新增：上一条 thought 的缓存（仅用于“复制 action 奖励”）
+    # 上一条 thought 的缓存（无开关）：用于把“当前 action 的奖励”复制给“上一 thought”
     prev_thought = None   # (query_tensor, response_tensor)
 
     try:
         while True:
             step_idx += 1
             phase = info.get("phase", "action")  # 本步要生成的相位
-            q_ids = encode_query(obs, tok, device, args.chat_template, chat_helper)
+            q_ids = encode_query(obs, tok, device, args.chat_template, chat_helper)  # shape: [1, L]
 
-            # 生成（用 PPO 的 generate；内部会对齐 dtype/设备。采样只走“响应段”）
+            # —— 生成：直接用底座 LM，避免 ppo.generate 的版本差异 —— #
+            base_lm = getattr(ppo.model, "pretrained_model", ppo.model)
             with torch.no_grad():
-                out_ids = ppo.generate(q_ids, **cur_gen_kwargs(phase))
-            resp_ids = out_ids[0, q_ids.size(1):]
+                out_ids = base_lm.generate(input_ids=q_ids, **cur_gen_kwargs(phase))
+            resp_ids = out_ids[0, q_ids.size(1):]  # 仅“新生成”的响应
             response = tok.decode(resp_ids, skip_special_tokens=True)
 
-            # 环境交互 -> 奖励（镜像奖励已在 env 内部处理）
+            # 环境交互 -> 基础奖励
             next_obs, base_r, done, info = env.step(response)
 
-            # ☆ 只在“当前这一步出现错误码”时扣分（覆盖：action 出错 / thought 重复 / 反思纠正 JSON 解析失败）
+            # 只在“当前这一步出现错误码”时扣分
             final_r, penalty, err_code = apply_error_shaping(float(base_r), info, penalty_map)
 
-            # 先更新本步（thought/action/reflection 都照常）
+            # 1) 先更新本步（thought/action/reflection 都照常）
             ppo.step(
                 queries=[q_ids[0]],
                 responses=[resp_ids],
                 scores=[torch.tensor(final_r, dtype=torch.float32, device=device)],
-                response_masks=[torch.ones_like(resp_ids, dtype=torch.bool)]
+                response_masks=[torch.ones_like(resp_ids, dtype=torch.long)]
             )
 
-            # ☆ 唯一新增逻辑：如果本步是 action，复制同一份奖励给“上一条 thought”
+            # 2) 如果本步是 action，复制同一份奖励给“上一条 thought”
             if phase == "action" and prev_thought is not None:
                 tq, tr = prev_thought
                 ppo.step(
                     queries=[tq],
                     responses=[tr],
                     scores=[torch.tensor(final_r, dtype=torch.float32, device=device)],
-                    response_masks=[torch.ones_like(tr, dtype=torch.bool)]
+                    response_masks=[torch.ones_like(tr, dtype=torch.long)]
                 )
-                prev_thought = None  # 用过一次就清掉，避免下个 action 再吃一遍
+                prev_thought = None  # 用过一次就清掉
 
             # 若本步是 thought，则把它存为“上一条 thought”
             if phase == "thought":
                 prev_thought = (q_ids[0], resp_ids)
 
-            # Debug：写 JSONL（保持原字段，不新增开关/字段）
+            # Debug：写 JSONL
             stats = dict(
                 t=step_idx,
                 phase_before=phase,
@@ -381,11 +401,9 @@ def main():
     finally:
         f.close()
 
-    # 可选：保存一次 checkpoint
+    # 保存 checkpoint（双路兜底）
     ckpt = os.path.join(args.outdir, "ppo_final")
-    os.makedirs(ckpt, exist_ok=True)
-    ppo.save_pretrained(ckpt)
-    logging.info("[SAVE] checkpoint -> %s", ckpt)
+    save_ckpt(ppo, policy, ckpt)
 
 if __name__ == "__main__":
     main()
