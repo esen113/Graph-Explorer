@@ -16,11 +16,37 @@ from trl import (
     AutoModelForCausalLMWithValueHead,
     create_reference_model,
 )
-from transformers import AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoTokenizer, BitsAndBytesConfig, GenerationConfig
 from peft import LoraConfig
 
 from tot.chat_hf_wrapper import ChatHFWrapper   # 用于对话模板编码（支持注入已有策略，生成走底座 LM）
 from your_pkg.tot_env import TotEnv             # 你的环境
+
+
+def ensure_generation_config_on_wrapper(wrapper_model, tok):
+    """
+    给 TRL 的 AutoModelForCausalLMWithValueHead（或 PEFT 包装）补上 .generation_config。
+    优先取到底座 LM 的 generation_config；没有就从 config 构造；最后兜底一个空的。
+    并把 eos/pad token id 用 tokenizer 补齐。
+    """
+    base = getattr(wrapper_model, "pretrained_model", wrapper_model)
+    gen_cfg = getattr(wrapper_model, "generation_config", None)
+    if gen_cfg is None:
+        gen_cfg = getattr(base, "generation_config", None)
+    if gen_cfg is None and hasattr(base, "config"):
+        try:
+            gen_cfg = GenerationConfig.from_model_config(base.config)
+        except Exception:
+            gen_cfg = GenerationConfig()
+
+    # 补齐 eos/pad
+    if tok is not None:
+        if getattr(gen_cfg, "eos_token_id", None) is None and tok.eos_token_id is not None:
+            gen_cfg.eos_token_id = tok.eos_token_id
+        if getattr(gen_cfg, "pad_token_id", None) is None and tok.pad_token_id is not None:
+            gen_cfg.pad_token_id = tok.pad_token_id
+
+    wrapper_model.generation_config = gen_cfg
 
 
 # -------------------- logging --------------------
@@ -279,12 +305,14 @@ def main():
     policy, tok = build_policy_and_tok(
         args.model_id, load_in_4bit=args.load_in_4bit, lora=lora_cfg, dtype=args.dtype, attn_impl=args.attn_impl
     )
+    ensure_generation_config_on_wrapper(policy, tok)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
     print_trainable_summary(policy)
 
     # 2) 参考（KL）
     ref = build_ref(policy)
+    ensure_generation_config_on_wrapper(ref, tok)
 
     # 3) PPO（TRL 0.21：必须补齐 reward_model / value_model / train_dataset）
     ppo_cfg = PPOConfig(
@@ -296,6 +324,8 @@ def main():
         kl_estimator="k1",
         logging_steps=args.print_every,
     )
+    if hasattr(ppo_cfg, "stop_token_id") and tok.eos_token_id is not None:
+        ppo_cfg.stop_token_id = tok.eos_token_id
     # 最小占位 reward_model & train_dataset（不走官方管线，只为过构造参数）
     reward_model = nn.Identity()
     train_dataset = Dataset.from_dict({"prompt": ["_"]})
