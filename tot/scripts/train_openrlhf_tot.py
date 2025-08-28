@@ -8,35 +8,22 @@ OpenRLHF + ToT Env: Online PPO with multi-phase (thought/action/reflection).
   (2) RewardComputer：把 actor 的 response_text 回灌 env.step()，得到 base_r、info，应用“只罚出错步”的奖励整形；
       若当前步为 action，则把同一份 final_r 镜像给上一条 thought（队列记账）。
 
-- KL / PPO 更新：
-  由 OpenRLHF 的 PPO 引擎完成。我们构造经验条目：
+- KL / PPO 更新：由 OpenRLHF 的 PPO 引擎完成。
+  我们构造经验条目：
     {input_ids, attention_mask, response_mask, rewards, metas}
-  其中 input_ids = concat(prompt_ids, response_ids)，只在 response 段计算 logprob/KL/优势；
-  参考模型 ref 由 TRL 的 create_reference_model 复制冻结，兼容 HF 新模型/LoRA/4bit。
+  input_ids = concat(prompt_ids, response_ids)，只在 response 段计算 logprob/KL/优势。
 
-- 保留：
-  * bitsandbytes 4bit、QLoRA 目标模块
-  * chat 模板编码 or 普通编码
-  * attention_mask 显式传入
-  * Debug JSONL 字段与旧版一致
-  * 保存 checkpoint（优先走引擎的 save_model；兜底保存策略模型）
-
-依赖：
-  pip install openrlhf  accelerate transformers datasets peft bitsandbytes trl
-
-注：OpenRLHF 不同版本 Trainer/ExperienceMaker 的入口可能有细微差异。本脚本做了“多候选导入+运行时探测”，
-    如仍不匹配，请在 “# [ENGINE HOOK]” 注释附近按你的版本改 1~2 行即可。
+- 保留：bitsandbytes 4bit、QLoRA、chat 模板编码、显式 attention_mask、Debug JSONL、checkpoint 保存。
 """
 
-import os, sys, json, time, math, logging, argparse
+import os, json, logging, argparse, random
 from dataclasses import dataclass
 from typing import List, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
-from datasets import Dataset
 
-# —— HF & TRL（仅用于：带价值头的策略加载 + 参考模型克隆）——
+# —— HF & TRL（用于：带价值头策略 + 参考模型克隆）——
 from transformers import AutoTokenizer, BitsAndBytesConfig, GenerationConfig
 from trl import AutoModelForCausalLMWithValueHead, create_reference_model
 
@@ -52,6 +39,27 @@ from tot.env.rl_env import TotEnv
 
 def setup_logger():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+
+def set_global_flags():
+    # 提升吞吐（可选）
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+
+
+def seed_everything(seed: int):
+    random.seed(seed)
+    try:
+        import numpy as np
+        np.random.seed(seed)
+    except Exception:
+        pass
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 def ensure_generation_config_on_wrapper(wrapper_model, tok):
@@ -71,11 +79,23 @@ def ensure_generation_config_on_wrapper(wrapper_model, tok):
     wrapper_model.generation_config = gen_cfg
 
 
+def _resolve_attn_impl(attn_impl: str) -> str:
+    # flash2 → 只有在安装了 flash-attn 时使用，否则回退到 sdpa
+    if attn_impl == "flash2":
+        try:
+            import flash_attn  # noqa: F401
+            return "flash_attention_2"
+        except Exception:
+            logging.warning("[ATTN] flash-attn not found, fallback to sdpa.")
+            return "sdpa"
+    return attn_impl if attn_impl in {"sdpa", "eager", "auto"} else "auto"
+
+
 def build_policy_and_tok(model_id: str, load_in_4bit=False, lora=None, dtype="bf16", attn_impl="auto"):
     # 1) tokenizer
     tok = AutoTokenizer.from_pretrained(model_id, use_fast=True, trust_remote_code=True)
     if tok.pad_token_id is None:
-        tok.pad_token_id = tok.eos_token_id
+        tok.pad_token_id = tok.eos_token_id if tok.eos_token_id is not None else 0
 
     # 2) dtype
     if dtype == "bf16":
@@ -88,11 +108,12 @@ def build_policy_and_tok(model_id: str, load_in_4bit=False, lora=None, dtype="bf
     # 3) quantization
     qconf = None
     if load_in_4bit:
+        compute_dtype = torch.bfloat16 if dtype == "bf16" else (torch.float16 if dtype == "fp16" else torch.float32)
         qconf = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16
+            bnb_4bit_compute_dtype=compute_dtype
         )
 
     # 4) LoRA
@@ -107,12 +128,8 @@ def build_policy_and_tok(model_id: str, load_in_4bit=False, lora=None, dtype="bf
             task_type="CAUSAL_LM"
         )
 
-    attn_impl_resolved = (
-        "flash_attention_2" if attn_impl == "flash2"
-        else attn_impl if attn_impl in {"sdpa", "eager", "auto"} else "auto"
-    )
-
     # 5) policy with value head
+    attn_impl_resolved = _resolve_attn_impl(attn_impl)
     policy = AutoModelForCausalLMWithValueHead.from_pretrained(
         model_id,
         device_map="auto",
@@ -393,10 +410,8 @@ class OpenRLHFEngine:
         self._eng = None
         last_err = None
         candidates = [
-            # 常见路径 1
-            ("openrlhf.trainer.ppo_trainer", "PPOTrainer"),
-            # 常见路径 2
-            ("openrlhf.trainer", "PPOTrainer"),
+            ("openrlhf.trainer.ppo_trainer", "PPOTrainer"),  # 常见路径 1
+            ("openrlhf.trainer", "PPOTrainer"),              # 常见路径 2
         ]
         for mod, cls in candidates:
             try:
@@ -420,7 +435,7 @@ class OpenRLHFEngine:
 
         trainer = None
         try:
-            # 尝试常见签名 A
+            # 签名 A
             trainer = self._eng(
                 model=policy,
                 ref_model=ref_policy,
@@ -454,22 +469,22 @@ class OpenRLHFEngine:
         把 Experience 批打包喂给引擎一次更新。不同版本引擎的输入字典 key 可能不同，
         这里统一转成较通用的字段；若仍不匹配，请按你版本在此处调整。
         """
-        # 拼 batch（padding 交给引擎或加速器；多数实现会自行 pad）
+        device = next(self.policy.parameters()).device
         batch = {
             "input_ids": [e.input_ids for e in experiences],
             "attention_mask": [e.attention_mask for e in experiences],
             "response_mask": [e.response_mask for e in experiences],
-            "rewards": torch.stack([e.reward for e in experiences], dim=0),
+            "rewards": torch.stack([e.reward for e in experiences], dim=0).to(device),
             "meta": [e.meta for e in experiences],
         }
 
         # [ENGINE HOOK] —— 兼容多版本的“更新落点” —— #
         if hasattr(self.trainer, "update"):
-            return self.trainer.update(batch)  # 版本一：常见为 update()
+            return self.trainer.update(batch)        # 版本一：update()
         elif hasattr(self.trainer, "train_step"):
-            return self.trainer.train_step(batch)  # 版本二：叫 train_step()
+            return self.trainer.train_step(batch)    # 版本二：train_step()
         elif hasattr(self.trainer, "learn"):
-            return self.trainer.learn(batch)  # 版本三：叫 learn()
+            return self.trainer.learn(batch)         # 版本三：learn()
         else:
             raise RuntimeError("OpenRLHF PPO trainer has no update/train_step/learn method.")
 
@@ -521,6 +536,7 @@ def generate_for_batch(actor_base, tok: AutoTokenizer, device: torch.device,
 
 def main():
     setup_logger()
+    set_global_flags()
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-id", required=True)
     ap.add_argument("--dataset", default=None)
@@ -560,7 +576,10 @@ def main():
     ap.add_argument("--print-every", type=int, default=10)
     ap.add_argument("--max-total-steps", type=int, default=0)  # 0=无限
     ap.add_argument("--save-every", type=int, default=1000)   # 每多少 step 存一次
+    ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+
+    seed_everything(args.seed)
 
     os.makedirs(args.outdir, exist_ok=True)
     jsonl_path = os.path.join(args.outdir, args.log_jsonl)
@@ -581,7 +600,8 @@ def main():
 
     # 3) 环境 + 游标 + 适配层
     chat_helper = ChatHFWrapper(model=actor, tokenizer=tok)
-    # 猴补 TotEnv 最终奖励（GPT4 优先/EM 兜底）：保持旧逻辑即可，不再赘述
+
+    # 猴补 TotEnv 最终奖励（GPT4 优先/EM 兜底）
     from tot.agent.GraphAgent import EM as _EM
     try:
         from gpt4_eval import gpt4_score
@@ -618,8 +638,8 @@ def main():
         llm=chat_helper,
         external_thought=True,
         external_reflection=True,
-        stage_reward=0.0,  # 若你想阶段奖励也训练，保持 env 内部逻辑不变即可
-        eval_mode="gpt4",  # 仅标签，不影响已猴补的 _final_reward
+        stage_reward=0.0,
+        eval_mode="gpt4",
     )
 
     cursor = EnvCursor(env=env, tokenizer=tok, chat_helper=chat_helper,
@@ -654,11 +674,9 @@ def main():
             experiences, stats_list = rwd.score_and_advance(prompts, responses)
 
             # (d) 一次 PPO 更新（由 OpenRLHF 引擎完成）
-            #     注意：本脚本把 prompt/response 打包成 input_ids + response_mask，仅在响应段回传梯度/算 KL。
             train_stats = engine.update(experiences)
 
-            # (e) Debug JSONL
-            #     这里沿用你的字段，并补上 KL（若引擎返回）与显存
+            # (e) Debug JSONL（沿用你的字段，并补 KL/显存）
             for s in stats_list:
                 ext = {
                     "t": step_idx + 1,
@@ -697,3 +715,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
