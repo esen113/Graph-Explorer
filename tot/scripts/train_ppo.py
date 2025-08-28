@@ -2,21 +2,31 @@
 # 说明：
 # - 只惩罚“出错的输出”（action/重复 thought/反思里的纠正 JSON 仍 parse fail），不惩罚“处在 reflection 相位”的步。
 # - 默认把第 n 步 action 的奖励复制一份给它的上步 n‑1 thought（无开关）。
-# - 适配 TRL 0.21（PPOTrainer(args=..., processing_class=...) + step(..., scores, response_masks)）。
+# - 适配 TRL 0.21（PPOTrainer(args=..., processing_class=..., reward_model=..., value_model=..., train_dataset=...)）。
 # - 支持 4bit/LoRA，chat 模板/普通模式编码切换，调试日志完整。
 
 import os, json, logging, argparse
 import torch
-from trl import PPOConfig, PPOTrainer, AutoModelForCausalLMWithValueHead, create_reference_model
+import torch.nn as nn
+from datasets import Dataset
+
+from trl import (
+    PPOConfig,
+    PPOTrainer,
+    AutoModelForCausalLMWithValueHead,
+    create_reference_model,
+)
 from transformers import AutoTokenizer, BitsAndBytesConfig
 from peft import LoraConfig
 
 from tot.chat_hf_wrapper import ChatHFWrapper   # 用于对话模板编码（支持注入已有策略，生成走底座 LM）
 from your_pkg.tot_env import TotEnv             # 你的环境
 
+
 # -------------------- logging --------------------
 def setup_logger():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
 
 # -------------------- policy / tok --------------------
 def build_policy_and_tok(model_id, load_in_4bit=False, lora=None, dtype="bf16", attn_impl="auto"):
@@ -55,7 +65,7 @@ def build_policy_and_tok(model_id, load_in_4bit=False, lora=None, dtype="bf16", 
         )
 
     # 4) 策略（带价值头）
-    #    注意：直接把注意力实现通过 from_pretrained 的参数传下去，避免改 config._attn_implementation 不生效
+    # 通过 from_pretrained 传 attn_implementation，避免仅改 config._attn_implementation 不生效
     attn_impl_resolved = (
         "flash_attention_2" if attn_impl == "flash2"
         else attn_impl if attn_impl in {"sdpa", "eager", "auto"} else "auto"
@@ -72,17 +82,18 @@ def build_policy_and_tok(model_id, load_in_4bit=False, lora=None, dtype="bf16", 
 
     base = getattr(policy, "pretrained_model", policy)
     try:
-        # 训练更稳：反向关闭 use_cache（生成时无妨）
+        # 训练更稳：反向关闭 use_cache（generate 时你也可以覆盖打开）
         base.config.use_cache = False
     except Exception:
         pass
 
-    return policy, tok, qconf
+    return policy, tok
+
 
 def build_ref(policy):
     # 用 TRL 的 clone & freeze，结构完全匹配，KL 更稳
     ref = create_reference_model(policy)
-    # 对齐 generation_config（部分版本必需）
+    # 对齐 generation_config（部分版本需要）
     try:
         gen_cfg = getattr(ref, "generation_config", None) or getattr(policy, "generation_config", None)
         if gen_cfg is not None:
@@ -90,6 +101,7 @@ def build_ref(policy):
     except Exception:
         pass
     return ref
+
 
 # -------------------- 训练期 reward 函数 --------------------
 def install_reward_fn(env_class: type, mode: str = "gpt4_em"):
@@ -129,6 +141,7 @@ def install_reward_fn(env_class: type, mode: str = "gpt4_em"):
         env_class._final_reward = _gpt4_or_em
         logging.info("[Reward] use GPT4 score with EM fallback.")
 
+
 # -------------------- 编码（chat/普通） --------------------
 def encode_query(obs: str, tok: AutoTokenizer, device, chat_mode: str, chat_helper: ChatHFWrapper|None):
     """
@@ -149,6 +162,7 @@ def encode_query(obs: str, tok: AutoTokenizer, device, chat_mode: str, chat_help
     else:
         return tok(obs, return_tensors="pt", add_special_tokens=True).input_ids.to(device)
 
+
 # -------------------- 错误惩罚（只罚“出错的输出”） --------------------
 def build_penalty_map(args):
     return {
@@ -157,6 +171,7 @@ def build_penalty_map(args):
         "tool_error": float(args.penalty_tool),               # 工具错误（若你的环境会返回）
         # 可继续扩展新的错误码...
     }
+
 
 def apply_error_shaping(base_reward: float, info: dict, penalty_map: dict) -> tuple[float, float, str]:
     """
@@ -170,6 +185,7 @@ def apply_error_shaping(base_reward: float, info: dict, penalty_map: dict) -> tu
         return r, 0.0, None
     penalty = float(penalty_map.get(err, 0.0))
     return r - penalty, penalty, err
+
 
 # -------------------- 可训练参数检查（v_head/LoRA） --------------------
 def print_trainable_summary(policy):
@@ -195,22 +211,22 @@ def print_trainable_summary(policy):
     if not has_lora:
         logging.info("[LoRA] no trainable lora modules detected")
 
+
 # -------------------- save helper --------------------
 def save_ckpt(ppo: PPOTrainer, policy, path: str):
     os.makedirs(path, exist_ok=True)
     try:
-        # 新版 TRL
-        ppo.save_model(path)
+        ppo.save_model(path)  # TRL 0.21 推荐入口
         logging.info("[SAVE] checkpoint via PPOTrainer.save_model -> %s", path)
         return
     except Exception:
         pass
     try:
-        # 兜底：只存策略模型（含 value head/LoRA 适配器）
-        policy.save_pretrained(path)
+        policy.save_pretrained(path)  # 兜底：只存策略模型
         logging.info("[SAVE] checkpoint via policy.save_pretrained -> %s", path)
     except Exception as e:
         logging.warning("[SAVE] failed: %s", e)
+
 
 # -------------------- main --------------------
 def main():
@@ -260,7 +276,7 @@ def main():
 
     # 1) 策略/分词器（含量化/LoRA）
     lora_cfg = dict(r=16, alpha=32, dropout=0.05) if args.use_lora else None
-    policy, tok, _ = build_policy_and_tok(
+    policy, tok = build_policy_and_tok(
         args.model_id, load_in_4bit=args.load_in_4bit, lora=lora_cfg, dtype=args.dtype, attn_impl=args.attn_impl
     )
     if tok.pad_token_id is None:
@@ -270,7 +286,7 @@ def main():
     # 2) 参考（KL）
     ref = build_ref(policy)
 
-    # 3) PPO（TRL 0.21：用 args= + processing_class=）
+    # 3) PPO（TRL 0.21：必须补齐 reward_model / value_model / train_dataset）
     ppo_cfg = PPOConfig(
         learning_rate=args.lr,
         batch_size=args.batch_size,
@@ -280,7 +296,19 @@ def main():
         kl_estimator="k1",
         logging_steps=args.print_every,
     )
-    ppo = PPOTrainer(args=ppo_cfg, model=policy, ref_model=ref, processing_class=tok)
+    # 最小占位 reward_model & train_dataset（不走官方管线，只为过构造参数）
+    reward_model = nn.Identity()
+    train_dataset = Dataset.from_dict({"prompt": ["_"]})
+
+    ppo = PPOTrainer(
+        args=ppo_cfg,
+        processing_class=tok,          # v0.21 用 processing_class（而非 tokenizer）
+        model=policy,                  # actor（带 value head 的 wrapper）
+        ref_model=ref,                 # KL 对照
+        reward_model=reward_model,     # 占位：你用外部 env 的 scores，不启用内置 RM
+        value_model=policy.v_head,     # ★ 显式传入价值头（critic）
+        train_dataset=train_dataset,   # 占位数据集
+    )
     device = ppo.accelerator.device
 
     # 4) 环境（注入同一策略到 ChatHFWrapper：生成统一走底座 LM，不用价值头）
@@ -309,6 +337,7 @@ def main():
             temperature=args.temperature,
             pad_token_id=tok.pad_token_id,
             eos_token_id=tok.eos_token_id,
+            use_cache=True,  # 生成阶段可开 cache，减少时延
         )
 
     # 6) 主循环
@@ -405,6 +434,6 @@ def main():
     ckpt = os.path.join(args.outdir, "ppo_final")
     save_ckpt(ppo, policy, ckpt)
 
+
 if __name__ == "__main__":
     main()
-
