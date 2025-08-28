@@ -212,7 +212,6 @@ def main():
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--mini-batch", type=int, default=4)
     ap.add_argument("--ppo-epochs", type=int, default=4)
-    ap.add_argument("--target-kl", type=float, default=0.1)
     ap.add_argument("--init-kl", type=float, default=0.05)
 
     # 量化/精度/LoRA
@@ -255,10 +254,10 @@ def main():
         learning_rate=args.lr,
         batch_size=args.batch_size,
         mini_batch_size=args.mini_batch,
-        ppo_epochs=args.ppo_epochs,
-        target_kl=args.target_kl,
-        init_kl_coef=args.init_kl,
-        adap_kl_ctrl=True,
+        num_ppo_epochs=args.ppo_epochs,
+        kl_coef=args.init_kl,
+        kl_estimator="k1",
+        logging_steps=args.print_every,
     )
     ppo = PPOTrainer(config=ppo_cfg, model=policy, ref_model=ref, tokenizer=tok)
     device = ppo.accelerator.device
