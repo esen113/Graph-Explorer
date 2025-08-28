@@ -1,6 +1,6 @@
 # --- PyTorch + CUDA 12.4 之后安装这些 Python 包 ---
 
-transformers==4.55.4
+transformers==4.55.2
 peft==0.11.1
 accelerate==1.4.0          # 固定到 1.4.0：与本脚本和 OpenRLHF 兼容更稳
 huggingface-hub==0.34.4
@@ -9,7 +9,7 @@ tiktoken==0.7.0
 openai>=1,<2
 
 # 在线 PPO 引擎
-openrlhf>=0.7.0            # 若你是源码装的 openrlhf，也可以不用这行
+openrlhf==0.8.10            # 若你是源码装的 openrlhf，也可以不用这行
 
 # 量化 / 低显存
 bitsandbytes==0.45.2       # CUDA 12.x 适配
