@@ -20,7 +20,7 @@ from transformers import AutoTokenizer, BitsAndBytesConfig
 from peft import LoraConfig
 
 from tot.chat_hf_wrapper import ChatHFWrapper   # 用于对话模板编码（支持注入已有策略，生成走底座 LM）
-from your_pkg.tot_env import TotEnv             # 你的环境
+from tot.env.rl_env import TotEnv             # 你的环境
 
 
 # -------------------- logging --------------------
