@@ -1,14 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Sanity: Phase1(采样) → Phase2(token stats) → Phase3(KL塑形) → Phase4(GAE/Returns) 一次通过（不训练）。
-- 采样：TotEnv + EnvCursor/PromptProvider/RewardComputer
-- 统计：compute_old(policy/ref) 得到 old_logp/ref_logp/value（value 可无）
-- 塑形：build_kl_rewards(flat_old, flat_ref, lens, final_rewards, kl_coef)
-- GAE ：gae(rewards=r_t, values, lens)
-
-注意：
-- 若 policy == ref，则 KL 均值 kl_mean ≈ 0（正常）；想看明显 KL>0，可把 ref 换成旧/弱模型或历史 ckpt。
-- 环境如提前终局需要 GPT-4 评分，未设置 OPENAI_API_KEY 可能报错；默认步数较短，不易终局。
+Sanity: Phase1 采样 → Phase2 token stats → Phase3 KL → Phase4 GAE → Phase5 miniPPO
+  * policy/ref 均 4-bit（QLoRA）+ HF 自动切片到多卡
+  * 仅训练 LoRA + v_head（底座彻底冻结）
+  * Phase 2 结束后释放 ref，清显存
+  * 采样/统计阶段 no_grad，训练阶段再建图
+  * 梯度检查点、禁用 use_cache、碎片优化
 """
 
 from __future__ import annotations
@@ -17,16 +14,16 @@ import sys
 import random
 from collections import Counter
 import argparse
-from typing import List
+from typing import List, Dict
 
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
-# ====（新增）Phase-5 所需 ====
+# Phase-5
 import torch.nn as nn
 from tot.rl.ppo_core import update_minibatch
 from tot.rl.optim_utils import build_optimizer
-# ===========================
 
 # 项目内模块
 from tot.env.rl_env import TotEnv
@@ -45,28 +42,46 @@ def _ensure_pad_id(tok) -> int:
     return 0
 
 
+def _bf16_ok() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return torch.cuda.is_bf16_supported()
+    except Exception:
+        return False
+
+
+def _guess_max_memory(reserve_gib: int = 4) -> Dict:
+    """为 device_map='balanced' 构建 max_memory 映射，留出安全余量。"""
+    mm = {}
+    if torch.cuda.is_available():
+        for i in range(torch.cuda.device_count()):
+            cap_gib = int(torch.cuda.get_device_properties(i).total_memory / (1024**3))
+            mm[i] = f"{max(1, cap_gib - reserve_gib)}GiB"
+    # 给 CPU 一点空间以防溢出到 CPU
+    mm["cpu"] = "64GiB"
+    return mm
+
+
 def parse_args():
     ap = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-
-    # 模型/数据
     ap.add_argument("--model-id", default=os.environ.get("MODEL_ID", "meta-llama/Llama-3.1-8B-Instruct"))
     ap.add_argument("--ref-model-id", default=os.environ.get("REF_MODEL_ID", None),
-                    help="默认与 --model-id 相同（KL≈0）；想看明显 KL，可指定一个不同/旧模型。")
+                    help="默认与 --model-id 相同（KL≈0）；想看明显 KL，可指定不同模型。")
     ap.add_argument("--dataset", default=os.environ.get("TOT_DATASET", "biomedical"))
     ap.add_argument("--steps", type=int, default=int(os.environ.get("N_STEPS", "8")))
     ap.add_argument("--temperature", type=float, default=float(os.environ.get("TEMP", "0.7")))
 
-    # 相位长度
+    # 生成长度
     ap.add_argument("--max-new-thought", type=int, default=int(os.environ.get("MAX_NEW_THOUGHT", "64")))
     ap.add_argument("--max-new-action", type=int, default=int(os.environ.get("MAX_NEW_ACTION", "128")))
     ap.add_argument("--max-new-reflection", type=int, default=int(os.environ.get("MAX_NEW_REFLECTION", "192")))
 
     # 奖励塑形
     ap.add_argument("--kl-coef", type=float, default=float(os.environ.get("KL_COEF", "0.02")))
-    ap.add_argument("--stage-reward", type=float, default=float(os.environ.get("STAGE_REWARD", "0.25")),
-                    help="阶段推进奖励（传给 TotEnv），仅示例；不影响 KL 塑形逻辑。")
+    ap.add_argument("--stage-reward", type=float, default=float(os.environ.get("STAGE_REWARD", "0.25")))
 
-    # 罚项（与 Phase1 对齐）
+    # 罚项
     ap.add_argument("--penalty-parse", type=float, default=0.5)
     ap.add_argument("--penalty-dup-thought", type=float, default=0.1)
     ap.add_argument("--penalty-tool", type=float, default=0.2)
@@ -75,7 +90,7 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--save-to", default=os.environ.get("SAVE_TO", "ppo_samples_debug/phase_all.pt"))
     ap.add_argument("--show-index", type=int, default=-1, help="展示第几条样本（<0 随机一条 resp_len>0 的样本）")
-
+    ap.add_argument("--reserve-gib", type=int, default=4, help="多卡每张预留显存 GiB")
     return ap.parse_args()
 
 
@@ -97,31 +112,57 @@ def main():
         tok.pad_token_id = tok.eos_token_id or 0
     pad_id = _ensure_pad_id(tok)
 
-    # ---------- policy / ref ----------
-    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+    # ---------- QLoRA 4-bit 配置 ----------
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
+    )
+    max_memory = _guess_max_memory(args.reserve_gib)
+
+    # ---------- policy / ref（4-bit + 自动切片） ----------
     policy = AutoModelForCausalLM.from_pretrained(
-        args.model_id, torch_dtype=dtype, device_map="auto", trust_remote_code=True
+        args.model_id, quantization_config=bnb_cfg,
+        device_map="balanced", max_memory=max_memory, trust_remote_code=True
     )
     ref = AutoModelForCausalLM.from_pretrained(
-        ref_id, torch_dtype=dtype, device_map="auto", trust_remote_code=True
+        ref_id, quantization_config=bnb_cfg,
+        device_map="balanced", max_memory=max_memory, trust_remote_code=True
     )
-    try:
-        v1 = policy.get_output_embeddings().weight.size(0)
-        v2 = ref.get_output_embeddings().weight.size(0)
-        if v1 != v2:
-            print(f"[warn] vocab_size mismatch: policy={v1} ref={v2}. "
-                  f"确保两者 tokenizer/词表兼容，否则 logp 可能无效。")
-    except Exception:
-        pass
 
+    # ---------- policy 注入 LoRA，仅训练 LoRA ----------
+    policy = prepare_model_for_kbit_training(policy)
+    lora_cfg = LoraConfig(
+        r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
+        target_modules=["q_proj","k_proj","v_proj","o_proj","up_proj","down_proj","gate_proj"],
+        task_type="CAUSAL_LM",
+    )
+    policy = get_peft_model(policy, lora_cfg)
+    # 梯度检查点 & 训练态缓存禁用
+    policy.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if hasattr(policy, "config"):
+        policy.config.use_cache = False
+        # 不强行设置 flash-attn，保持 SDPA 默认；如需 FAttn2，可自行改：
+        # if hasattr(policy.config, "attn_implementation"): policy.config.attn_implementation = "flash_attention_2"
+
+    # 底座参数彻底冻结（只留 LoRA + v_head）
+    for n, p in policy.named_parameters():
+        lname = n.lower()
+        if ("lora" in lname) or ("adapter" in lname) or ("v_head" in n):
+            p.requires_grad_(True)
+        else:
+            p.requires_grad_(False)
+
+    # ---------- 设备信息 ----------
     dev = next(policy.parameters()).device
-    print(f"[device] {dev} dtype={next(policy.parameters()).dtype}")
+    print(f"[device] primary={dev} bf16_ok={_bf16_ok()} shards={getattr(policy, 'hf_device_map', None)}")
     try:
         torch.backends.cuda.matmul.allow_tf32 = True
     except Exception:
         pass
 
-    # ---------- Env（仅用 helper 编码；不在 env 内部生成） ----------
+    # ---------- Env ----------
     helper = ChatHFWrapper(model=policy, tokenizer=tok)
     env = TotEnv(
         dataset_name=args.dataset,
@@ -133,7 +174,7 @@ def main():
         eval_mode="exact",
     )
 
-    # ---------- Phase 1：采样 ----------
+    # ---------- Phase 1：采样（no_grad） ----------
     cur  = EnvCursor(env, tok, helper, chat_mode="auto", device=dev)
     prov = PromptProvider(cur)
     rw   = RewardComputer(cur,
@@ -142,19 +183,19 @@ def main():
                           penalty_tool=args.penalty_tool)
 
     prompts = prov.next_batch(args.steps)
-    responses = generate_for_batch(
-        actor_pretrained=policy,
-        tokenizer=tok,
-        device=dev,
-        prompts=prompts,
-        max_new_thought=args.max_new_thought,
-        max_new_action=args.max_new_action,
-        max_new_reflection=args.max_new_reflection,
-        temperature=args.temperature,
-    )
+    with torch.no_grad():
+        responses = generate_for_batch(
+            actor_pretrained=policy,
+            tokenizer=tok,
+            device=dev,
+            prompts=prompts,
+            max_new_thought=args.max_new_thought,
+            max_new_action=args.max_new_action,
+            max_new_reflection=args.max_new_reflection,
+            temperature=args.temperature,
+        )
     exps, stats = rw.score_and_advance(prompts, responses)
 
-    # 采样日志
     for i, st in enumerate(stats, 1):
         print(f"[{i}] before={st['phase_before']:<12} -> after={str(st['phase_after']):<12} "
               f"r={st['r_final']:.3f} err={st['err_code']} done={st['done']}")
@@ -164,42 +205,33 @@ def main():
     print("—— 采样完成 ——")
     print("样本数 =", len(exps), "resp_tokens =", total_resp_tokens, "phases =", dict(cnt))
 
-    # 过滤 resp_len==0
     exps = [e for e in exps if int(e.resp_len) > 0]
     if not exps:
         print("[err] resp_len 全为 0；请增大 steps 或生成长度。")
         sys.exit(1)
 
-    # ---------- Phase 2：token-level 统计 ----------
+    # ---------- Phase 2：token-level 统计（no_grad） ----------
     batch = collate_experiences(exps, pad_id=pad_id, device=dev)
-    out2 = compute_old(policy=policy, ref=ref, batch=batch)
+    with torch.no_grad():
+        out2 = compute_old(policy=policy, ref=ref, batch=batch)
     flat_old = out2["flat_old_logp"]
     flat_ref = out2["flat_ref_logp"]
     lens     = out2["lens"]
     kl_mean2 = out2["kl_mean"]
     print(f"[phase2] sum(lens)={sum(lens)}  flat_old.numel()={flat_old.numel()}  kl_mean={kl_mean2:.6f}")
 
-    # ---------- Phase 3：KL 塑形 + 末位注入 ----------
+    # ---------- 释放 ref，清显存 ----------
+    del ref
+    torch.cuda.empty_cache()
+
+    # ---------- Phase 3：KL 塑形 ----------
     final_rewards = [float(e.final_reward) for e in exps]
     out3 = build_kl_rewards(flat_old, flat_ref, lens, final_rewards, kl_coef=args.kl_coef)
     r_t   = out3["r_t"]
     kl_t  = out3["kl_t"]
-    print(f"[phase3] r_t.size={tuple(r_t.shape)}  kl_mean={out3['kl_mean']:.6f}  r_mean={r_t.mean().item():.6f} "
-          f"(r_mean 通常略负；末位 token 叠加样本级奖励)")
+    print(f"[phase3] r_t.size={tuple(r_t.shape)}  kl_mean={out3['kl_mean']:.6f}  r_mean={r_t.mean().item():.6f}")
 
-    # 验收：只末位加终局奖
-    nz_idx = [i for i, L in enumerate(lens) if L > 0]
-    if nz_idx:
-        j = args.show_index if (0 <= args.show_index < len(lens) and lens[args.show_index] > 0) else random.choice(nz_idx)
-        pfx = sum(lens[:j]); Lj = lens[j]
-        seg = r_t[pfx:pfx+Lj].detach().cpu()
-        fr  = final_rewards[j]
-        body = seg[:-1].mean().item() if Lj > 1 else float('nan')
-        print(f"[check] sample#{j} resp_len={Lj} final_reward={fr:.6f} | r_t[-1]={seg[-1].item():.6f}, r_t[:-1].mean={body:.6f}")
-    else:
-        print("[warn] lens 全为 0，跳过段尾校验。")
-
-    # ---------- Phase 4：GAE / Returns ----------
+    # ---------- Phase 4：GAE ----------
     values = out2.get("flat_value", None)
     if values is None:
         values = torch.zeros_like(r_t)
@@ -213,47 +245,35 @@ def main():
         print(f"[warn] len(adv)={adv.numel()} != len(old_logp)={flat_old.numel()}（可能 lens 调整）")
     print(f"[check] mean(|ret - (v+adv)|) = {mad:.8f} (应≈0)")
 
-    # ---------- Phase 5：PPO 单步更新（mini-batch）【新增】 ----------
-    # 若模型没有 v_head，则挂载一个最小 value head（保持增量，不改动底座）
+    # ---------- Phase 5：mini-PPO 更新 ----------
+    # 若模型没有 v_head，则挂一个最小 value head（增量，不动底座）
     if not hasattr(policy, "v_head") or policy.v_head is None:
-        # 兼容不同架构的隐藏维字段
         hid = getattr(policy.config, "hidden_size", None) \
               or getattr(policy.config, "n_embd", None) \
               or policy.get_input_embeddings().embedding_dim
+        # 注意：v_head 放在 primary 设备即可（PEFT/LoRA 参数已分布在多卡）
         policy.v_head = nn.Linear(int(hid), 1, bias=False).to(dev)
         for p in policy.v_head.parameters():
             p.requires_grad = True
         print("[phase5] attach minimal v_head ✓ (trainable)")
 
-    # 只训练 LoRA + v_head（如果没有 LoRA，则只训练 v_head）
+    # 优化器：只管 LoRA + v_head
     try:
-        optimizer = build_optimizer(
-            policy,
-            lora_lr=1e-4,
-            vhead_lr=5e-4,
-            weight_decay=0.01,
-        )
+        optimizer = build_optimizer(policy, lora_lr=1e-4, vhead_lr=5e-4, weight_decay=0.01)
     except Exception as e:
         print(f"[phase5][warn] build_optimizer failed: {e}")
         print("[phase5] fallback: only optimize v_head")
         params = [p for n, p in policy.named_parameters() if "v_head" in n and p.requires_grad]
         optimizer = torch.optim.AdamW(params, lr=5e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
 
-    # autocast 精度选择（bf16 可用则用，否则关闭 AMP）
-    bf16_ok = False
-    if dev.type == "cuda":
-        try:
-            bf16_ok = torch.cuda.is_bf16_supported()
-        except Exception:
-            bf16_ok = False
-    amp_dtype = (torch.bfloat16 if bf16_ok else None)
+    amp_dtype = (torch.bfloat16 if _bf16_ok() else None)
 
     stats5 = update_minibatch(
         model=policy,
         optimizer=optimizer,
         batch=batch,
         old_logp=flat_old.detach(),
-        values=values.detach() if isinstance(values, torch.Tensor) else None,  # 用于 value-clip；可为 None
+        values=values.detach() if isinstance(values, torch.Tensor) else None,
         adv=adv.detach(),
         ret=ret.detach(),
         lens=lens,
@@ -282,7 +302,6 @@ def main():
             "dataset": args.dataset,
             "adv": adv.detach().cpu(),
             "ret": ret.detach().cpu(),
-            # （可选）把一次 PPO 的统计也带上，便于排查
             "phase5_stats": stats5,
         }, args.save_to)
         print(f"[saved] tensor pack -> {args.save_to}")
@@ -293,6 +312,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # 建议在外部 shell 设置：PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:256
     main()
 
 
