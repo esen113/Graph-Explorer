@@ -10,6 +10,7 @@ Sanity: Phase1 采样 → Phase2 token stats → Phase3 KL → Phase4 GAE → Ph
 
 from __future__ import annotations
 import os
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:256,garbage_collection_threshold:0.8"
 import sys
 import random
 from collections import Counter
