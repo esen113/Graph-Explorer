@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip）。
-更新点：
-  - 取消 output_hidden_states=True；只取 base.model 的 last_hidden_state
-  - logits = lm_head(norm(last_hidden_state))（兼容 LLaMA）
-  - 仅训练 LoRA + v_head，不为底座建立计算图（需配合外部冻结）
-  - 使用 torch.amp.autocast('cuda', dtype=...)（替换旧的 cuda.amp.autocast）
+
+更新要点（已修复 .last_hidden_state 报错）：
+  - 优先走 base.model 的“快路径”；若拿不到 last_hidden_state（例如返回 CausalLMOutputWithPast），
+    自动回退到 base(..., output_hidden_states=True)，从 hidden_states[-1] 取最后一层隐状态。
+  - logits = lm_head(norm(last_hidden_state))（若 backbone 暴露了最终 norm）。
+  - 仅训练 LoRA + v_head；v_head 的设备与 hidden_all 对齐（避免 device mismatch）。
+  - 使用 torch.amp.autocast('cuda', dtype=...)（替换旧的 cuda.amp.autocast）。
 """
 
 from __future__ import annotations
@@ -90,39 +92,51 @@ def update_minibatch(
     optimizer.zero_grad(set_to_none=True)
 
     with amp_ctx:
-        # 只走 base.model（Transformer 核心），拿最后一层隐状态即可
-        if not hasattr(base, "model"):
-            # 兜底：fallback 到完整前向（不推荐，但保证兼容）
-            out = base(input_ids=input_ids, attention_mask=attention_mask,
-                       use_cache=False, output_hidden_states=False, return_dict=True)
-            if hasattr(out, "last_hidden_state"):
-                hidden_all = out.last_hidden_state[:, :-1, :]
-                logits_all = base.lm_head(hidden_all) if hasattr(base, "lm_head") else out.logits[:, :-1, :]
-            else:
-                # 退到最安全但更耗显存的路径（极少会走到）
-                out = base(input_ids=input_ids, attention_mask=attention_mask,
-                           use_cache=False, output_hidden_states=True, return_dict=True)
-                hidden_all = out.hidden_states[-1][:, :-1, :]
-                logits_all = out.logits[:, :-1, :]
-        else:
-            core = base.model(
+        hidden_all = None   # [B, L-1, H]
+        logits_all = None   # [B, L-1, V]
+
+        # ① 首选：尝试用 backbone（base.model）快路径
+        try:
+            if hasattr(base, "model") and callable(getattr(base.model, "forward", None)):
+                core = base.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                    output_hidden_states=False,
+                    return_dict=True,
+                )
+                # 某些实现会返回带 last_hidden_state 的 backbone 输出（理想情况）
+                if hasattr(core, "last_hidden_state"):
+                    hidden_seq = core.last_hidden_state                     # [B, L, H]
+                    hidden_all = hidden_seq[:, :-1, :]                      # [B, L-1, H]
+                    # LLaMA/Mistral 等有最终 norm
+                    hidden_for_lm = base.model.norm(hidden_all) if hasattr(base.model, "norm") else hidden_all
+                    if hasattr(base, "lm_head"):
+                        logits_all = base.lm_head(hidden_for_lm)            # [B, L-1, V]
+        except Exception:
+            # 快路径失败则继续回退
+            hidden_all = None
+            logits_all = None
+
+        # ② 通用回退：完整 CausalLM 前向，并显式要到 hidden_states
+        if hidden_all is None or logits_all is None:
+            out = base(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 use_cache=False,
-                output_hidden_states=False,
+                output_hidden_states=True,
                 return_dict=True,
             )
-            hidden_all = core.last_hidden_state[:, :-1, :]  # [B, L-1, H]
-            # LLaMA/Mistral 等有最终 norm
-            hidden_norm = base.model.norm(hidden_all) if hasattr(base.model, "norm") else hidden_all
-            # 走 lm_head 计算 logits
-            if hasattr(base, "lm_head"):
-                logits_all = base.lm_head(hidden_norm)      # [B, L-1, V]
-            else:
-                # 兜底：若无 lm_head 属性（极少见）
-                out = base(input_ids=input_ids, attention_mask=attention_mask,
-                           use_cache=False, output_hidden_states=False, return_dict=True)
-                logits_all = out.logits[:, :-1, :]
+            # logits 总能拿到
+            logits_all = out.logits[:, :-1, :]                               # [B, L-1, V]
+
+            # 尝试从 hidden_states 拿到最后一层隐状态；若拿不到，后续将跳过 value head
+            if hasattr(out, "hidden_states") and out.hidden_states:
+                hidden_seq = out.hidden_states[-1]                           # [B, L, H]
+                hidden_all = hidden_seq[:, :-1, :]                           # [B, L-1, H]
+            elif hasattr(out, "last_hidden_state"):
+                hidden_seq = out.last_hidden_state
+                hidden_all = hidden_seq[:, :-1, :]
 
         # new_logp（仅 response-token）
         logp_all = F.log_softmax(logits_all.float(), dim=-1)                 # float32 确保稳定
@@ -135,9 +149,11 @@ def update_minibatch(
         ent = ent_all[m]                                                     # [N]
         ent_mean = ent.mean() if ent.numel() > 0 else torch.tensor(0.0, device=device)
 
-        # value head（若存在）
+        # value head（若存在且拿到了 hidden_all 才计算）
         new_v = None
-        if _has_v_head(model):
+        if _has_v_head(model) and (hidden_all is not None):
+            if model.v_head.weight.device != hidden_all.device:
+                model.v_head.to(hidden_all.device)
             v_all = model.v_head(hidden_all).squeeze(-1)                     # [B, L-1]
             new_v = v_all[m].float()                                         # [N]
 
