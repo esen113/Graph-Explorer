@@ -22,6 +22,12 @@ from typing import List
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
+# ====（新增）Phase-5 所需 ====
+import torch.nn as nn
+from tot.rl.ppo_core import update_minibatch
+from tot.rl.optim_utils import build_optimizer
+# ===========================
+
 # 项目内模块
 from tot.env.rl_env import TotEnv
 from tot.chat_hf_wrapper import ChatHFWrapper
@@ -207,6 +213,61 @@ def main():
         print(f"[warn] len(adv)={adv.numel()} != len(old_logp)={flat_old.numel()}（可能 lens 调整）")
     print(f"[check] mean(|ret - (v+adv)|) = {mad:.8f} (应≈0)")
 
+    # ---------- Phase 5：PPO 单步更新（mini-batch）【新增】 ----------
+    # 若模型没有 v_head，则挂载一个最小 value head（保持增量，不改动底座）
+    if not hasattr(policy, "v_head") or policy.v_head is None:
+        # 兼容不同架构的隐藏维字段
+        hid = getattr(policy.config, "hidden_size", None) \
+              or getattr(policy.config, "n_embd", None) \
+              or policy.get_input_embeddings().embedding_dim
+        policy.v_head = nn.Linear(int(hid), 1, bias=False).to(dev)
+        for p in policy.v_head.parameters():
+            p.requires_grad = True
+        print("[phase5] attach minimal v_head ✓ (trainable)")
+
+    # 只训练 LoRA + v_head（如果没有 LoRA，则只训练 v_head）
+    try:
+        optimizer = build_optimizer(
+            policy,
+            lora_lr=1e-4,
+            vhead_lr=5e-4,
+            weight_decay=0.01,
+        )
+    except Exception as e:
+        print(f"[phase5][warn] build_optimizer failed: {e}")
+        print("[phase5] fallback: only optimize v_head")
+        params = [p for n, p in policy.named_parameters() if "v_head" in n and p.requires_grad]
+        optimizer = torch.optim.AdamW(params, lr=5e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
+
+    # autocast 精度选择（bf16 可用则用，否则关闭 AMP）
+    bf16_ok = False
+    if dev.type == "cuda":
+        try:
+            bf16_ok = torch.cuda.is_bf16_supported()
+        except Exception:
+            bf16_ok = False
+    amp_dtype = (torch.bfloat16 if bf16_ok else None)
+
+    stats5 = update_minibatch(
+        model=policy,
+        optimizer=optimizer,
+        batch=batch,
+        old_logp=flat_old.detach(),
+        values=values.detach() if isinstance(values, torch.Tensor) else None,  # 用于 value-clip；可为 None
+        adv=adv.detach(),
+        ret=ret.detach(),
+        lens=lens,
+        clip=0.2,
+        vf_coef=0.5,
+        ent_coef=0.01,
+        grad_clip=1.0,
+        autocast_dtype=amp_dtype,
+    )
+
+    print("—— Phase 5: mini-PPO update ——")
+    for k, v in stats5.items():
+        print(f"[phase5] {k:16s} = {v}")
+
     # ---------- 落盘 ----------
     try:
         os.makedirs(os.path.dirname(args.save_to), exist_ok=True)
@@ -221,15 +282,18 @@ def main():
             "dataset": args.dataset,
             "adv": adv.detach().cpu(),
             "ret": ret.detach().cpu(),
+            # （可选）把一次 PPO 的统计也带上，便于排查
+            "phase5_stats": stats5,
         }, args.save_to)
         print(f"[saved] tensor pack -> {args.save_to}")
     except Exception as e:
         print(f"[warn] 保存失败：{e}")
 
-    print("[done] sanity pass completed.")
+    print("[done] sanity + miniPPO pass completed.")
 
 
 if __name__ == "__main__":
     main()
+
 
 
