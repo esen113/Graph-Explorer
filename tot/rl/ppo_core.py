@@ -1,24 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip）。
-要点：
-  - 重新前向 policy（与 Phase 2 完全一致的对齐/掩码）得到：
-        new_logp（仅 response token）
-        new_v   （若存在 v_head；同样只保留 response token）
-        entropy （仅 response token 的平均熵）
-  - 损失：
-        L_pg  = - mean( min(ratio*A, clip(ratio, 1-ε, 1+ε)*A) )
-        L_v   = MSE(v_pred, ret)             # v_pred 可 value clip（相对 old values）
-        L_ent = - mean(entropy)
-        loss  = L_pg + vf_coef*L_v + ent_coef*L_ent
-  - 反传 + grad clip + optimizer.step()
-  - 数值与 dtype：
-        * 前向支持 torch.cuda.amp.autocast(dtype=bf16)（bf16 无需 GradScaler）
-        * log-softmax/softmax 在 float32 以保证稳定（在 autocast 里也可）
-  - 健壮性：
-        * mask 使用 Phase 2 的约定：next-token 对齐 + response_mask[:, 1:]
-        * 若无 v_head：L_v=0
-        * 传入的 old_logp/adv/ret/values 会做 1D/长度校验（尽量给出明确报错）
+更新点：
+  - 取消 output_hidden_states=True；只取 base.model 的 last_hidden_state
+  - logits = lm_head(norm(last_hidden_state))（兼容 LLaMA）
+  - 仅训练 LoRA + v_head，不为底座建立计算图（需配合外部冻结）
+  - 使用 torch.amp.autocast('cuda', dtype=...)（替换旧的 cuda.amp.autocast）
 """
 
 from __future__ import annotations
@@ -30,12 +17,12 @@ import torch.nn.functional as F
 
 
 def _base_model(m):
-    """若是 TRL 包装器，取 .pretrained_model；否则用自身。"""
+    """若是 TRL/PEFT 包装器，取 .pretrained_model；否则用自身。"""
     return getattr(m, "pretrained_model", m)
 
 
 def _has_v_head(m) -> bool:
-    """尽力检查是否有 TRL 的 value head。"""
+    """尽力检查是否有 TRL 风格的 value head。"""
     return hasattr(m, "v_head") and getattr(m, "v_head") is not None
 
 
@@ -69,20 +56,18 @@ def update_minibatch(
     if not {"input_ids", "attention_mask", "response_mask"}.issubset(batch.keys()):
         raise KeyError("batch 必须包含：input_ids, attention_mask, response_mask")
 
-    device = next(model.parameters()).device
-
     # ---- 拉取与对齐张量 ----
+    device = next(model.parameters()).device
     input_ids      = batch["input_ids"].to(device=device, dtype=torch.long)
     attention_mask = batch["attention_mask"].to(device=device, dtype=torch.long)
     response_mask  = batch["response_mask"].to(device=device, dtype=torch.long)
 
     # Phase-2 约定：next-token 对齐后再应用 response_mask[:, 1:]
-    targets = input_ids[:, 1:]             # [B, L-1]
-    m = response_mask[:, 1:].bool()        # [B, L-1]
+    targets = input_ids[:, 1:]       # [B, L-1]
+    m = response_mask[:, 1:].bool()  # [B, L-1]
 
     # 展平长度（期望与 old_logp/adv/ret 一致）
     N_mask = int(m.sum().item())
-
     old_logp = _as_1d_float(old_logp.to(device), "old_logp")
     adv      = _as_1d_float(adv.to(device), "adv")
     ret      = _as_1d_float(ret.to(device), "ret")
@@ -100,47 +85,68 @@ def update_minibatch(
     model.train()
 
     use_amp = (device.type == "cuda" and autocast_dtype is not None)
-    amp_ctx = torch.cuda.amp.autocast(dtype=autocast_dtype) if use_amp else nullcontext()
+    amp_ctx = torch.amp.autocast("cuda", dtype=autocast_dtype) if use_amp else nullcontext()
 
     optimizer.zero_grad(set_to_none=True)
 
     with amp_ctx:
-        out = base(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            output_hidden_states=True,
-            use_cache=False,
-        )
-        # 对齐：去掉最后一个位置，做 next-token 预测
-        logits_all = out.logits[:, :-1, :]                  # [B, L-1, V]
-        hidden_all = out.hidden_states[-1][:, :-1, :]       # [B, L-1, H]
+        # 只走 base.model（Transformer 核心），拿最后一层隐状态即可
+        if not hasattr(base, "model"):
+            # 兜底：fallback 到完整前向（不推荐，但保证兼容）
+            out = base(input_ids=input_ids, attention_mask=attention_mask,
+                       use_cache=False, output_hidden_states=False, return_dict=True)
+            if hasattr(out, "last_hidden_state"):
+                hidden_all = out.last_hidden_state[:, :-1, :]
+                logits_all = base.lm_head(hidden_all) if hasattr(base, "lm_head") else out.logits[:, :-1, :]
+            else:
+                # 退到最安全但更耗显存的路径（极少会走到）
+                out = base(input_ids=input_ids, attention_mask=attention_mask,
+                           use_cache=False, output_hidden_states=True, return_dict=True)
+                hidden_all = out.hidden_states[-1][:, :-1, :]
+                logits_all = out.logits[:, :-1, :]
+        else:
+            core = base.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+                output_hidden_states=False,
+                return_dict=True,
+            )
+            hidden_all = core.last_hidden_state[:, :-1, :]  # [B, L-1, H]
+            # LLaMA/Mistral 等有最终 norm
+            hidden_norm = base.model.norm(hidden_all) if hasattr(base.model, "norm") else hidden_all
+            # 走 lm_head 计算 logits
+            if hasattr(base, "lm_head"):
+                logits_all = base.lm_head(hidden_norm)      # [B, L-1, V]
+            else:
+                # 兜底：若无 lm_head 属性（极少见）
+                out = base(input_ids=input_ids, attention_mask=attention_mask,
+                           use_cache=False, output_hidden_states=False, return_dict=True)
+                logits_all = out.logits[:, :-1, :]
 
         # new_logp（仅 response-token）
-        logp_all = F.log_softmax(logits_all.float(), dim=-1)                   # float32 for stability
-        tok_logp = logp_all.gather(-1, targets.unsqueeze(-1)).squeeze(-1)      # [B, L-1]
-        new_logp = tok_logp[m]                                                 # [N]
+        logp_all = F.log_softmax(logits_all.float(), dim=-1)                 # float32 确保稳定
+        tok_logp = logp_all.gather(-1, targets.unsqueeze(-1)).squeeze(-1)    # [B, L-1]
+        new_logp = tok_logp[m]                                               # [N]
 
-        # entropy（仅 response-token）
+        # 熵正则（仅 response-token）
         probs_all = F.softmax(logits_all.float(), dim=-1)
-        ent_all = (-(probs_all * logp_all).sum(dim=-1))                         # [B, L-1]
-        ent = ent_all[m]                                                        # [N]
+        ent_all = (-(probs_all * logp_all).sum(dim=-1))                      # [B, L-1]
+        ent = ent_all[m]                                                     # [N]
         ent_mean = ent.mean() if ent.numel() > 0 else torch.tensor(0.0, device=device)
 
         # value head（若存在）
         new_v = None
         if _has_v_head(model):
-            # 与 Phase-2 一致：对齐到 hidden[:, :-1, :] 再取 mask
-            v_all = model.v_head(hidden_all).squeeze(-1)                        # [B, L-1]
-            new_v = v_all[m].float()                                            # [N] float32
+            v_all = model.v_head(hidden_all).squeeze(-1)                     # [B, L-1]
+            new_v = v_all[m].float()                                         # [N]
 
     # ---- PPO 损失（float32）----
-    # 策略：ratio-clip
-    ratio = torch.exp(new_logp - old_logp)                                      # [N]
+    ratio = torch.exp(new_logp - old_logp)                                   # [N]
     surr1 = ratio * adv
     surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
     loss_pg = -torch.min(surr1, surr2).mean()
 
-    # 价值：MSE（可选 value-clip，相对 old values，使用同一个 ε）
     if new_v is None:
         loss_v = torch.tensor(0.0, device=device)
     else:
@@ -150,25 +156,19 @@ def update_minibatch(
             v_pred = new_v
         loss_v = F.mse_loss(v_pred, ret)
 
-    # 熵正则（最大化熵 → 在 loss 里加负号）
     loss_ent = -ent_mean
-
     loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent
 
-    # ---- 反传 & 梯度裁剪 & step ----
+    # ---- 反传 & 裁剪 & step ----
     loss.backward()
-    # 仅裁剪优化器中注册的参数
     train_params = [p for g in optimizer.param_groups for p in g.get("params", []) if p.grad is not None]
     grad_norm = torch.nn.utils.clip_grad_norm_(train_params, max_norm=float(grad_clip))
     optimizer.step()
 
-    # ---- 统计信息（便于 JSONL 记录）----
+    # ---- 统计信息 ----
     with torch.no_grad():
-        # 经典 approx_kl 两种常见写法之一：0.5 * E[(new - old)^2]
         approx_kl = 0.5 * torch.mean((new_logp - old_logp) ** 2).item()
-        # ratio 被剪切的比例
         clipfrac = torch.mean((torch.abs(ratio - 1.0) > clip).float()).item()
-        # 另一种 KL 近似（可能为负，仅作参考）
         approx_kl_linear = torch.mean((old_logp - new_logp)).item()
 
     return {
@@ -185,3 +185,4 @@ def update_minibatch(
         "sum_mask": float(N_mask),
         "sum_lens": float(sum(int(x) for x in lens)),
     }
+
