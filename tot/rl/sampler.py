@@ -29,7 +29,7 @@ import torch
 from transformers import PreTrainedTokenizerBase
 
 # 统一样本结构
-from rl.buffer import Experience, pack_experience
+from tot.rl.buffer import Experience, pack_experience
 
 
 # ========================= Small data carriers ========================= #
