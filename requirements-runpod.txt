@@ -1,6 +1,6 @@
 # --- PyTorch + CUDA 12.4 之后安装这些 Python 包 ---
 
-transformers==4.55.2
+transformers==4.55.4
 peft==0.11.1
 accelerate==1.4.0          # 固定到 1.4.0：与本脚本和 OpenRLHF 兼容更稳
 huggingface-hub==0.34.4
