@@ -1,0 +1,348 @@
+# -*- coding: utf-8 -*-
+"""
+Phase 1 sampler: Env <-> generation loop with mirrored rewards + unified buffer items.
+
+提供三个对外主类/函数：
+  - EnvCursor：驱动同一个 TotEnv，负责 reset/step 与相位管理（thought/action/reflection）
+  - PromptProvider：批量拿 PromptItem（只编码，不推进 env）
+  - RewardComputer：把响应文本喂回 env.step()、做“只罚出错步”的奖励整形，并生成 Experience；
+                    若当前为 action，则把同一份 final_reward 镜像给上一条 thought（队列记账）。
+此外还提供：
+  - encode_query()：显式返回 (input_ids, attention_mask)
+  - generate_for_batch()：统一使用 actor_pretrained.generate(..., attention_mask=...) 逐条生成
+
+依赖：
+  - tot.env.rl_env.TotEnv 运行时存在
+  - 可选 tot.chat_hf_wrapper.ChatHFWrapper（若传入则优先用其 build_query_ids）
+  - transformers 的 tokenizer（需有 eos/pad；若 pad 缺失会回退为 eos/0）
+
+注意：
+  - 本模块 **不做任何优化更新**，仅产出 Experience 以供后续 Phase 使用。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Tuple, Optional, Dict, Any
+
+import torch
+from transformers import PreTrainedTokenizerBase
+
+# 统一样本结构
+from rl.buffer import Experience, pack_experience
+
+
+# ========================= Small data carriers ========================= #
+
+@dataclass
+class PromptItem:
+    """一个待生成的提示项（来自当前 env 的 obs），已编码为 1D ids 与 1D attention。"""
+    qid: int
+    phase: str
+    prompt_ids: torch.Tensor      # [L], long, 1D
+    prompt_attn: torch.Tensor     # [L], long, 1D
+
+
+@dataclass
+class ResponseItem:
+    """（可选）记录生成结果（Phase 1 不强制使用）。"""
+    qid: int
+    phase: str
+    resp_ids: torch.Tensor        # [R], long, 1D (newly generated)
+    resp_text: str
+    info_before: Dict[str, Any]
+    info_after: Dict[str, Any]
+
+
+# ========================= Encoding / Generation ========================= #
+
+def _ensure_pad_id(tok: PreTrainedTokenizerBase) -> int:
+    if tok.pad_token_id is not None:
+        return int(tok.pad_token_id)
+    if tok.eos_token_id is not None:
+        return int(tok.eos_token_id)
+    return 0
+
+
+def encode_query(
+    obs: str,
+    tokenizer: PreTrainedTokenizerBase,
+    device: torch.device,
+    *,
+    chat_mode: str = "auto",                  # "auto"（有模板就用）|"on"|"off"
+    chat_helper: Optional[Any] = None,        # 若给出且含 build_query_ids，则优先使用
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    把环境给的 obs 编码为 (input_ids_1D, attention_mask_1D)，显式计算 attention_mask。
+    - 当 chat_mode in {"auto","on"} 时，优先套 chat 模板（chat_helper > tokenizer）。
+    - 返回均为 1D 张量；不做任何裁剪/截断（ChatHFWrapper 内部可做滑窗）。
+    """
+    def has_template(tk: PreTrainedTokenizerBase) -> bool:
+        return hasattr(tk, "apply_chat_template")
+
+    use_chat = (chat_mode == "on") or (chat_mode == "auto" and has_template(tokenizer))
+
+    if use_chat:
+        msgs = [{"role": "user", "content": obs}]
+        if chat_helper is not None and hasattr(chat_helper, "build_query_ids"):
+            ids = chat_helper.build_query_ids(msgs, device=device, add_generation_prompt=True)  # [1, L]
+        else:
+            text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+    else:
+        ids = tokenizer(obs, return_tensors="pt", add_special_tokens=True).input_ids.to(device)
+
+    ids = ids[0]  # 1D
+    pad_id = _ensure_pad_id(tokenizer)
+    attn = (ids != pad_id).long()
+    return ids, attn
+
+
+def generate_for_batch(
+    actor_pretrained,                              # 建议传 actor.pretrained_model（底座）
+    tokenizer: PreTrainedTokenizerBase,
+    device: torch.device,
+    prompts: List[PromptItem],
+    *,
+    max_new_thought: int = 64,
+    max_new_action: int = 128,
+    max_new_reflection: int = 192,
+    temperature: float = 0.7,
+) -> List[Tuple[torch.Tensor, str]]:
+    """
+    逐条生成，每条返回 (resp_ids_1D, resp_text)。
+    - **显式传入 attention_mask**，规避 pad==eos 引发的不稳定。
+    - 生成长度按 phase 选择。
+    """
+    outs: List[Tuple[torch.Tensor, str]] = []
+
+    def _phase_len(ph: str) -> int:
+        if ph == "thought":
+            return max_new_thought
+        if ph == "reflection":
+            return max_new_reflection
+        return max_new_action
+
+    for it in prompts:
+        with torch.no_grad():
+            out = actor_pretrained.generate(
+                input_ids=it.prompt_ids.unsqueeze(0).to(device),
+                attention_mask=it.prompt_attn.unsqueeze(0).to(device),
+                max_new_tokens=_phase_len(it.phase),
+                do_sample=True,
+                temperature=float(temperature),
+                pad_token_id=_ensure_pad_id(tokenizer),
+                eos_token_id=tokenizer.eos_token_id,
+                use_cache=True,
+            )
+        resp_ids = out[0, it.prompt_ids.size(0):].detach()  # 1D
+        resp_text = tokenizer.decode(resp_ids, skip_special_tokens=True)
+        outs.append((resp_ids, resp_text))
+    return outs
+
+
+# ========================= Environment cursor & sampler ========================= #
+
+class EnvCursor:
+    """
+    驱动单个 TotEnv 实例，维护“上一条 thought”的镜像奖励队列。
+    用法：
+      cursor = EnvCursor(env, tokenizer, chat_helper, chat_mode="auto", device=device)
+      item = cursor.next_prompt()         # 只编码，不推进 env
+      cursor.step_with_response_text(txt) # 把响应回灌 env
+    """
+    def __init__(
+        self,
+        env: Any,  # TotEnv
+        tokenizer: PreTrainedTokenizerBase,
+        chat_helper: Optional[Any],
+        *,
+        chat_mode: str = "auto",
+        device: Optional[torch.device] = None,
+    ):
+        self.env = env
+        self.tok = tokenizer
+        self.chat_helper = chat_helper
+        self.chat_mode = chat_mode
+        self.device = device or (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+
+        # 初始化一个 episode
+        self.obs, _, self.done, self.info = self.env.reset(sample="sequence")
+        self.qid_counter = 0
+
+        # thought → action 镜像奖励队列：[(qid, prompt_ids, resp_ids)]
+        self.prev_thought_queue: List[Tuple[int, torch.Tensor, torch.Tensor]] = []
+
+    # ---- internal helpers ----
+    def _encode_current_obs(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        return encode_query(
+            self.obs, self.tok, self.device, chat_mode=self.chat_mode, chat_helper=self.chat_helper
+        )
+
+    # ---- public API ----
+    def next_prompt(self) -> PromptItem:
+        """取当前 obs 的编码，形成 PromptItem（不推进 env）。"""
+        phase = self.info.get("phase", "action")
+        prompt_ids, prompt_attn = self._encode_current_obs()
+        self.qid_counter += 1
+        return PromptItem(
+            qid=self.qid_counter,
+            phase=phase,
+            prompt_ids=prompt_ids,
+            prompt_attn=prompt_attn,
+        )
+
+    def step_with_response_text(self, resp_text: str) -> Tuple[str, float, bool, Dict[str, Any]]:
+        """把响应文本喂回 env.step，返回下一轮状态（并更新内部游标）。"""
+        next_obs, r, done, info = self.env.step(resp_text)
+        self.obs, self.done, self.info = next_obs, done, info
+        return next_obs, float(r), bool(done), dict(info)
+
+    def on_episode_end_if_any(self):
+        """若已终局，自动 reset 并清空镜像奖励队列。"""
+        if self.done:
+            self.obs, _, self.done, self.info = self.env.reset(sample="sequence")
+            self.prev_thought_queue.clear()
+
+
+class PromptProvider:
+    """
+    批量拿 B 个 PromptItem（**只编码**；不推进 env），串行滚动一个 env。
+    典型用法：
+        items = provider.next_batch(B)
+        # 然后用 generate_for_batch 生成，再交给 RewardComputer.score_and_advance
+    """
+    def __init__(self, cursor: EnvCursor):
+        self.cursor = cursor
+
+    def next_batch(self, batch_size: int) -> List[PromptItem]:
+        items: List[PromptItem] = []
+        for _ in range(int(batch_size)):
+            items.append(self.cursor.next_prompt())
+        return items
+
+
+class RewardComputer:
+    """
+    奖励计算与推进（Phase 1）：
+      - 只罚“当前步出现的错误码”（parse/duplicate_thought/tool_error，可扩展）
+      - 若当前步 phase == "action"：把同一份 final_reward 镜像给“上一条 thought”
+    结果：
+      - experiences: List[Experience]   （含 action → thought_mirror 的补票）
+      - stats_list : List[dict]         （便于 JSONL 记录）
+    """
+    def __init__(
+        self,
+        cursor: EnvCursor,
+        *,
+        penalty_parse: float = 0.5,
+        penalty_dup_thought: float = 0.1,
+        penalty_tool: float = 0.2,
+    ):
+        self.cursor = cursor
+        self.penalty_map = {
+            "parse": float(penalty_parse),
+            "duplicate_thought": float(penalty_dup_thought),
+            "tool_error": float(penalty_tool),
+        }
+
+    def _apply_error_shaping(self, base_reward: float, info: Dict[str, Any]) -> Tuple[float, float, Optional[str]]:
+        """
+        只在“本步出现明确错误码”时扣分；没有错误码则不扣。
+        返回：(final_reward, penalty_value, err_code or None)
+        """
+        err = info.get("last_err_code")
+        if not err:
+            return float(base_reward), 0.0, None
+        return float(base_reward) - float(self.penalty_map.get(err, 0.0)), float(self.penalty_map.get(err, 0.0)), str(err)
+
+    def score_and_advance(
+        self,
+        prompts: List[PromptItem],
+        responses: List[Tuple[torch.Tensor, str]],   # [(resp_ids_1D, resp_text)] 与 prompts 对齐
+    ) -> Tuple[List[Experience], List[Dict[str, Any]]]:
+        """
+        把 responses 逐条回灌 env.step，并产出 Experience（含镜像 thought 补票）。
+        """
+        exps: List[Experience] = []
+        stats_list: List[Dict[str, Any]] = []
+
+        tok = self.cursor.tok  # tokenizer for pack_experience
+
+        for item, (resp_ids, resp_text) in zip(prompts, responses):
+            # 1) 推进环境
+            next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text)
+
+            # 2) 奖励整形（只罚当前步错误）
+            final_r, penalty, err_code = self._apply_error_shaping(base_r, info_after)
+
+            # 3) 打包当前步 Experience
+            exp_main = pack_experience(
+                qid=item.qid,
+                phase=item.phase,
+                prompt_ids=item.prompt_ids,
+                resp_ids=resp_ids,
+                tokenizer=tok,
+                reward=final_r,
+                extra_meta={
+                    "err_code": err_code,
+                    "stage": info_after.get("stage_index"),
+                    "phase_after": info_after.get("phase"),
+                    "done_after": bool(done),
+                },
+            )
+            exps.append(exp_main)
+
+            # 4) 镜像奖励：action -> 上一条 thought
+            if item.phase == "thought":
+                # 把本条 thought 暂存；等待下一次 action 发放镜像奖励
+                self.cursor.prev_thought_queue.append((item.qid, item.prompt_ids, resp_ids))
+            elif item.phase == "action":
+                if self.cursor.prev_thought_queue:
+                    tqid, t_prompt, t_resp = self.cursor.prev_thought_queue.pop(0)
+                    exp_mirror = pack_experience(
+                        qid=tqid,
+                        phase="thought_mirror",
+                        prompt_ids=t_prompt,
+                        resp_ids=t_resp,
+                        tokenizer=tok,
+                        reward=final_r,  # 与当前 action 同一份最终奖励
+                        extra_meta={
+                            "mirrored_from": item.qid,
+                            "stage": info_after.get("stage_index"),
+                            "done_after": bool(done),
+                        },
+                    )
+                    exps.append(exp_mirror)
+            # reflection：不镜像
+
+            # 5) 记录统计
+            stats = dict(
+                qid=item.qid,
+                phase_before=item.phase,
+                phase_after=info_after.get("phase"),
+                r_raw=float(base_r),
+                penalty=float(penalty),
+                r_final=float(final_r),
+                err_code=err_code,
+                stage=info_after.get("stage_index"),
+                done=bool(done),
+            )
+            stats_list.append(stats)
+
+            # 6) 终局 → 自动 reset 并清空镜像队列
+            if done:
+                self.cursor.on_episode_end_if_any()
+
+        return exps, stats_list
+
+
+__all__ = [
+    "PromptItem",
+    "ResponseItem",
+    "EnvCursor",
+    "PromptProvider",
+    "RewardComputer",
+    "encode_query",
+    "generate_for_batch",
+]
