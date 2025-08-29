@@ -7,8 +7,8 @@ safetensors==0.4.5
 tiktoken==0.7.0
 
 # 在线 PPO 引擎
-openrlhf==0.8.10
-ray[default]>=2.30,<3         # 给出宽区间，常见 2.3x 都行
+#openrlhf==0.8.10
+#ray[default]>=2.30,<3         # 给出宽区间，常见 2.3x 都行
 
 # 量化 / 低显存
 bitsandbytes==0.45.2
