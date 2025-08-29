@@ -1,0 +1,218 @@
+# -*- coding: utf-8 -*-
+"""
+Phase 2: token-level stats for ToT Phase-1 samples (no training).
+Compute per-response-token:
+  - old_logp  : log prob under current policy
+  - ref_logp  : log prob under frozen reference model
+  - value     : scalar value from the value head (if present)
+
+Inputs:
+  - A batch dict with right-padded tensors:
+      input_ids      : [B, L]
+      attention_mask : [B, L]   (0/1)
+      response_mask  : [B, L]   (0/1; marks "newly generated" segment)
+      lens           : Optional[List[int]] each response length. If omitted, will be computed from response_mask.
+
+Conventions:
+  - Next-token prediction: align logits[:, :-1, :] with targets=input_ids[:, 1:].
+  - Mask is also shifted: resp_mask = response_mask[:, 1:].
+  - Only positions with resp_mask==1 are kept and flattened to 1D.
+
+This module does NOT depend on any trainer/engine. It only needs:
+  - torch
+  - transformers
+  - tot.rl.buffer.Experience (for collate utilities if you batch from Experience list)
+
+Author: Phase-2 minimal, faithful implementation.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from .buffer import Experience
+
+
+# ------------------------------- Collate -------------------------------
+
+def collate_experiences(
+    exps: List[Experience],
+    pad_id: int,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """
+    Right-pad a list of Experience into a batch dict suitable for compute_old().
+
+    Args:
+      exps   : list of Experience (each with 1D tensors: input_ids, attention_mask, response_mask)
+      pad_id : pad token id to use for input_ids padding (attention/response masks will pad with 0)
+      device : torch.device to place tensors on (defaults to policy device later if None)
+
+    Returns:
+      {
+        "input_ids":      LongTensor [B, Lmax],
+        "attention_mask": LongTensor [B, Lmax] (0/1),
+        "response_mask":  LongTensor [B, Lmax] (0/1),
+        "lens":           LongTensor [B]       (response lengths)
+      }
+    """
+    if not exps:
+        raise ValueError("collate_experiences: empty exps.")
+
+    B = len(exps)
+    Lmax = max(int(e.input_ids.numel()) for e in exps)
+
+    # Allocate
+    input_ids      = torch.full((B, Lmax), int(pad_id), dtype=torch.long)
+    attention_mask = torch.zeros((B, Lmax), dtype=torch.long)
+    response_mask  = torch.zeros((B, Lmax), dtype=torch.long)
+    lens           = torch.zeros((B,), dtype=torch.long)
+
+    # Copy per row
+    for i, e in enumerate(exps):
+        L = int(e.input_ids.numel())
+        input_ids[i, :L]      = e.input_ids.long()
+        attention_mask[i, :L] = e.attention_mask.long()
+        response_mask[i, :L]  = e.response_mask.long()
+        lens[i]               = int(e.resp_len)
+
+    if device is not None:
+        input_ids      = input_ids.to(device)
+        attention_mask = attention_mask.to(device)
+        response_mask  = response_mask.to(device)
+        lens           = lens.to(device)
+
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "response_mask": response_mask,
+        "lens": lens,
+    }
+
+
+# ------------------------------ Compute -------------------------------
+
+def _base_model(m):
+    """Return the underlying CausalLM backbone if model is a TRL wrapper; else itself."""
+    return getattr(m, "pretrained_model", m)
+
+
+def _has_v_head(m) -> bool:
+    """Best-effort check for TRL value head."""
+    return hasattr(m, "v_head") and getattr(m, "v_head") is not None
+
+
+@torch.no_grad()
+def compute_old(
+    policy,  # AutoModelForCausalLMWithValueHead or TRL wrapper (must expose .v_head for values)
+    ref,     # Frozen reference model (same arch as policy; logits-only is fine)
+    batch: Dict[str, torch.Tensor],
+) -> Dict[str, torch.Tensor | List[int] | float]:
+    """
+    Compute token-level {old_logp, ref_logp, value} for response tokens only.
+
+    Required keys in `batch`:
+      input_ids:      [B, L] long
+      attention_mask: [B, L] long
+      response_mask:  [B, L] long
+      lens:           [B]    long (optional; inferred from response_mask if missing)
+
+    Returns a dict:
+      {
+        "flat_old_logp": FloatTensor [sum(lens)],
+        "flat_ref_logp": FloatTensor [sum(lens)],
+        "flat_value":    FloatTensor [sum(lens)] or None if v_head missing,
+        "lens":          List[int],            # per-sample response length
+        "kl_mean":       float,                # mean(old - ref) over response tokens
+      }
+    """
+    if not {"input_ids", "attention_mask", "response_mask"}.issubset(batch.keys()):
+        raise KeyError("compute_old: batch must contain input_ids, attention_mask, response_mask.")
+
+    input_ids      = batch["input_ids"].long()
+    attention_mask = batch["attention_mask"].long()
+    response_mask  = batch["response_mask"].long()
+    lens_tensor    = batch.get("lens", response_mask.sum(dim=1).long())
+
+    # Resolve device: use policy's first param device
+    device = next(policy.parameters()).device
+    input_ids      = input_ids.to(device)
+    attention_mask = attention_mask.to(device)
+    response_mask  = response_mask.to(device)
+    lens_tensor    = lens_tensor.to(device)
+
+    # ---- Forward policy ----
+    policy.eval()
+    base_p = _base_model(policy)
+    out_p = base_p(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        output_hidden_states=True,
+        use_cache=False,
+    )
+    logits_p = out_p.logits                  # [B, L, V]
+    hidden_p = out_p.hidden_states[-1]       # [B, L, H]
+
+    # Align for next-token prediction
+    targets = input_ids[:, 1:]               # [B, L-1]
+    logits_p = logits_p[:, :-1, :]           # [B, L-1, V]
+    mask = response_mask[:, 1:]              # [B, L-1]
+
+    # Log-softmax in float32 for numerical stability
+    logp_p = F.log_softmax(logits_p.float(), dim=-1) \
+                .gather(-1, targets.unsqueeze(-1)) \
+                .squeeze(-1)                 # [B, L-1], float32 on device
+
+    # Value head (if present on the wrapper)
+    values = None
+    if _has_v_head(policy):
+        # hidden alignment: use hidden[:, :-1, :]
+        values = policy.v_head(hidden_p[:, :-1, :]).squeeze(-1)  # [B, L-1]
+        # be explicit on dtype to avoid unexpected bf16/half mismatch
+        values = values.float()
+
+    # ---- Forward reference (frozen) ----
+    ref.eval()
+    base_r = _base_model(ref)
+    out_r = base_r(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        output_hidden_states=False,
+        use_cache=False,
+    )
+    logits_r = out_r.logits[:, :-1, :]       # [B, L-1, V]
+    logp_r = F.log_softmax(logits_r.float(), dim=-1) \
+                .gather(-1, targets.unsqueeze(-1)) \
+                .squeeze(-1)                 # [B, L-1]
+
+    # ---- Keep only response tokens ----
+    m = mask.bool()                          # [B, L-1]
+    flat_old = logp_p[m]                     # [sum(lens)]
+    flat_ref = logp_r[m]                     # [sum(lens)]
+    flat_val = (values[m] if values is not None else None)
+
+    # ---- Build outputs ----
+    lens: List[int] = lens_tensor.tolist()
+    # Sanity: ensure sum(lens) equals numel of flat_old/flat_ref
+    if flat_old.numel() != int(torch.as_tensor(lens).sum()):
+        # As a safety, recompute lens from mask to avoid any upstream mismatch.
+        lens = mask.sum(dim=1).tolist()
+
+    kl_mean = (flat_old - flat_ref).mean().item() if flat_old.numel() > 0 else 0.0
+
+    return {
+        "flat_old_logp": flat_old.detach(),
+        "flat_ref_logp": flat_ref.detach(),
+        "flat_value": None if flat_val is None else flat_val.detach(),
+        "lens": lens,
+        "kl_mean": kl_mean,
+    }
+
+
+__all__ = [
+    "collate_experiences",
+    "compute_old",
+]
