@@ -1,31 +1,27 @@
-# --- PyTorch + CUDA 12.4 之后安装这些 Python 包 ---
-
-transformers==4.55.4
-trl==0.21.0
+# HF 栈
+transformers==4.55.2
 peft==0.11.1
-accelerate==1.4.0          # 固定到 1.4.0：与本脚本和 OpenRLHF 兼容更稳
+accelerate==1.4.0
 huggingface-hub==0.34.4
 safetensors==0.4.5
 tiktoken==0.7.0
-openai>=1,<2
 
 # 在线 PPO 引擎
-#openrlhf==0.8.10            # 若你是源码装的 openrlhf，也可以不用这行
+openrlhf==0.8.10
+ray[default]>=2.30,<3         # 给出宽区间，常见 2.3x 都行
 
 # 量化 / 低显存
-bitsandbytes==0.45.2       # CUDA 12.x 适配
-# 可选（不用也行；脚本会自动回退到 SDPA）
-# flash-attn==2.5.8.post1  # 若环境/编译器不匹配，别装
+bitsandbytes==0.45.2
+# 可选（装不上就别装，脚本会自动回退到 sdpa）
+# flash-attn==2.5.8.post1
 
-# Retrieval / Embeddings
+# 检索/数据（与你现有 ToT 依赖一致）
 sentence-transformers==2.7.0
 faiss-cpu==1.8.0.post1 ; platform_machine != "arm64"
-
-# Datasets
 datasets>=3.0.0
-pyarrow>=14,<17            # 例如 15.x
+pyarrow>=14,<17
 
-# Utilities
+# 常用工具
 tqdm==4.66.4
 jsonlines==4.0.0
 networkx==3.2.1
@@ -38,5 +34,6 @@ sentencepiece==0.2.0
 # LangChain（保留）
 langchain==0.1.16
 langchain-openai==0.1.0
+
 
 
