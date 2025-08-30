@@ -182,6 +182,10 @@ def build_argparser():
     # Only affects pretty view inside step_logs (files store full prompt anyway)
     ap.add_argument("--prompt-max-chars", type=int, default=2000)
 
+    # Chat 强校验：不走 chat 模板就直接退出（与训练保持一致）
+    ap.add_argument("--require-chat", action="store_true",
+                    help="assert chat templating is used; abort if not")
+
     return ap
 
 
@@ -247,6 +251,17 @@ def main():
 
     # ---- cursor/rewarder (training parity)
     cursor = EnvCursor(env, tok, chat_helper=helper, chat_mode=args.chat_mode, device=dev)
+
+    # === 强校验（与训练一致） ===
+    mode = getattr(cursor, "chat_mode", "auto")
+    has_helper = bool(helper is not None and hasattr(helper, "build_query_ids"))
+    has_template = hasattr(tok, "apply_chat_template")
+    will_use_chat = (mode in ("on", "auto")) and (has_helper or has_template)
+    print(f"[chat] mode={mode} helper={has_helper} template={has_template} -> use_chat={will_use_chat}")
+    if args.require_chat and not will_use_chat:
+        raise SystemExit("[chat][FATAL] --require-chat is set, but neither ChatHFWrapper.build_query_ids "
+                         "nor tokenizer.apply_chat_template is available. Ensure you use an *Instruct* model "
+                         "and pass ChatHFWrapper to EnvCursor.")
     rewarder = RewardComputer(cursor)
 
     # ---- STRICT-SERIAL rollout loop (no PPO/updates)
