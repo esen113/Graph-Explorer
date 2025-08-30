@@ -5,8 +5,8 @@ Train ToT with minimal PPO (Phase 1~5 loop) + Phase 7/8 refinements:
 - Save/Resume (LoRA + v_head + optim/sched + kl_coef/global_step)
 - JSONL monitoring (lr, kl_coef, mem, kl)
 - Optional LR scheduler (linear/cosine with warmup)
-- Optional gradient accumulation (requires tiny patch in ppo_core, see note)
-- ★ Step-level logging (prompt/response/reward) with JSONL + pretty TXT
+- Optional gradient accumulation (see update_minibatch signature)
+- ★ Step-level logging: 一步一个文件（JSON + 可读 TXT，STATE 用完整 prompt）
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from tot.rl.token_stats import collate_experiences, compute_old
 from tot.rl.kl_reward import build_kl_rewards
 from tot.rl.advantages import gae
 
+import inspect
 
 # ---------------------------- helpers ---------------------------- #
 
@@ -191,7 +192,7 @@ def build_argparser():
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--micro-batch", type=int, default=0, help="split experiences per PPO update")
-    ap.add_argument("--acc-steps", type=int, default=1, help="gradient accumulation steps (see ppo_core patch)")
+    ap.add_argument("--acc-steps", type=int, default=1, help="gradient accumulation steps")
     ap.add_argument("--seed", type=int, default=1234)
 
     # LoRA / optim
@@ -218,19 +219,19 @@ def build_argparser():
     ap.add_argument("--penalty-dup-thought", type=float, default=0.1)
     ap.add_argument("--penalty-tool", type=float, default=0.2)
 
-    # --- Step-level logging (LLM input/output/reward) ---
+    # --- Per-step files (one file per step) ---
     ap.add_argument("--log-steps", action="store_true",
-                    help="记录每一步的 LLM 输入/输出与奖励（JSONL + 可读 TXT）")
-    ap.add_argument("--step-jsonl", default="logs/minippo_steps.jsonl",
-                    help="步级 JSONL 输出文件")
-    ap.add_argument("--step-pretty", default="logs/minippo_steps.txt",
-                    help="步级可读 TXT 输出文件")
+                    help="启用步级日志（配合 --step-dir 写“一步一个文件”）")
+    ap.add_argument("--step-dir", default="logs/minippo_steps_dir",
+                    help="每一步写成独立文件的目录根（dataset/run_tag/iter_xxx/step_*.json|txt）")
+    ap.add_argument("--step-run-tag", default="",
+                    help="本次 run 的标识（默认时间戳）；用于 step-dir/<dataset>/<run_tag>/")
     ap.add_argument("--prompt-max-chars", type=int, default=2000,
-                    help="可读日志里 STATE(PROMPT) 最大字符数（0=不截断）")
+                    help="仅用于 console/pretty 的可读截断；文件内使用完整 prompt_full")
     ap.add_argument("--dump-prompts-full", action="store_true",
-                    help="步级日志里写入完整 PROMPT（可能非常大）")
+                    help="历史兼容，无影响：文件内始终写 prompt_full")
     ap.add_argument("--log-steps-stdout", action="store_true",
-                    help="把精简版步级日志也打印到控制台（噪声较大）")
+                    help="把精简版步级日志也打印到控制台")
 
     return ap
 
@@ -248,6 +249,14 @@ def main():
           "| epochs =", args.epochs, "| micro-batch =", args.micro_batch, "| acc-steps =", args.acc_steps)
     print("[cfg] kl: coef=", args.kl_coef, "target=", args.kl_target, "adapt=", args.kl_adapt)
     print("[cfg] sched:", args.lr_sched, "warmup=", args.warmup_steps)
+
+    # ---- per-step 输出根目录：logs/minippo_steps_dir/<dataset>/<run_tag>/ ----
+    run_ts = time.strftime("%Y%m%d_%H%M%S")
+    run_tag = args.step_run_tag or run_ts
+    step_root = os.path.join(args.step_dir, args.dataset, run_tag)
+    if args.log_steps:
+        os.makedirs(step_root, exist_ok=True)
+        print(f"[steps] per-step files will be saved under: {step_root}")
 
     # tokenizer
     tok = AutoTokenizer.from_pretrained(args.model_id, use_fast=True, trust_remote_code=True)
@@ -374,22 +383,21 @@ def main():
                               penalty_dup_thought=args.penalty_dup_thought,
                               penalty_tool=args.penalty_tool)
 
-    # logging
+    # logging (train progress)
     logf = _open_jsonl(args.log_file)
     start_ts = time.time()
 
-    # ★ NEW: step-level logs (JSONL + pretty TXT)
-    step_jsonl_f = None
-    step_pretty_f = None
-    if args.log_steps:
-        os.makedirs(os.path.dirname(args.step_jsonl), exist_ok=True)
-        os.makedirs(os.path.dirname(args.step_pretty), exist_ok=True)
-        step_jsonl_f = open(args.step_jsonl, "a", encoding="utf-8")
-        step_pretty_f = open(args.step_pretty, "a", encoding="utf-8")
-        step_pretty_f.write(f"\n==== Start step logging at {time.strftime('%Y-%m-%d %H:%M:%S')} ====\n")
-        step_pretty_f.flush()
-
     # ----------------------------- TRAIN LOOP ----------------------------- #
+    # 对 update_minibatch 的可选参数做一次反射，避免 TypeError
+    sig_params = {}
+    try:
+        sig_params = inspect.signature(update_minibatch).parameters
+    except Exception:
+        sig_params = {}
+
+    if args.acc_steps > 1 and ("pre_zero_grad" not in sig_params or "do_step" not in sig_params):
+        print("[warn] update_minibatch 不支持 (pre_zero_grad, do_step)，将忽略 --acc-steps 进行普通更新。")
+
     for it in range(1, args.iters + 1):
         t0 = time.time()
 
@@ -418,29 +426,75 @@ def main():
             print(f"[iter {it}] no valid responses; skip update.")
             continue
 
-        # ★ 写步级日志（结构化 JSONL + 可读 TXT + 控制台精简）
-        if want_logs and step_logs:
-            # JSONL
-            if step_jsonl_f is not None:
-                for idx, rec in enumerate(step_logs, 1):
-                    rec_out = dict(rec)
-                    rec_out.update({"iter": it, "idx": idx})
-                    step_jsonl_f.write(json.dumps(rec_out, ensure_ascii=False) + "\n")
-                step_jsonl_f.flush()
-            # 可读 TXT（pretty）
-            if step_pretty_f is not None:
-                for idx, rec in enumerate(step_logs, 1):
-                    step_pretty_f.write(f"[iter {it} | step {idx}]\n")
-                    step_pretty_f.write(rec.get("pretty", "") + "\n")
-                step_pretty_f.flush()
-            # 控制台精简行（可选）
-            if args.log_steps_stdout:
-                for idx, rec in enumerate(step_logs, 1):
+        # ★★★ 写步级日志：每一步单独两个文件（JSON + pretty TXT）
+        if args.log_steps and step_logs:
+            iter_dir = os.path.join(step_root, f"iter_{it:06d}")
+            os.makedirs(iter_dir, exist_ok=True)
+
+            for idx, rec in enumerate(step_logs, 1):
+                # 统一封装 JSON 对象（包含完整 STATE/OUTPUT/REWARD）
+                rec_out = {
+                    "iter": it,
+                    "idx": idx,
+                    "dataset": args.dataset,
+                    "phase_before": rec.get("phase_before"),
+                    "phase_after": rec.get("phase_after"),
+                    "stage_before": rec.get("stage_before"),
+                    "stage_after": rec.get("stage_after"),
+                    "prompt_full": rec.get("prompt_full", rec.get("prompt_in", "")),
+                    "prompt_tokens": rec.get("prompt_tokens"),
+                    "response_text": rec.get("response_text", ""),
+                    "response_tokens": rec.get("response_tokens"),
+                    "next_state_full": rec.get("next_state_full", ""),
+                    "reward": {
+                        "raw": rec.get("r_raw", 0.0),
+                        "penalty": rec.get("penalty", 0.0),
+                        "final": rec.get("r_final", 0.0),
+                    },
+                    "err_code": rec.get("err_code"),
+                    "done": rec.get("done", False),
+                    "last_action_reward": rec.get("last_action_reward", 0.0),
+                    "mirrored_reward_for_last_thought": rec.get("mirrored_reward_for_last_thought", 0.0),
+                    # 原 pretty 也放进 JSON，便于检索
+                    "pretty": rec.get("pretty", ""),
+                }
+
+                base = os.path.join(iter_dir, f"step_{idx:04d}")
+                json_path = base + ".json"
+                txt_path  = base + ".txt"
+
+                # —— JSON（完整）——
+                with open(json_path, "w", encoding="utf-8") as jf:
+                    json.dump(rec_out, jf, ensure_ascii=False, indent=2)
+
+                # —— TXT（可读、完整 STATE/OUTPUT/REWARD）——
+                hdr = (f"[iter {it} | step {idx}] "
+                       f"phase={rec_out['phase_before']}→{rec_out['phase_after']} "
+                       f"stage={rec_out['stage_before']}→{rec_out['stage_after']} "
+                       f"err={rec_out['err_code']} done={rec_out['done']}")
+                pretty_txt = "\n".join([
+                    hdr,
+                    "STATE:",
+                    rec_out["prompt_full"] or "",
+                    "OUTPUT:",
+                    rec_out["response_text"] or "",
+                    f"REWARD: raw={rec_out['reward']['raw']:.6f} "
+                    f"penalty={rec_out['reward']['penalty']:.6f} "
+                    f"final={rec_out['reward']['final']:.6f}",
+                    f"TOKENS: prompt={rec_out['prompt_tokens']} resp={rec_out['response_tokens']}",
+                    ("NEXT_STATE: " + (rec_out["next_state_full"] or "")),
+                    "-" * 80,
+                ])
+                with open(txt_path, "w", encoding="utf-8") as tf:
+                    tf.write(pretty_txt + ("\n" if not pretty_txt.endswith("\n") else ""))
+
+                # —— 可选：控制台精简行 —— 
+                if args.log_steps_stdout:
                     print(f"[iter {it} | step {idx}] "
-                          f"phase={rec['phase_before']}→{rec['phase_after']} "
-                          f"r={rec['r_final']:.4f} err={rec['err_code']} "
-                          f"stage={rec['stage_before']}→{rec['stage_after']} "
-                          f"prompt_len={rec['prompt_in_len']} resp={_one_line(rec['response_text'])[:160]}")
+                          f"r={rec_out['reward']['final']:.4f} "
+                          f"phase={rec_out['phase_before']}→{rec_out['phase_after']} "
+                          f"err={rec_out['err_code']} "
+                          f"prompt_tok={rec_out['prompt_tokens']} resp_tok={rec_out['response_tokens']}")
 
         # simple counters
         phase_counts, err_counts = {}, {}
@@ -497,7 +551,8 @@ def main():
                 pre_zero = (args.acc_steps <= 1) or (acc_bucket % args.acc_steps == 0)
                 do_step  = (args.acc_steps <= 1) or ((acc_bucket + 1) % args.acc_steps == 0)
 
-                stats5 = update_minibatch(
+                # 兼容不同签名的 update_minibatch
+                kwargs5 = dict(
                     model=policy,
                     optimizer=optimizer,
                     batch=batch,
@@ -511,18 +566,30 @@ def main():
                     ent_coef=args.ent_coef,
                     grad_clip=args.grad_clip,
                     autocast_dtype=(torch.bfloat16 if _bf16_ok() else None),
-                    pre_zero_grad=pre_zero,
-                    do_step=do_step,
                 )
+                if "pre_zero_grad" in sig_params:
+                    kwargs5["pre_zero_grad"] = pre_zero
+                if "do_step" in sig_params:
+                    kwargs5["do_step"] = do_step
+
+                stats5 = update_minibatch(**kwargs5)
                 step_logs_ppo.append(stats5)
 
-                if do_step:
+                if "do_step" in sig_params:
+                    # 只有在支持 do_step 时，才按 accumulation 的节奏做 scheduler.step()
+                    if do_step:
+                        if scheduler is not None:
+                            scheduler.step()
+                        global_step += 1
+                        acc_bucket = 0
+                    else:
+                        acc_bucket += 1
+                else:
+                    # 不支持时，每次都已 step；也每次都让 scheduler 前进一步
                     if scheduler is not None:
                         scheduler.step()
                     global_step += 1
                     acc_bucket = 0
-                else:
-                    acc_bucket += 1
 
             # accumulate kl for adaptive control
             if kl_t.numel() > 0:
@@ -593,14 +660,10 @@ def main():
                                   "dataset": args.dataset})
     logf.close()
 
-    if step_jsonl_f is not None:
-        step_jsonl_f.close()
-    if step_pretty_f is not None:
-        step_pretty_f.close()
-
     print("[done] training completed.")
 
 
 if __name__ == "__main__":
     main()
+
 
