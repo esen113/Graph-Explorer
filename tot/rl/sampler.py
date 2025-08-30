@@ -11,13 +11,10 @@ Phase 1 sampler: Env <-> generation loop with mirrored rewards + unified buffer 
   - encode_query()：显式返回 (input_ids, attention_mask)
   - generate_for_batch()：统一使用 actor_pretrained.generate(..., attention_mask=...) 逐条生成
 
-依赖：
-  - tot.env.rl_env.TotEnv 运行时存在
-  - 可选 tot.chat_hf_wrapper.ChatHFWrapper（若传入则优先用其 build_query_ids）
-  - transformers 的 tokenizer（需有 eos/pad；若 pad 缺失会回退为 eos/0）
-
 注意：
   - 本模块 **不做任何优化更新**，仅产出 Experience 以供后续 Phase 使用。
+  - ★ 已按需求增强：step_logs 中包含 prompt_full / response_text（完整）/ next_state_full /
+    奖励细分（raw/penalty/final）与 token 计数，用于“一步一个文件”的训练日志落盘。
 """
 
 from __future__ import annotations
@@ -245,7 +242,7 @@ class RewardComputer:
     结果：
       - experiences: List[Experience]   （含 action → thought_mirror 的补票）
       - stats_list : List[dict]         （便于 JSONL 记录）
-      - step_logs  : List[dict]         （每步的可读日志 + 结构化字段）
+      - step_logs  : List[dict]         （每步的可读日志 + 结构化字段；★ 含完整 prompt/output/reward）
     """
     def __init__(
         self,
@@ -285,7 +282,7 @@ class RewardComputer:
     ) -> Tuple[List[Experience], List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
         把 responses 逐条回灌 env.step，并产出 Experience（含镜像 thought 补票）。
-        现在额外返回 step_logs：每步一条，记录 prompt/response/reward（可读 + 结构化）。
+        现在额外返回 step_logs：每步一条，记录完整 prompt/response/reward（可读 + 结构化）。
         """
         exps: List[Experience] = []
         stats_list: List[Dict[str, Any]] = []
@@ -370,6 +367,11 @@ class RewardComputer:
                 tno = int(self._t_counter)
                 phase_after = info_after.get("phase")
                 stage_after = info_after.get("stage_index")
+
+                # 估算 token 数（直接用张量长度）
+                prompt_tok = int(item.prompt_ids.numel())
+                resp_tok = int(resp_ids.numel())
+
                 hdr = (
                     f"### t={tno} | reward={float(final_r):.6f} "
                     f"| done={bool(done)} "
@@ -380,26 +382,33 @@ class RewardComputer:
                 pretty = "\n".join([
                     hdr,
                     "STATE:",
-                    prompt_view,
+                    prompt_text_full,  # ★ 用完整 STATE，不截断
                     "ACTION_KIND: " + _one_line(phase_before or ""),
                     "ACTION: " + _one_line(resp_text or ""),
                     "NEXT_STATE: " + _one_line(next_obs or ""),
+                    "REWARD: raw=" + f"{float(base_r):.6f}"
+                    + " penalty=" + f"{float(penalty):.6f}"
+                    + " final=" + f"{float(final_r):.6f}",
+                    "TOKENS: prompt=" + str(prompt_tok) + " resp=" + str(resp_tok),
                     "MIRROR: last_action_reward=" + str(info_after.get("last_action_reward", 0.0))
                     + " mirrored_for_last_thought=" + str(info_after.get("mirrored_reward_for_last_thought", 0.0)),
                     "-" * 80,
                 ])
                 step_logs.append({
-                    # 结构化字段（便于 JSONL）
+                    # 结构化字段（训练脚本会把这些原样写入 JSON）
                     "t": tno,
                     "qid": item.qid,
                     "phase_before": phase_before,
                     "phase_after": phase_after,
                     "stage_before": stage_before,
                     "stage_after": stage_after,
-                    "prompt_in": prompt_view,
+                    "prompt_full": prompt_text_full,             # ★ 完整 prompt
+                    "prompt_in": prompt_view,                    # 可读视图（可能截断）
                     "prompt_in_len": len(prompt_text_full),
-                    "response_text": (resp_text or "").strip(),
-                    "next_state_one_line": _one_line(next_obs or ""),
+                    "prompt_tokens": prompt_tok,
+                    "response_text": (resp_text or "").strip(),  # ★ 完整输出（不截断）
+                    "response_tokens": resp_tok,
+                    "next_state_full": next_obs or "",           # ★ 完整 next_state（可选）
                     "r_raw": float(base_r),
                     "penalty": float(penalty),
                     "r_final": float(final_r),
