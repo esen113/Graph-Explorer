@@ -6,6 +6,7 @@ Train ToT with minimal PPO (Phase 1~5 loop) + Phase 7/8 refinements:
 - JSONL monitoring (lr, kl_coef, mem, kl)
 - Optional LR scheduler (linear/cosine with warmup)
 - Optional gradient accumulation (requires tiny patch in ppo_core, see note)
+- ★ Step-level logging (prompt/response/reward) with JSONL + pretty TXT
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import math
 import time
 import random
 import argparse
-from typing import List, Dict, Iterable
+from typing import List, Dict
 
 import torch
 import torch.nn as nn
@@ -143,6 +144,12 @@ def _build_scheduler(optimizer, sched_type: str, warmup_steps: int, total_steps:
 
     return LambdaLR(optimizer, lr_lambda=lr_lambda)
 
+def _one_line(s: str) -> str:
+    try:
+        return " ".join((s or "").split())
+    except Exception:
+        return str(s)
+
 
 # ---------------------------- args ---------------------------- #
 
@@ -210,6 +217,20 @@ def build_argparser():
     ap.add_argument("--penalty-parse", type=float, default=0.5)
     ap.add_argument("--penalty-dup-thought", type=float, default=0.1)
     ap.add_argument("--penalty-tool", type=float, default=0.2)
+
+    # --- Step-level logging (LLM input/output/reward) ---
+    ap.add_argument("--log-steps", action="store_true",
+                    help="记录每一步的 LLM 输入/输出与奖励（JSONL + 可读 TXT）")
+    ap.add_argument("--step-jsonl", default="logs/minippo_steps.jsonl",
+                    help="步级 JSONL 输出文件")
+    ap.add_argument("--step-pretty", default="logs/minippo_steps.txt",
+                    help="步级可读 TXT 输出文件")
+    ap.add_argument("--prompt-max-chars", type=int, default=2000,
+                    help="可读日志里 STATE(PROMPT) 最大字符数（0=不截断）")
+    ap.add_argument("--dump-prompts-full", action="store_true",
+                    help="步级日志里写入完整 PROMPT（可能非常大）")
+    ap.add_argument("--log-steps-stdout", action="store_true",
+                    help="把精简版步级日志也打印到控制台（噪声较大）")
 
     return ap
 
@@ -335,8 +356,6 @@ def main():
         except Exception as e:
             print("[resume][warn] train_state load failed:", e)
 
-    amp_dtype = (torch.bfloat16 if _bf16_ok() else None)
-
     # Env & helpers
     helper = ChatHFWrapper(model=policy, tokenizer=tok)
     env = TotEnv(
@@ -359,6 +378,17 @@ def main():
     logf = _open_jsonl(args.log_file)
     start_ts = time.time()
 
+    # ★ NEW: step-level logs (JSONL + pretty TXT)
+    step_jsonl_f = None
+    step_pretty_f = None
+    if args.log_steps:
+        os.makedirs(os.path.dirname(args.step_jsonl), exist_ok=True)
+        os.makedirs(os.path.dirname(args.step_pretty), exist_ok=True)
+        step_jsonl_f = open(args.step_jsonl, "a", encoding="utf-8")
+        step_pretty_f = open(args.step_pretty, "a", encoding="utf-8")
+        step_pretty_f.write(f"\n==== Start step logging at {time.strftime('%Y-%m-%d %H:%M:%S')} ====\n")
+        step_pretty_f.flush()
+
     # ----------------------------- TRAIN LOOP ----------------------------- #
     for it in range(1, args.iters + 1):
         t0 = time.time()
@@ -376,11 +406,41 @@ def main():
                 max_new_reflection=args.max_new_reflection,
                 temperature=args.temperature,
             )
-        exps, stats = rewarder.score_and_advance(prompts, responses)
+
+        want_logs = bool(args.log_steps or args.log_steps_stdout)
+        exps, stats, step_logs = rewarder.score_and_advance(
+            prompts, responses,
+            want_logs=want_logs,
+            prompt_max_chars=(0 if args.dump_prompts_full else args.prompt_max_chars),
+        )
         exps = [e for e in exps if int(e.resp_len) > 0]
         if not exps:
             print(f"[iter {it}] no valid responses; skip update.")
             continue
+
+        # ★ 写步级日志（结构化 JSONL + 可读 TXT + 控制台精简）
+        if want_logs and step_logs:
+            # JSONL
+            if step_jsonl_f is not None:
+                for idx, rec in enumerate(step_logs, 1):
+                    rec_out = dict(rec)
+                    rec_out.update({"iter": it, "idx": idx})
+                    step_jsonl_f.write(json.dumps(rec_out, ensure_ascii=False) + "\n")
+                step_jsonl_f.flush()
+            # 可读 TXT（pretty）
+            if step_pretty_f is not None:
+                for idx, rec in enumerate(step_logs, 1):
+                    step_pretty_f.write(f"[iter {it} | step {idx}]\n")
+                    step_pretty_f.write(rec.get("pretty", "") + "\n")
+                step_pretty_f.flush()
+            # 控制台精简行（可选）
+            if args.log_steps_stdout:
+                for idx, rec in enumerate(step_logs, 1):
+                    print(f"[iter {it} | step {idx}] "
+                          f"phase={rec['phase_before']}→{rec['phase_after']} "
+                          f"r={rec['r_final']:.4f} err={rec['err_code']} "
+                          f"stage={rec['stage_before']}→{rec['stage_after']} "
+                          f"prompt_len={rec['prompt_in_len']} resp={_one_line(rec['response_text'])[:160]}")
 
         # simple counters
         phase_counts, err_counts = {}, {}
@@ -431,10 +491,9 @@ def main():
                            lens=lens, gamma=args.gamma, lam=args.lam)
 
             # Phase 5: PPO update (epochs)
-            step_logs = []
+            step_logs_ppo = []
             for ep in range(1, args.epochs + 1):
                 # —— NOTE for accumulation ——
-                # 若已按补丁修改 ppo_core，可把 pre_zero_grad/do_step 交替设置；否则 acc-steps>1 会被忽略（每次都 step）
                 pre_zero = (args.acc_steps <= 1) or (acc_bucket % args.acc_steps == 0)
                 do_step  = (args.acc_steps <= 1) or ((acc_bucket + 1) % args.acc_steps == 0)
 
@@ -452,11 +511,10 @@ def main():
                     ent_coef=args.ent_coef,
                     grad_clip=args.grad_clip,
                     autocast_dtype=(torch.bfloat16 if _bf16_ok() else None),
-                    # ↓↓↓ 这两个新参数需要你给 ppo_core 打补丁（见下文 Patch）
                     pre_zero_grad=pre_zero,
                     do_step=do_step,
                 )
-                step_logs.append(stats5)
+                step_logs_ppo.append(stats5)
 
                 if do_step:
                     if scheduler is not None:
@@ -474,8 +532,8 @@ def main():
             mb_logs.append({
                 "mb_idx": mb_idx,
                 "n_exp": len(mb_exps),
-                "sum_mask": step_logs[-1]["sum_mask"],
-                "ppo": step_logs[-1],
+                "sum_mask": step_logs_ppo[-1]["sum_mask"],
+                "ppo": step_logs_ppo[-1],
                 "kl_mean_mb": float(kl_mean2),
             })
             torch.cuda.empty_cache()
@@ -534,8 +592,15 @@ def main():
                                   "model_id": args.model_id, "ref_model_id": ref_id,
                                   "dataset": args.dataset})
     logf.close()
+
+    if step_jsonl_f is not None:
+        step_jsonl_f.close()
+    if step_pretty_f is not None:
+        step_pretty_f.close()
+
     print("[done] training completed.")
 
 
 if __name__ == "__main__":
     main()
+
