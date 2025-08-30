@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip）。
+Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip），显存友好版本。
 
-更新要点（已修复 .last_hidden_state 报错）：
-  - 优先走 base.model 的“快路径”；若拿不到 last_hidden_state（例如返回 CausalLMOutputWithPast），
-    自动回退到 base(..., output_hidden_states=True)，从 hidden_states[-1] 取最后一层隐状态。
-  - logits = lm_head(norm(last_hidden_state))（若 backbone 暴露了最终 norm）。
-  - 仅训练 LoRA + v_head；v_head 的设备与 hidden_all 对齐（避免 device mismatch）。
-  - 使用 torch.amp.autocast('cuda', dtype=...)（替换旧的 cuda.amp.autocast）。
+关键改动
+- 仅在 response tokens 上计算 log p(y|x)：
+    new_logp = -cross_entropy(logits_masked, targets_masked, reduction="none")
+  避免对 [B, L-1, V] 全时序/全词表做 log_softmax。
+- 熵正则可选分块计算，默认关闭 (ent_coef=0.0) 以进一步压峰值。
+- 优先走 base.model（backbone）拿 last_hidden_state；拿不到时回退到
+  base(..., output_hidden_states=True) 使用 hidden_states[-1]。
+- logits = lm_head(norm(last_hidden_state))（若 backbone 暴露了 final norm）。
+- v_head 与 hidden_all 的 device 自动对齐，避免多卡时 device mismatch。
 """
 
 from __future__ import annotations
@@ -44,10 +47,10 @@ def update_minibatch(
     values: Optional[torch.Tensor],      # [N] 或 None（old values，用于 value clip）
     adv: torch.Tensor,                   # [N] 仅 response-token（已标准化）
     ret: torch.Tensor,                   # [N] 仅 response-token
-    lens: List[int],                     # [B] 响应段长度（仅用于 sanity）
+    lens: List[int],                     # [B] 响应段长度（仅用于统计）
     clip: float = 0.2,
     vf_coef: float = 0.5,
-    ent_coef: float = 0.01,
+    ent_coef: float = 0.0,               # 默认关闭熵正则，先保守跑通
     grad_clip: float = 1.0,
     autocast_dtype: Optional[torch.dtype] = torch.bfloat16,
 ) -> Dict[str, float]:
@@ -64,9 +67,9 @@ def update_minibatch(
     attention_mask = batch["attention_mask"].to(device=device, dtype=torch.long)
     response_mask  = batch["response_mask"].to(device=device, dtype=torch.long)
 
-    # Phase-2 约定：next-token 对齐后再应用 response_mask[:, 1:]
-    targets = input_ids[:, 1:]       # [B, L-1]
-    m = response_mask[:, 1:].bool()  # [B, L-1]
+    # next-token 对齐后再应用 response_mask[:, 1:]
+    targets = input_ids[:, 1:]                 # [B, L-1]
+    m = response_mask[:, 1:].bool()            # [B, L-1]
 
     # 展平长度（期望与 old_logp/adv/ret 一致）
     N_mask = int(m.sum().item())
@@ -95,7 +98,7 @@ def update_minibatch(
         hidden_all = None   # [B, L-1, H]
         logits_all = None   # [B, L-1, V]
 
-        # ① 首选：尝试用 backbone（base.model）快路径
+        # ① 首选：backbone 快路径（不少实现会返回 last_hidden_state）
         try:
             if hasattr(base, "model") and callable(getattr(base.model, "forward", None)):
                 core = base.model(
@@ -105,20 +108,17 @@ def update_minibatch(
                     output_hidden_states=False,
                     return_dict=True,
                 )
-                # 某些实现会返回带 last_hidden_state 的 backbone 输出（理想情况）
                 if hasattr(core, "last_hidden_state"):
-                    hidden_seq = core.last_hidden_state                     # [B, L, H]
-                    hidden_all = hidden_seq[:, :-1, :]                      # [B, L-1, H]
-                    # LLaMA/Mistral 等有最终 norm
+                    hidden_seq = core.last_hidden_state      # [B, L, H]
+                    hidden_all = hidden_seq[:, :-1, :]       # [B, L-1, H]
                     hidden_for_lm = base.model.norm(hidden_all) if hasattr(base.model, "norm") else hidden_all
                     if hasattr(base, "lm_head"):
-                        logits_all = base.lm_head(hidden_for_lm)            # [B, L-1, V]
+                        logits_all = base.lm_head(hidden_for_lm)  # [B, L-1, V]
         except Exception:
-            # 快路径失败则继续回退
             hidden_all = None
             logits_all = None
 
-        # ② 通用回退：完整 CausalLM 前向，并显式要到 hidden_states
+        # ② 回退：完整 CausalLM 前向，显式拿 hidden_states
         if hidden_all is None or logits_all is None:
             out = base(
                 input_ids=input_ids,
@@ -127,38 +127,44 @@ def update_minibatch(
                 output_hidden_states=True,
                 return_dict=True,
             )
-            # logits 总能拿到
-            logits_all = out.logits[:, :-1, :]                               # [B, L-1, V]
-
-            # 尝试从 hidden_states 拿到最后一层隐状态；若拿不到，后续将跳过 value head
+            logits_all = out.logits[:, :-1, :]                 # [B, L-1, V]
             if hasattr(out, "hidden_states") and out.hidden_states:
-                hidden_seq = out.hidden_states[-1]                           # [B, L, H]
-                hidden_all = hidden_seq[:, :-1, :]                           # [B, L-1, H]
+                hidden_seq = out.hidden_states[-1]
+                hidden_all = hidden_seq[:, :-1, :]
             elif hasattr(out, "last_hidden_state"):
                 hidden_seq = out.last_hidden_state
                 hidden_all = hidden_seq[:, :-1, :]
 
-        # new_logp（仅 response-token）
-        logp_all = F.log_softmax(logits_all.float(), dim=-1)                 # float32 确保稳定
-        tok_logp = logp_all.gather(-1, targets.unsqueeze(-1)).squeeze(-1)    # [B, L-1]
-        new_logp = tok_logp[m]                                               # [N]
+        # ===== 只在 response tokens 上计算 logp/entropy =====
+        logits_masked  = logits_all[m].contiguous()            # [N, V]
+        targets_masked = targets[m].contiguous()               # [N]
 
-        # 熵正则（仅 response-token）
-        probs_all = F.softmax(logits_all.float(), dim=-1)
-        ent_all = (-(probs_all * logp_all).sum(dim=-1))                      # [B, L-1]
-        ent = ent_all[m]                                                     # [N]
-        ent_mean = ent.mean() if ent.numel() > 0 else torch.tensor(0.0, device=device)
+        # new_logp（避免对全 [B,L-1,V] 做 log_softmax）
+        new_logp = -F.cross_entropy(logits_masked, targets_masked, reduction="none")  # [N]
 
-        # value head（若存在且拿到了 hidden_all 才计算）
+        # 熵正则：仅当 ent_coef>0 再算，并分块控制峰值显存
+        if float(ent_coef) > 0.0 and logits_masked.numel() > 0:
+            chunk = 1024
+            ents = []
+            for i in range(0, logits_masked.size(0), chunk):
+                sl = logits_masked[i:i + chunk]
+                lp = F.log_softmax(sl, dim=-1)
+                p = lp.exp()
+                ents.append((-(p * lp).sum(dim=-1)))
+            ent_mean = torch.cat(ents, dim=0).mean()
+        else:
+            ent_mean = torch.tensor(0.0, device=device)
+
+        # value head（若存在且拿到了 hidden_all）
         new_v = None
         if _has_v_head(model) and (hidden_all is not None):
             if model.v_head.weight.device != hidden_all.device:
                 model.v_head.to(hidden_all.device)
-            v_all = model.v_head(hidden_all).squeeze(-1)                     # [B, L-1]
-            new_v = v_all[m].float()                                         # [N]
+            v_all = model.v_head(hidden_all).squeeze(-1)       # [B, L-1]
+            new_v = v_all[m].float()                           # [N]
 
     # ---- PPO 损失（float32）----
-    ratio = torch.exp(new_logp - old_logp)                                   # [N]
+    ratio = torch.exp(new_logp - old_logp)                     # [N]
     surr1 = ratio * adv
     surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
     loss_pg = -torch.min(surr1, surr2).mean()
@@ -201,4 +207,5 @@ def update_minibatch(
         "sum_mask": float(N_mask),
         "sum_lens": float(sum(int(x) for x in lens)),
     }
+
 
