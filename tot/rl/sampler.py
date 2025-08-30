@@ -222,6 +222,21 @@ class PromptProvider:
         return items
 
 
+# ---------- 小工具（日志可读性） ----------
+def _maybe_trunc(s: str, max_chars: int, mark: str = " …[truncated]") -> str:
+    if not isinstance(s, str):
+        s = "" if s is None else str(s)
+    if not max_chars or max_chars <= 0:
+        return s
+    return s if len(s) <= max_chars else (s[:max_chars] + mark)
+
+def _one_line(s: str) -> str:
+    try:
+        return " ".join((s or "").split())
+    except Exception:
+        return str(s)
+
+
 class RewardComputer:
     """
     奖励计算与推进（Phase 1）：
@@ -230,6 +245,7 @@ class RewardComputer:
     结果：
       - experiences: List[Experience]   （含 action → thought_mirror 的补票）
       - stats_list : List[dict]         （便于 JSONL 记录）
+      - step_logs  : List[dict]         （每步的可读日志 + 结构化字段）
     """
     def __init__(
         self,
@@ -245,6 +261,8 @@ class RewardComputer:
             "duplicate_thought": float(penalty_dup_thought),
             "tool_error": float(penalty_tool),
         }
+        # 记录单个 episode 内的 step 序号，便于 pretty 的 "t="
+        self._t_counter = 0
 
     def _apply_error_shaping(self, base_reward: float, info: Dict[str, Any]) -> Tuple[float, float, Optional[str]]:
         """
@@ -254,22 +272,38 @@ class RewardComputer:
         err = info.get("last_err_code")
         if not err:
             return float(base_reward), 0.0, None
-        return float(base_reward) - float(self.penalty_map.get(err, 0.0)), float(self.penalty_map.get(err, 0.0)), str(err)
+        p = float(self.penalty_map.get(err, 0.0))
+        return float(base_reward) - p, p, str(err)
 
     def score_and_advance(
         self,
         prompts: List[PromptItem],
         responses: List[Tuple[torch.Tensor, str]],   # [(resp_ids_1D, resp_text)] 与 prompts 对齐
-    ) -> Tuple[List[Experience], List[Dict[str, Any]]]:
+        *,
+        want_logs: bool = False,                     # ★ 是否生成步级日志
+        prompt_max_chars: int = 2000,                # ★ 可读日志里 STATE(PROMPT) 最大字符数（0=不截断）
+    ) -> Tuple[List[Experience], List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
         把 responses 逐条回灌 env.step，并产出 Experience（含镜像 thought 补票）。
+        现在额外返回 step_logs：每步一条，记录 prompt/response/reward（可读 + 结构化）。
         """
         exps: List[Experience] = []
         stats_list: List[Dict[str, Any]] = []
+        step_logs: List[Dict[str, Any]] = []   # ★ 新增
 
         tok = self.cursor.tok  # tokenizer for pack_experience
 
         for item, (resp_ids, resp_text) in zip(prompts, responses):
+            # 0) 记录 step 前的关键信息
+            info_before = dict(self.cursor.info) if isinstance(self.cursor.info, dict) else {}
+            stage_before = info_before.get("stage_index")
+            phase_before = item.phase
+            try:
+                prompt_text_full = tok.decode(item.prompt_ids, skip_special_tokens=True)
+            except Exception:
+                prompt_text_full = tok.decode(item.prompt_ids, skip_special_tokens=False)
+            prompt_view = _maybe_trunc(prompt_text_full, prompt_max_chars)
+
             # 1) 推进环境
             next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text)
 
@@ -319,7 +353,7 @@ class RewardComputer:
             # 5) 记录统计
             stats = dict(
                 qid=item.qid,
-                phase_before=item.phase,
+                phase_before=phase_before,
                 phase_after=info_after.get("phase"),
                 r_raw=float(base_r),
                 penalty=float(penalty),
@@ -330,11 +364,59 @@ class RewardComputer:
             )
             stats_list.append(stats)
 
-            # 6) 终局 → 自动 reset 并清空镜像队列
+            # 6) ★ 新增：步级可读日志（样式尽量贴合 eval_rl_env.py 的 pretty）
+            if want_logs:
+                self._t_counter = (self._t_counter + 1) if self._t_counter >= 0 else 1
+                tno = int(self._t_counter)
+                phase_after = info_after.get("phase")
+                stage_after = info_after.get("stage_index")
+                hdr = (
+                    f"### t={tno} | reward={float(final_r):.6f} "
+                    f"| done={bool(done)} "
+                    f"| phase={phase_before}→{phase_after} "
+                    f"| stage={stage_before}→{stage_after} "
+                    f"| err={err_code}"
+                )
+                pretty = "\n".join([
+                    hdr,
+                    "STATE:",
+                    prompt_view,
+                    "ACTION_KIND: " + _one_line(phase_before or ""),
+                    "ACTION: " + _one_line(resp_text or ""),
+                    "NEXT_STATE: " + _one_line(next_obs or ""),
+                    "MIRROR: last_action_reward=" + str(info_after.get("last_action_reward", 0.0))
+                    + " mirrored_for_last_thought=" + str(info_after.get("mirrored_reward_for_last_thought", 0.0)),
+                    "-" * 80,
+                ])
+                step_logs.append({
+                    # 结构化字段（便于 JSONL）
+                    "t": tno,
+                    "qid": item.qid,
+                    "phase_before": phase_before,
+                    "phase_after": phase_after,
+                    "stage_before": stage_before,
+                    "stage_after": stage_after,
+                    "prompt_in": prompt_view,
+                    "prompt_in_len": len(prompt_text_full),
+                    "response_text": (resp_text or "").strip(),
+                    "next_state_one_line": _one_line(next_obs or ""),
+                    "r_raw": float(base_r),
+                    "penalty": float(penalty),
+                    "r_final": float(final_r),
+                    "err_code": err_code,
+                    "done": bool(done),
+                    "last_action_reward": float(info_after.get("last_action_reward", 0.0)),
+                    "mirrored_reward_for_last_thought": float(info_after.get("mirrored_reward_for_last_thought", 0.0)),
+                    # 可读版
+                    "pretty": pretty,
+                })
+
+            # 7) 终局 → 自动 reset 并清空镜像队列 & 重置 t 计数
             if done:
                 self.cursor.on_episode_end_if_any()
+                self._t_counter = 0
 
-        return exps, stats_list
+        return exps, stats_list, step_logs
 
 
 __all__ = [
@@ -346,3 +428,4 @@ __all__ = [
     "encode_query",
     "generate_for_batch",
 ]
+
