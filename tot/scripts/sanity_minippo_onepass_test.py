@@ -59,7 +59,6 @@ def _guess_max_memory(reserve_gib: int = 4) -> Dict:
         for i in range(torch.cuda.device_count()):
             cap_gib = int(torch.cuda.get_device_properties(i).total_memory / (1024**3))
             mm[i] = f"{max(1, cap_gib - reserve_gib)}GiB"
-    # 给 CPU 一点空间以防溢出到 CPU
     mm["cpu"] = "64GiB"
     return mm
 
@@ -140,14 +139,11 @@ def main():
         task_type="CAUSAL_LM",
     )
     policy = get_peft_model(policy, lora_cfg)
-    # 梯度检查点 & 训练态缓存禁用
     policy.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(policy, "config"):
         policy.config.use_cache = False
-        # 不强行设置 flash-attn，保持 SDPA 默认；如需 FAttn2，可自行改：
-        # if hasattr(policy.config, "attn_implementation"): policy.config.attn_implementation = "flash_attention_2"
 
-    # 底座参数彻底冻结（只留 LoRA + v_head）
+    # 冻结底座
     for n, p in policy.named_parameters():
         lname = n.lower()
         if ("lora" in lname) or ("adapter" in lname) or ("v_head" in n):
@@ -175,27 +171,31 @@ def main():
         eval_mode="exact",
     )
 
-    # ---------- Phase 1：采样（no_grad） ----------
+    # ---------- Phase 1：采样（严格串行 / no_grad） ----------
     cur  = EnvCursor(env, tok, helper, chat_mode="auto", device=dev)
-    prov = PromptProvider(cur)
+    prov = PromptProvider(cur)  # 不再用批量预取
     rw   = RewardComputer(cur,
                           penalty_parse=args.penalty_parse,
                           penalty_dup_thought=args.penalty_dup_thought,
                           penalty_tool=args.penalty_tool)
 
-    prompts = prov.next_batch(args.steps)
+    exps, stats = [], []
     with torch.no_grad():
-        responses = generate_for_batch(
-            actor_pretrained=policy,
-            tokenizer=tok,
-            device=dev,
-            prompts=prompts,
-            max_new_thought=args.max_new_thought,
-            max_new_action=args.max_new_action,
-            max_new_reflection=args.max_new_reflection,
-            temperature=args.temperature,
-        )
-    exps, stats = rw.score_and_advance(prompts, responses)
+        for _ in range(int(args.steps)):
+            item = cur.next_prompt()  # 只取 1 条
+            (resp_ids, resp_text) = generate_for_batch(
+                actor_pretrained=policy,
+                tokenizer=tok,
+                device=dev,
+                prompts=[item],
+                max_new_thought=args.max_new_thought,
+                max_new_action=args.max_new_action,
+                max_new_reflection=args.max_new_reflection,
+                temperature=args.temperature,
+            )[0]
+            e, s, _ = rw.score_and_advance([item], [(resp_ids, resp_text)], want_logs=False)
+            e = [x for x in e if int(x.resp_len) > 0]  # 过滤空响应
+            exps.extend(e); stats.extend(s)
 
     for i, st in enumerate(stats, 1):
         print(f"[{i}] before={st['phase_before']:<12} -> after={str(st['phase_after']):<12} "
@@ -221,7 +221,7 @@ def main():
     kl_mean2 = out2["kl_mean"]
     print(f"[phase2] sum(lens)={sum(lens)}  flat_old.numel()={flat_old.numel()}  kl_mean={kl_mean2:.6f}")
 
-    # ---------- 释放 ref，清显存 ----------
+    # ---------- 释放 ref ----------
     del ref
     torch.cuda.empty_cache()
 
@@ -247,23 +247,19 @@ def main():
     print(f"[check] mean(|ret - (v+adv)|) = {mad:.8f} (应≈0)")
 
     # ---------- Phase 5：mini-PPO 更新 ----------
-    # 若模型没有 v_head，则挂一个最小 value head（增量，不动底座）
     if not hasattr(policy, "v_head") or policy.v_head is None:
         hid = getattr(policy.config, "hidden_size", None) \
               or getattr(policy.config, "n_embd", None) \
               or policy.get_input_embeddings().embedding_dim
-        # 注意：v_head 放在 primary 设备即可（PEFT/LoRA 参数已分布在多卡）
         policy.v_head = nn.Linear(int(hid), 1, bias=False).to(dev)
         for p in policy.v_head.parameters():
             p.requires_grad = True
-        print("[phase5] attach minimal v_head ✓ (trainable)")
+        print("[phase5] attach minimal v_head ✓")
 
-    # 优化器：只管 LoRA + v_head
     try:
         optimizer = build_optimizer(policy, lora_lr=1e-4, vhead_lr=5e-4, weight_decay=0.01)
     except Exception as e:
         print(f"[phase5][warn] build_optimizer failed: {e}")
-        print("[phase5] fallback: only optimize v_head")
         params = [p for n, p in policy.named_parameters() if "v_head" in n and p.requires_grad]
         optimizer = torch.optim.AdamW(params, lr=5e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
 
@@ -313,7 +309,6 @@ def main():
 
 
 if __name__ == "__main__":
-    # 建议在外部 shell 设置：PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:256
     main()
 
 
