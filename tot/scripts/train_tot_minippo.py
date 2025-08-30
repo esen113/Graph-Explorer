@@ -280,6 +280,7 @@ def main():
     )
     base = prepare_model_for_kbit_training(base)
 
+    from tot.rl.optim_utils import build_optimizer  # ensure import
     if args.resume:
         maybe_peft = _load_resume(base, args.resume)
         policy = maybe_peft if maybe_peft is not None else get_peft_model(
@@ -377,7 +378,7 @@ def main():
         eval_mode="exact",
     )
     cursor = EnvCursor(env, tok, helper, chat_mode="auto", device=dev)
-    provider = PromptProvider(cursor)
+    provider = PromptProvider(cursor)  # 保留，不再用批量预取
     rewarder = RewardComputer(cursor,
                               penalty_parse=args.penalty_parse,
                               penalty_dup_thought=args.penalty_dup_thought,
@@ -388,7 +389,7 @@ def main():
     start_ts = time.time()
 
     # ----------------------------- TRAIN LOOP ----------------------------- #
-    # 对 update_minibatch 的可选参数做一次反射，避免 TypeError
+    import inspect
     sig_params = {}
     try:
         sig_params = inspect.signature(update_minibatch).parameters
@@ -401,27 +402,32 @@ def main():
     for it in range(1, args.iters + 1):
         t0 = time.time()
 
-        # Phase 1: rollout (no grad)
-        prompts = provider.next_batch(args.steps)
-        with torch.no_grad():
-            responses = generate_for_batch(
-                actor_pretrained=policy,
-                tokenizer=tok,
-                device=dev,
-                prompts=prompts,
-                max_new_thought=args.max_new_thought,
-                max_new_action=args.max_new_action,
-                max_new_reflection=args.max_new_reflection,
-                temperature=args.temperature,
-            )
-
+        # ===== Phase 1: rollout — 严格串行，每步取 1 条 → 生成 → 立即 env.step() =====
         want_logs = bool(args.log_steps or args.log_steps_stdout)
-        exps, stats, step_logs = rewarder.score_and_advance(
-            prompts, responses,
-            want_logs=want_logs,
-            prompt_max_chars=(0 if args.dump_prompts_full else args.prompt_max_chars),
-        )
-        exps = [e for e in exps if int(e.resp_len) > 0]
+        exps, stats, step_logs = [], [], []
+
+        with torch.no_grad():
+            for _ in range(int(args.steps)):
+                item = cursor.next_prompt()  # 只取 1 条（不推进 env）
+                (resp_ids, resp_text) = generate_for_batch(
+                    actor_pretrained=policy,
+                    tokenizer=tok,
+                    device=dev,
+                    prompts=[item],
+                    max_new_thought=args.max_new_thought,
+                    max_new_action=args.max_new_action,
+                    max_new_reflection=args.max_new_reflection,
+                    temperature=args.temperature,
+                )[0]
+                e, s, sl = rewarder.score_and_advance(
+                    [item], [(resp_ids, resp_text)],
+                    want_logs=want_logs,
+                    prompt_max_chars=(0 if args.dump_prompts_full else args.prompt_max_chars),
+                )
+                # 过滤空响应（resp_len==0）的样本（训练不收）
+                e = [x for x in e if int(x.resp_len) > 0]
+                exps.extend(e); stats.extend(s); step_logs.extend(sl)
+
         if not exps:
             print(f"[iter {it}] no valid responses; skip update.")
             continue
@@ -430,9 +436,7 @@ def main():
         if args.log_steps and step_logs:
             iter_dir = os.path.join(step_root, f"iter_{it:06d}")
             os.makedirs(iter_dir, exist_ok=True)
-
             for idx, rec in enumerate(step_logs, 1):
-                # 统一封装 JSON 对象（包含完整 STATE/OUTPUT/REWARD）
                 rec_out = {
                     "iter": it,
                     "idx": idx,
@@ -455,19 +459,11 @@ def main():
                     "done": rec.get("done", False),
                     "last_action_reward": rec.get("last_action_reward", 0.0),
                     "mirrored_reward_for_last_thought": rec.get("mirrored_reward_for_last_thought", 0.0),
-                    # 原 pretty 也放进 JSON，便于检索
                     "pretty": rec.get("pretty", ""),
                 }
-
                 base = os.path.join(iter_dir, f"step_{idx:04d}")
-                json_path = base + ".json"
-                txt_path  = base + ".txt"
-
-                # —— JSON（完整）——
-                with open(json_path, "w", encoding="utf-8") as jf:
+                with open(base + ".json", "w", encoding="utf-8") as jf:
                     json.dump(rec_out, jf, ensure_ascii=False, indent=2)
-
-                # —— TXT（可读、完整 STATE/OUTPUT/REWARD）——
                 hdr = (f"[iter {it} | step {idx}] "
                        f"phase={rec_out['phase_before']}→{rec_out['phase_after']} "
                        f"stage={rec_out['stage_before']}→{rec_out['stage_after']} "
@@ -485,10 +481,8 @@ def main():
                     ("NEXT_STATE: " + (rec_out["next_state_full"] or "")),
                     "-" * 80,
                 ])
-                with open(txt_path, "w", encoding="utf-8") as tf:
+                with open(base + ".txt", "w", encoding="utf-8") as tf:
                     tf.write(pretty_txt + ("\n" if not pretty_txt.endswith("\n") else ""))
-
-                # —— 可选：控制台精简行 —— 
                 if args.log_steps_stdout:
                     print(f"[iter {it} | step {idx}] "
                           f"r={rec_out['reward']['final']:.4f} "
@@ -547,11 +541,8 @@ def main():
             # Phase 5: PPO update (epochs)
             step_logs_ppo = []
             for ep in range(1, args.epochs + 1):
-                # —— NOTE for accumulation ——
                 pre_zero = (args.acc_steps <= 1) or (acc_bucket % args.acc_steps == 0)
                 do_step  = (args.acc_steps <= 1) or ((acc_bucket + 1) % args.acc_steps == 0)
-
-                # 兼容不同签名的 update_minibatch
                 kwargs5 = dict(
                     model=policy,
                     optimizer=optimizer,
@@ -576,7 +567,6 @@ def main():
                 step_logs_ppo.append(stats5)
 
                 if "do_step" in sig_params:
-                    # 只有在支持 do_step 时，才按 accumulation 的节奏做 scheduler.step()
                     if do_step:
                         if scheduler is not None:
                             scheduler.step()
@@ -585,13 +575,11 @@ def main():
                     else:
                         acc_bucket += 1
                 else:
-                    # 不支持时，每次都已 step；也每次都让 scheduler 前进一步
                     if scheduler is not None:
                         scheduler.step()
                     global_step += 1
                     acc_bucket = 0
 
-            # accumulate kl for adaptive control
             if kl_t.numel() > 0:
                 kl_acc += float(kl_t.sum().item())
                 kl_tok += int(kl_t.numel())
@@ -605,7 +593,7 @@ def main():
             })
             torch.cuda.empty_cache()
 
-        # —— Adaptive KL after this iter (affects next iter) ——
+        # —— Adaptive KL after this iter ——
         kl_mean_iter = (kl_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0
         adapt_msg = ""
         if args.kl_adapt:
