@@ -291,10 +291,10 @@ class RewardComputer:
         tok = self.cursor.tok  # tokenizer for pack_experience
 
         for item, (resp_ids, resp_text) in zip(prompts, responses):
-            # 0) 记录 step 前的关键信息
+            # 0) 记录 step 前的关键信息（★ 相位以环境为准）
             info_before = dict(self.cursor.info) if isinstance(self.cursor.info, dict) else {}
             stage_before = info_before.get("stage_index")
-            phase_before = item.phase
+            phase_before = info_before.get("phase", item.phase)
             try:
                 prompt_text_full = tok.decode(item.prompt_ids, skip_special_tokens=True)
             except Exception:
@@ -307,10 +307,10 @@ class RewardComputer:
             # 2) 奖励整形（只罚当前步错误）
             final_r, penalty, err_code = self._apply_error_shaping(base_r, info_after)
 
-            # 3) 打包当前步 Experience
+            # 3) 打包当前步 Experience（★ phase 用 phase_before）
             exp_main = pack_experience(
                 qid=item.qid,
-                phase=item.phase,
+                phase=phase_before,
                 prompt_ids=item.prompt_ids,
                 resp_ids=resp_ids,
                 tokenizer=tok,
@@ -324,11 +324,10 @@ class RewardComputer:
             )
             exps.append(exp_main)
 
-            # 4) 镜像奖励：action -> 上一条 thought
-            if item.phase == "thought":
-                # 把本条 thought 暂存；等待下一次 action 发放镜像奖励
+            # 4) 镜像奖励：action -> 上一条 thought（★ 以环境相位判断）
+            if phase_before == "thought":
                 self.cursor.prev_thought_queue.append((item.qid, item.prompt_ids, resp_ids))
-            elif item.phase == "action":
+            elif phase_before == "action":
                 if self.cursor.prev_thought_queue:
                     tqid, t_prompt, t_resp = self.cursor.prev_thought_queue.pop(0)
                     exp_mirror = pack_experience(
@@ -361,14 +360,14 @@ class RewardComputer:
             )
             stats_list.append(stats)
 
-            # 6) ★ 新增：步级可读日志（样式尽量贴合 eval_rl_env.py 的 pretty）
+            # 6) ★ 步级可读日志
             if want_logs:
                 self._t_counter = (self._t_counter + 1) if self._t_counter >= 0 else 1
                 tno = int(self._t_counter)
                 phase_after = info_after.get("phase")
                 stage_after = info_after.get("stage_index")
 
-                # 估算 token 数（直接用张量长度）
+                # token 数（直接用张量长度）
                 prompt_tok = int(item.prompt_ids.numel())
                 resp_tok = int(resp_ids.numel())
 
@@ -382,7 +381,7 @@ class RewardComputer:
                 pretty = "\n".join([
                     hdr,
                     "STATE:",
-                    prompt_text_full,  # ★ 用完整 STATE，不截断
+                    prompt_text_full,
                     "ACTION_KIND: " + _one_line(phase_before or ""),
                     "ACTION: " + _one_line(resp_text or ""),
                     "NEXT_STATE: " + _one_line(next_obs or ""),
@@ -395,20 +394,19 @@ class RewardComputer:
                     "-" * 80,
                 ])
                 step_logs.append({
-                    # 结构化字段（训练脚本会把这些原样写入 JSON）
                     "t": tno,
                     "qid": item.qid,
                     "phase_before": phase_before,
                     "phase_after": phase_after,
                     "stage_before": stage_before,
                     "stage_after": stage_after,
-                    "prompt_full": prompt_text_full,             # ★ 完整 prompt
-                    "prompt_in": prompt_view,                    # 可读视图（可能截断）
+                    "prompt_full": prompt_text_full,
+                    "prompt_in": prompt_view,
                     "prompt_in_len": len(prompt_text_full),
                     "prompt_tokens": prompt_tok,
-                    "response_text": (resp_text or "").strip(),  # ★ 完整输出（不截断）
+                    "response_text": (resp_text or "").strip(),
                     "response_tokens": resp_tok,
-                    "next_state_full": next_obs or "",           # ★ 完整 next_state（可选）
+                    "next_state_full": next_obs or "",
                     "r_raw": float(base_r),
                     "penalty": float(penalty),
                     "r_final": float(final_r),
@@ -416,11 +414,10 @@ class RewardComputer:
                     "done": bool(done),
                     "last_action_reward": float(info_after.get("last_action_reward", 0.0)),
                     "mirrored_reward_for_last_thought": float(info_after.get("mirrored_reward_for_last_thought", 0.0)),
-                    # 可读版
                     "pretty": pretty,
                 })
 
-            # 7) 终局 → 自动 reset 并清空镜像队列 & 重置 t 计数
+            # 7) 终局 → 自动 reset
             if done:
                 self.cursor.on_episode_end_if_any()
                 self._t_counter = 0
