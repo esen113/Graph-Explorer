@@ -2,7 +2,7 @@
 """
 Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip），显存友好版本。
 
-关键改动
+关键点 & 本版更新
 - 仅在 response tokens 上计算 log p(y|x)：
     new_logp = -cross_entropy(logits_masked, targets_masked, reduction="none")
   避免对 [B, L-1, V] 全时序/全词表做 log_softmax。
@@ -11,6 +11,9 @@ Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip），显存友好版�
   base(..., output_hidden_states=True) 使用 hidden_states[-1]。
 - logits = lm_head(norm(last_hidden_state))（若 backbone 暴露了 final norm）。
 - v_head 与 hidden_all 的 device 自动对齐，避免多卡时 device mismatch。
+- ★ 新增：支持梯度累积的两个开关参数：
+    pre_zero_grad: 是否在本次调用前先 zero_grad（默认 True，与旧行为一致）
+    do_step      : 是否在本次调用后执行 clip_grad_norm_ 与 optimizer.step()
 """
 
 from __future__ import annotations
@@ -53,13 +56,20 @@ def update_minibatch(
     ent_coef: float = 0.0,               # 默认关闭熵正则，先保守跑通
     grad_clip: float = 1.0,
     autocast_dtype: Optional[torch.dtype] = torch.bfloat16,
+    # ★ 新增：梯度累积相关
+    pre_zero_grad: bool = True,
+    do_step: bool = True,
 ) -> Dict[str, float]:
     """
     对一个 mini-batch（已右对齐 pad，带 response_mask）执行一次 PPO 更新。
+    - 支持梯度累积：外部可多次调用本函数累计梯度，在最后一次调用时 do_step=True 再 step。
     返回一组标量统计（float），便于记录到 JSONL。
     """
-    if not {"input_ids", "attention_mask", "response_mask"}.issubset(batch.keys()):
-        raise KeyError("batch 必须包含：input_ids, attention_mask, response_mask")
+    # ---- 检查输入 ----
+    required = {"input_ids", "attention_mask", "response_mask"}
+    if not required.issubset(batch.keys()):
+        miss = ", ".join(sorted(required - set(batch.keys())))
+        raise KeyError(f"batch 缺少必要字段：{miss}")
 
     # ---- 拉取与对齐张量 ----
     device = next(model.parameters()).device
@@ -85,15 +95,18 @@ def update_minibatch(
             + ("" if values is None else f", values={values.numel()}")
         )
 
-    # ---- 前向（支持 bf16 autocast）----
+    # ---- 模式 & autocast ----
     base = _base_model(model)
     model.train()
 
     use_amp = (device.type == "cuda" and autocast_dtype is not None)
     amp_ctx = torch.amp.autocast("cuda", dtype=autocast_dtype) if use_amp else nullcontext()
 
-    optimizer.zero_grad(set_to_none=True)
+    # ★ 仅当需要时清零梯度（便于外部做累积）
+    if pre_zero_grad:
+        optimizer.zero_grad(set_to_none=True)
 
+    # ---- 前向 ----
     with amp_ctx:
         hidden_all = None   # [B, L-1, H]
         logits_all = None   # [B, L-1, V]
@@ -181,11 +194,18 @@ def update_minibatch(
     loss_ent = -ent_mean
     loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent
 
-    # ---- 反传 & 裁剪 & step ----
+    # ---- 反传 ----
     loss.backward()
+
+    # ---- 可选：裁剪 & step（仅在 do_step=True 时执行）----
     train_params = [p for g in optimizer.param_groups for p in g.get("params", []) if p.grad is not None]
-    grad_norm = torch.nn.utils.clip_grad_norm_(train_params, max_norm=float(grad_clip))
-    optimizer.step()
+    if do_step:
+        grad_norm = torch.nn.utils.clip_grad_norm_(train_params, max_norm=float(grad_clip))
+        optimizer.step()
+        # 不在此处 zero_grad：是否清零由下一次调用的 pre_zero_grad 决定
+    else:
+        # 累积阶段不做裁剪与 step；grad_norm 仅返回占位值，避免额外代价
+        grad_norm = float("nan")
 
     # ---- 统计信息 ----
     with torch.no_grad():
@@ -207,5 +227,6 @@ def update_minibatch(
         "sum_mask": float(N_mask),
         "sum_lens": float(sum(int(x) for x in lens)),
     }
+
 
 
