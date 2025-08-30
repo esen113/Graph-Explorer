@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 Dry-run sampler (HF, Llama-3.1-8B-Instruct) to inspect training-like step-level outputs.
-- 100% mirror training rollout path:
-    EnvCursor --(encode_query with chat template via ChatHFWrapper)--> PromptItem
-    generate_for_batch(... do_sample=True, attention_mask=..., per-phase max_new_tokens)
-    RewardComputer.score_and_advance(... want_logs=True) → step_logs (FULL fields)
+- 100% mirror training rollout path, but **strictly serial** to avoid phase drift:
+    for t in range(T):
+        item = cursor.next_prompt()                  # 只取 1 条
+        (resp_ids, resp_text) = generate_for_batch(..., [item])[0]
+        rewarder.score_and_advance([item], [(resp_ids, resp_text)], want_logs=True)
 - Writes ONE FILE PER STEP under:
     logs/minippo_steps_dir/<dataset>/<run_tag>/iter_XXXXXX/step_YYYY.json|txt
 
@@ -35,10 +36,10 @@ import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 from peft import PeftModel
 
-# Project imports (must exist in your repo)
+# Project imports (must exist)
 from tot.env.rl_env import TotEnv
 from tot.chat_hf_wrapper import ChatHFWrapper
-from tot.rl.sampler import EnvCursor, PromptProvider, RewardComputer, generate_for_batch
+from tot.rl.sampler import EnvCursor, RewardComputer, generate_for_batch
 
 
 # ---------------------------- helpers (match training) ---------------------------- #
@@ -233,51 +234,56 @@ def main():
     # ---- helper wrapper (exactly as training)
     helper = ChatHFWrapper(model=policy, tokenizer=tok)
 
-    # ---- env (training parity)
+    # ---- env (training parity)  ★ 修正: stage_reward（不要写成 stage_reword）
     env = TotEnv(
         dataset_name=args.dataset,
         llm=helper,                        # training uses ChatHFWrapper here
         external_thought=bool(args.external_thought),
         external_reflection=bool(args.external_reflection),
         use_planner=bool(args.use_planner),
-        stage_reward=float(args.stage_reword if hasattr(args, "stage_reword") else args.stage_reward),
+        stage_reward=float(args.stage_reward),
         eval_mode="exact",
     )
 
-    # ---- cursor/provider/rewarder (training parity)
-    cursor = EnvCursor(env, tok, chat_helper=helper, chat_mode=args.chat_mode)
-    provider = PromptProvider(cursor)
+    # ---- cursor/rewarder (training parity)
+    cursor = EnvCursor(env, tok, chat_helper=helper, chat_mode=args.chat_mode, device=dev)
     rewarder = RewardComputer(cursor)
 
-    # ---- rollout loop (no PPO/updates)
+    # ---- STRICT-SERIAL rollout loop (no PPO/updates)
     for it in range(1, int(args.iters) + 1):
-        prompts = provider.next_batch(args.steps)
+        step_logs_all: List[Dict[str, Any]] = []
 
-        # Generate with same function/settings as training
         with torch.no_grad():
-            responses = generate_for_batch(
-                actor_pretrained=policy,
-                tokenizer=tok,
-                device=dev,
-                prompts=prompts,
-                max_new_thought=args.max_new_thought,
-                max_new_action=args.max_new_action,
-                max_new_reflection=args.max_new_reflection,
-                temperature=args.temperature,
-            )
+            for _ in range(int(args.steps)):
+                # 1) 只取 1 条
+                item = cursor.next_prompt()
 
-        # Advance env & collect FULL step logs (prompt_full/response_text/next_state_full/reward/*)
-        _, _, step_logs = rewarder.score_and_advance(
-            prompts, responses,
-            want_logs=True,
-            prompt_max_chars=args.prompt_max_chars
-        )
+                # 2) 生成（与训练同一函数/同一设置）
+                (resp_ids, resp_text) = generate_for_batch(
+                    actor_pretrained=policy,
+                    tokenizer=tok,
+                    device=dev,
+                    prompts=[item],
+                    max_new_thought=args.max_new_thought,
+                    max_new_action=args.max_new_action,
+                    max_new_reflection=args.max_new_reflection,
+                    temperature=args.temperature,
+                )[0]
 
-        # Save one file per step (JSON + pretty TXT)
-        _save_step_records(step_root, args.dataset, run_tag, it, step_logs, args.log_steps_stdout)
+                # 3) 立刻推进 env，并拿到 FULL step_logs
+                _, _, step_logs = rewarder.score_and_advance(
+                    [item], [(resp_ids, resp_text)],
+                    want_logs=True,
+                    prompt_max_chars=args.prompt_max_chars
+                )
+                step_logs_all.extend(step_logs)
+
+        # 4) 每步写文件（JSON + pretty TXT）
+        _save_step_records(step_root, args.dataset, run_tag, it, step_logs_all, args.log_steps_stdout)
 
     print("[done] dry-run sampler completed.")
 
 
 if __name__ == "__main__":
     main()
+
