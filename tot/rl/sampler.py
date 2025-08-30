@@ -18,6 +18,7 @@ Phase 1 sampler: Env <-> generation loop with mirrored rewards + unified buffer 
 """
 
 from __future__ import annotations
+import os
 
 from dataclasses import dataclass
 from typing import List, Tuple, Optional, Dict, Any
@@ -78,6 +79,17 @@ def encode_query(
         return hasattr(tk, "apply_chat_template")
 
     use_chat = (chat_mode == "on") or (chat_mode == "auto" and has_template(tokenizer))
+
+    # === 调试：看到到底走没走 chat 分支 ===
+    if os.getenv("TOT_DEBUG_CHAT", "0") == "1":
+        try:
+            has_helper = bool(chat_helper is not None and hasattr(chat_helper, "build_query_ids"))
+        except Exception:
+            has_helper = False
+        print(
+            "[encode_query] chat_mode=%s has_helper=%s has_template=%s -> use_chat=%s"
+            % (str(chat_mode), has_helper, bool(has_template(tokenizer)), bool(use_chat))
+        )
 
     if use_chat:
         msgs = [{"role": "user", "content": obs}]
@@ -291,6 +303,14 @@ class RewardComputer:
         tok = self.cursor.tok  # tokenizer for pack_experience
 
         for item, (resp_ids, resp_text) in zip(prompts, responses):
+            # --- 记录 chat 后端与是否使用了 chat 模板（用于日志/排错） ---
+            chat_backend = (
+                "helper" if (self.cursor.chat_helper is not None and hasattr(self.cursor.chat_helper, "build_query_ids"))
+                else ("tokenizer" if hasattr(self.cursor.tok, "apply_chat_template") else "none")
+            )
+            used_chat = (self.cursor.chat_mode in ("on", "auto")) and (chat_backend in ("helper", "tokenizer"))
+            # ----------------------------------------------------------
+
             # 0) 记录 step 前的关键信息（★ 相位以环境为准）
             info_before = dict(self.cursor.info) if isinstance(self.cursor.info, dict) else {}
             stage_before = info_before.get("stage_index")
@@ -300,6 +320,8 @@ class RewardComputer:
             except Exception:
                 prompt_text_full = tok.decode(item.prompt_ids, skip_special_tokens=False)
             prompt_view = _maybe_trunc(prompt_text_full, prompt_max_chars)
+            # 额外：不跳过特殊 token 的“生肉”解码，便于确认 chat 模板特征标记
+            prompt_text_raw = tok.decode(item.prompt_ids, skip_special_tokens=False)
 
             # 1) 推进环境
             next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text)
@@ -382,6 +404,7 @@ class RewardComputer:
                     hdr,
                     "STATE:",
                     prompt_text_full,
+                    "CHAT: mode=%s backend=%s used=%s" % (str(self.cursor.chat_mode), chat_backend, str(bool(used_chat))),
                     "ACTION_KIND: " + _one_line(phase_before or ""),
                     "ACTION: " + _one_line(resp_text or ""),
                     "NEXT_STATE: " + _one_line(next_obs or ""),
@@ -404,6 +427,11 @@ class RewardComputer:
                     "prompt_in": prompt_view,
                     "prompt_in_len": len(prompt_text_full),
                     "prompt_tokens": prompt_tok,
+                    # ★ Chat 使用记录 + 原始解码（包含特殊 token）
+                    "chat_mode": str(self.cursor.chat_mode),
+                    "chat_backend": chat_backend,      # "helper" | "tokenizer" | "none"
+                    "chat_used": bool(used_chat),
+                    "prompt_decoded_raw": prompt_text_raw,
                     "response_text": (resp_text or "").strip(),
                     "response_tokens": resp_tok,
                     "next_state_full": next_obs or "",
