@@ -260,9 +260,9 @@ class RewardComputer:
         self,
         cursor: EnvCursor,
         *,
-        penalty_parse: float = 0.1,
-        penalty_dup_thought: float = 0.1,
-        penalty_tool: float = 0.2,
+        penalty_parse: float = 0.05,
+        penalty_dup_thought: float = 0.05,
+        penalty_tool: float = 0.05,
     ):
         self.cursor = cursor
         self.penalty_map = {
