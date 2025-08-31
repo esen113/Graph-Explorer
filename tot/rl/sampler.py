@@ -62,6 +62,21 @@ def _ensure_pad_id(tok: PreTrainedTokenizerBase) -> int:
     return 0
 
 
+_PRE_CHAT_MARKERS = (
+    "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|begin_of_text|>",  # Llama-3/3.1 常见
+    "<|im_start|>", "<|im_end|>",                              # 一些老模板系
+)
+
+
+def _looks_pre_templated_chat(text: str) -> bool:
+    if not isinstance(text, str):
+        return False
+    for m in _PRE_CHAT_MARKERS:
+        if m in text:
+            return True
+    return False
+
+
 def encode_query(
     obs: str,
     tokenizer: PreTrainedTokenizerBase,
@@ -78,7 +93,8 @@ def encode_query(
     def has_template(tk: PreTrainedTokenizerBase) -> bool:
         return hasattr(tk, "apply_chat_template")
 
-    use_chat = (chat_mode == "on") or (chat_mode == "auto" and has_template(tokenizer))
+    pre_chat = _looks_pre_templated_chat(obs)
+    use_chat = ((chat_mode == "on") or (chat_mode == "auto" and has_template(tokenizer))) and (not pre_chat)
 
     # === 调试：看到到底走没走 chat 分支 ===
     if os.getenv("TOT_DEBUG_CHAT", "0") == "1":
@@ -87,8 +103,8 @@ def encode_query(
         except Exception:
             has_helper = False
         print(
-            "[encode_query] chat_mode=%s has_helper=%s has_template=%s -> use_chat=%s"
-            % (str(chat_mode), has_helper, bool(has_template(tokenizer)), bool(use_chat))
+            "[encode_query] chat_mode=%s has_helper=%s has_template=%s pre_chat=%s -> use_chat=%s"
+            % (str(chat_mode), has_helper, bool(has_template(tokenizer)), bool(pre_chat), bool(use_chat))
         )
 
     if use_chat:
@@ -99,11 +115,15 @@ def encode_query(
             text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
     else:
-        ids = tokenizer(obs, return_tensors="pt", add_special_tokens=True).input_ids.to(device)
+        # ★ 分流：预模板化 → 直转；纯文本 → 加特殊符
+        if pre_chat:
+            ids = tokenizer(obs, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+        else:
+            ids = tokenizer(obs, return_tensors="pt", add_special_tokens=True).input_ids.to(device)
 
     ids = ids[0]  # 1D
-    pad_id = _ensure_pad_id(tokenizer)
-    attn = (ids != pad_id).long()
+    # ★ 关键：统一全 1，避免 pad==eos 把 prompt 中的 eot/eos 位置屏蔽掉
+    attn = torch.ones_like(ids, dtype=torch.long)
     return ids, attn
 
 
@@ -322,6 +342,7 @@ class RewardComputer:
             prompt_view = _maybe_trunc(prompt_text_full, prompt_max_chars)
             # 额外：不跳过特殊 token 的“生肉”解码，便于确认 chat 模板特征标记
             prompt_text_raw = tok.decode(item.prompt_ids, skip_special_tokens=False)
+            pre_chat_step = _looks_pre_templated_chat(prompt_text_raw)
 
             # 1) 推进环境
             next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text)
@@ -416,6 +437,13 @@ class RewardComputer:
                     + " mirrored_for_last_thought=" + str(info_after.get("mirrored_reward_for_last_thought", 0.0)),
                     "-" * 80,
                 ])
+                chat_decision = (
+                    "direct_ids" if pre_chat_step else (
+                        "helper" if chat_backend == "helper" else (
+                            "tokenizer" if used_chat else "none"
+                        )
+                    )
+                )
                 step_logs.append({
                     "t": tno,
                     "qid": item.qid,
@@ -431,6 +459,8 @@ class RewardComputer:
                     "chat_mode": str(self.cursor.chat_mode),
                     "chat_backend": chat_backend,      # "helper" | "tokenizer" | "none"
                     "chat_used": bool(used_chat),
+                    "chat_pre_templated": bool(pre_chat_step),
+                    "chat_decision": chat_decision,
                     "prompt_decoded_raw": prompt_text_raw,
                     "response_text": (resp_text or "").strip(),
                     "response_tokens": resp_tok,
