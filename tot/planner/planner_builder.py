@@ -465,7 +465,7 @@ def _build_component_variants(
         if v in var_ids: type_degree[_node_type(id2node[v])] += 1
 
     # 归档 A/B/C
-    A_by_mid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    A_by_mid: Dict[str, Set[Tuple[str, str]]] = defaultdict(set)   # NEW: 用 set 去重
     B_by_mid: Dict[str, Set[str]] = defaultdict(set)
     var_adj: Dict[str, Set[str]] = defaultdict(set)
 
@@ -476,9 +476,9 @@ def _build_component_variants(
         u_is_anc, v_is_anc = _is_anchor(nu), _is_anchor(nv)
 
         if u_is_anc and v_is_var:
-            A_by_mid[tv].append((u, tu))
+            A_by_mid[tv].add((u, tu))    # NEW: add
         if v_is_anc and u_is_var:
-            A_by_mid[tu].append((v, tv))
+            A_by_mid[tu].add((v, tv))    # NEW: add
 
         if u_is_var and v_is_var:
             B_by_mid[tv].add(tu)
@@ -545,7 +545,7 @@ def _build_component_variants(
         plan_steps = []
         evidence_sets = []
         for tmid in sorted(A_by_mid.keys()):
-            for (anchor_id, ta) in A_by_mid[tmid]:
+            for (anchor_id, ta) in sorted(A_by_mid[tmid]):   # NEW: 稳定顺序
                 ev = set_new(f"evidence_{tmid}")
                 plan_steps.append({"hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": ev}})
                 evidence_sets.append(ev)
@@ -565,7 +565,7 @@ def _build_component_variants(
 
         # shared mid: anchor->tmid -> tv
         for tmid in shared_tmids:
-            anchors_for_mid = list(A_by_mid[tmid])
+            anchors_for_mid = sorted(A_by_mid[tmid])   # NEW: 稳定顺序
             tv_types = sorted(B_by_mid[tmid])
             if tmid in feature_types:
                 for (anchor_id, ta) in anchors_for_mid:
@@ -585,7 +585,7 @@ def _build_component_variants(
 
         # a-only mid: anchor->tmid (tmid 直接作为候选类型)
         for tmid in a_only_tmids:
-            for (anchor_id, ta) in A_by_mid[tmid]:
+            for (anchor_id, ta) in sorted(A_by_mid[tmid]):   # NEW: 稳定顺序
                 mid_set = set_new(f"set_{tmid}")
                 plan_steps.append({"hop": {"type_chain": [ta, tmid], "bind_from": anchor_id, "bind_to": mid_set}})
                 if tmid not in feature_types:
