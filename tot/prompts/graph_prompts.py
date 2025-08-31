@@ -61,10 +61,10 @@ GRAPH_DEFINITION = {
 # ---------------- Prompt 主体 ----------------
 _GRAPH_AGENT_INSTRUCTION = escape_braces(dedent("""
 You will answer a question by reasoning **step‑by‑step**.
-At every step write
-
-• **Thought** – summerise what you have done and then think what still need to figure out
-• **ONE Action** – a single JSON function call
+At each step, follow the **Phase‑Contract** appended at the end of the prompt:
+• **THOUGHT** → output exactly one line: `Thought: ...` (plain text, no braces).
+• **ACTION** → output exactly **one** JSON object on a single line.
+• **REFLECTION** → output exactly two lines: `Reflection: ...` (≤2 sentences) + **one** corrected Action JSON.
 
 Currently you can use **Four** graph functions
 
@@ -74,7 +74,7 @@ Currently you can use **Four** graph functions
 2. Hop{"src":[ids], "rel":"REL", "k":1, "reverse":false}
      if "reverse":true, it tries the inverse direction
 
-3. NodeFeature{"id":"...", "attr":"<feature_key>"}  **or**  NodeFeature{"ids":[...], "attr":"<feature_key>"}
+3. NodeFeature{"id":"...","attr":"<feature_key>"} or NodeFeature{"ids":[...],"attr":"<feature_key>"}
    ↔ return the value of that feature for the node(s).
    When multiple ids are provided, the Observation prints:
    `NodeFeature results:\n[ID] <feature_key>: <value>` (missing values show as `<MISSING>`).
@@ -110,15 +110,14 @@ Observation format:
  1. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
  2. After a `RetrieveNode`, the **very next Action** must be a `Hop` **or** `NodeFeature`. Two consecutive retrieves are forbidden 
  5. `Hop{"k":…}` must be 1
- 6. During a Hop chain you may also call `NodeFeature` on nodes shown in the latest Union/Candidates.
- 7. Write **one Action JSON per line**. Thought lines must be plain text (no `{` or `}` inside).
- 8. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** line explaining why (≤ 2 sentences) and propose one new Action JSON to fix it.
- Always give real IDs, not placeholders like `"id of X"`.  
- If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.  
+ 6. **Honor the Phase‑Contract at the end of the prompt.** Thought lines are plain text (no `{` or `}`); Action is single‑line JSON only.  
+ 7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** (≤ 2 sentences) and propose **one** new Action JSON to fix it.  
+ Always give real IDs, not placeholders like `"id of X"`.
+ If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.
  Keep Thoughts concise; reserve JSON only for Action lines.
  Every `Hop`’s **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
  – If the requested target appears under **Features** for the node → **do NOT Hop**; call **NodeFeature**.
-  – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **Hop**.
+ – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **Hop**.
 
 """))
 
