@@ -459,10 +459,43 @@ class GraphAgent:
         return out
 
     def _value_keys_for(self, node_type: str):
-        """返回(有序列表, 集合)——该 node_type 允许“带值展示”的字段名（来自 NODE_TEXT_KEYS）。"""
+        """
+        返回(有序列表, 集合)——该 node_type 允许“带值展示”的字段名（来自
+        NODE_TEXT_KEYS）。做归一化查找，兼容大小写/空格/下划线/复数差异。
+        """
         vlist = getattr(self, "_value_keys_list", {})
         vset = getattr(self, "_value_keys_set", {})
-        return (vlist.get(node_type, []), vset.get(node_type, set()))
+        exact = (vlist.get(node_type, []), vset.get(node_type, set()))
+        if exact[0]:
+            return exact
+
+        # 懒构建归一化索引
+        if not hasattr(self, "_value_keys_list_norm"):
+            vlist_norm, vset_norm = {}, {}
+            nt_map = getattr(self, "node_text_keys_map", {}) or {}
+            for nt, keys in nt_map.items():
+                # 与 gfunc 的规则一致，再额外把空格 -> 下划线
+                norm = (
+                    self.gfunc._normalize_type_key(nt)
+                    if hasattr(self.gfunc, "_normalize_type_key")
+                    else str(nt).strip().lower()
+                )
+                norm = norm.replace(" ", "_")
+                vlist_norm[norm] = list(keys)
+                vset_norm[norm] = set(keys)
+            self._value_keys_list_norm = vlist_norm
+            self._value_keys_set_norm = vset_norm
+
+        norm = (
+            self.gfunc._normalize_type_key(node_type)
+            if hasattr(self.gfunc, "_normalize_type_key")
+            else str(node_type or "").strip().lower()
+        )
+        norm = norm.replace(" ", "_")
+        return (
+            self._value_keys_list_norm.get(norm, []),
+            self._value_keys_set_norm.get(norm, set()),
+        )
 
     def _format_features_line(
         self, node_id: str, node_name: str, node_type: str, feat_keys: List[str], pad: str
@@ -520,7 +553,8 @@ class GraphAgent:
                 or ""
             )
             node_type = (
-                n.node_type
+                self.gfunc.get_type(n.id)  # 优先规范化
+                or n.node_type
                 or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("node_type", "")
                 or self.gfunc.get_feature(n.id, "node_type")
                 or ""
@@ -1373,7 +1407,8 @@ class GraphAgent:
                 feats = udata.get("features", {}) or {}
                 urels = ", ".join(sorted(self.gfunc.list_relations(uid)))
                 utype = (
-                    self.g_evidence.get(uid, {}).get("type", "")
+                    self.gfunc.get_type(uid)  # 优先规范化
+                    or self.g_evidence.get(uid, {}).get("type", "")
                     or feats.get("node_type", "")
                     or self.gfunc.get_feature(uid, "node_type")
                     or ""
