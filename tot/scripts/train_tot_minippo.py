@@ -463,7 +463,14 @@ def main():
                     "phase_after": rec.get("phase_after"),
                     "stage_before": rec.get("stage_before"),
                     "stage_after": rec.get("stage_after"),
+                    # ---- 日志解码验证：完整 + 原始解码 + chat 使用情况 ----
                     "prompt_full": rec.get("prompt_full", rec.get("prompt_in", "")),
+                    "prompt_decoded_raw": rec.get("prompt_decoded_raw", ""),
+                    "chat": {
+                        "mode": rec.get("chat_mode"),
+                        "backend": rec.get("chat_backend"),
+                        "used": rec.get("chat_used"),
+                    },
                     "prompt_tokens": rec.get("prompt_tokens"),
                     "response_text": rec.get("response_text", ""),
                     "response_tokens": rec.get("response_tokens"),
