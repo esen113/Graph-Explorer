@@ -260,7 +260,7 @@ class RewardComputer:
         self,
         cursor: EnvCursor,
         *,
-        penalty_parse: float = 0.5,
+        penalty_parse: float = 0.1,
         penalty_dup_thought: float = 0.1,
         penalty_tool: float = 0.2,
     ):
