@@ -469,6 +469,7 @@ def build_subgraph(relations: List[List[str]],
 
     # 5) validate edges ignoring predicate string; warn & skip if illegal
     edges: List[List[str]] = []
+    _seen_undirected: Set[Tuple[str, str]] = set()   # NEW: 边去重（无向节点对）
     for subj, pred, obj in relations:
         s_node, o_node = nodes.get(subj), nodes.get(obj)
         if s_node is None or o_node is None:
@@ -483,7 +484,13 @@ def build_subgraph(relations: List[List[str]],
                            s_tp, o_tp, subj, pred, obj)
             continue
 
-        # keep raw predicate as-is; later components may normalize/flip it
+        # NEW: undirected de-dup by node ids (正反/重复谓词视为同一“语义边”)
+        key = tuple(sorted((s_node["id"], o_node["id"])))
+        if key in _seen_undirected:
+            continue
+        _seen_undirected.add(key)
+
+        # keep raw predicate as-is; planner 无谓词依赖，此处只留一条代表边
         edges.append([s_node["id"], o_node["id"], pred])
 
     # 6) assemble output
