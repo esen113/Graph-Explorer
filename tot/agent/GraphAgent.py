@@ -717,9 +717,47 @@ class GraphAgent:
         # 统一通过 StageManager.build_prompt 构造 Prompt
         temp_node = SearchNode(st or {}, scratch, 0, None, backbone_log="")
         text = self.stage_mgr.build_prompt(
-            phase, branch_point=temp_node, add_sys_hint=append_sys_hint
+            phase, branch_point=temp_node, add_sys_hint=False
         )
-        return text
+
+        sys_hint = ""
+        if append_sys_hint:
+            if phase == "thought":
+                sys_hint = "\n\nSystem: Respond with 'Thought: <your thought>' only."
+            elif phase == "action":
+                sys_hint = (
+                    "\n\nSystem: Output exactly ONE Action JSON on a single line. "
+                    "Do not write any 'Thought:' line."
+                )
+
+        # ---- Phase‑Contract (always append at the very end; strongest) ----
+        def _phase_contract(ph: str) -> str:
+            allow = "<RetrieveNode|Hop|NodeFeature|Finish>"
+            if ph == "thought":
+                return (
+                    "\n\n[PHASE‑CONTRACT – THOUGHT]\n"
+                    "Output exactly ONE line:  `Thought: ...`\n"
+                    "- Plain text only (no `{` or `}`).\n"
+                    "- Do NOT output any JSON / Action in this step."
+                )
+            if ph == "action":
+                return (
+                    "\n\n[PHASE‑CONTRACT – ACTION]\n"
+                    "Output exactly ONE JSON object on a single line:\n"
+                    f'{{"name":"{allow}", "args":{{...}}}}\n'
+                    "- Do NOT write any \"Thought:\" line.\n"
+                    "- Use double quotes; no trailing text."
+                )
+            if ph == "reflection":
+                return (
+                    "\n\n[PHASE‑CONTRACT – REFLECTION]\n"
+                    "Write exactly TWO lines:\n"
+                    "1) Reflection: <≤2 sentences, why it failed and the fix>\n"
+                    "2) <ONE corrected Action JSON>"
+                )
+            return ""
+
+        return text + sys_hint + _phase_contract(phase)
 
     # ---------------- 统一获取上下文上限 ----------------
     def _max_ctx_len(self) -> int:
@@ -787,21 +825,21 @@ class GraphAgent:
         resp = self.llm.invoke(
             prompt, temperature=self.temperature, expect_json=(phase == "action")
         ).strip()
-        # ---------- 前缀清洗：仅在 action 阶段 ----------
         if phase == "action":
-            # 如果 wrapper 已经给到 dict，就直接返回，**完全跳过** 后面的清洗逻辑
+            # dict ⇒ 直接返回（logging 里序列化）
             if isinstance(resp, dict):
-                # 仍保留 debug/完整日志 —— 把 dict 序列化写进 log，而不是改动返回值
                 self._log(phase, json.dumps(resp, ensure_ascii=False))
                 self.full_log.append(
                     f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{json.dumps(resp, ensure_ascii=False)}"
                 )
                 return resp
-
-            # ↓ 下面这些只针对字符串做清洗
-            resp = re.sub(
-                r"^\s*(Action|\u52A8\u4F5C)\s*:\s*", "", resp.strip(), flags=re.I
-            )
+            # 只取**第一段**平衡 JSON，避免模型吐两段时干扰
+            blk = _extract_json_block(resp)
+            if blk:
+                resp = blk
+            else:
+                # 兜底：去掉可能的 'Action:' 前缀
+                resp = re.sub(r"^\s*(Action|\u52A8\u4F5C)\s*:\s*", "", resp.strip(), flags=re.I)
         # (C) \u4fdd\u7559\u539f\u6709\u300c\u9636\u6bb5+\u54cd\u5e94\u6982\u8981\u300d\u6b64\u884c
         self._log(phase, resp)
         self.full_log.append(
@@ -1587,8 +1625,8 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
             + "\n[Reflection]\n"
             + prompt  # \u5169\u884c\u6307\u5c0e\u6a21\u677f
         )
-        # 关闭系统 JSON 指令，避免和我们自订格式冲突
-        return self._prompt(big_scratch, "thought", append_sys_hint=False)
+        # 关闭系统 JSON 指令；显式使用 reflection phase 以附加 Phase‑Contract(REFLECTION)
+        return self._prompt(big_scratch, "reflection", append_sys_hint=False)
 
     def _reflection_and_retry(
         self,
