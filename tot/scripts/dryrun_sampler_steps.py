@@ -76,27 +76,46 @@ def _save_step_records(step_root: str, dataset: str, run_tag: str, iterno: int,
 
     for idx, rec in enumerate(step_logs, 1):
         rec_out = {
+            # --- meta ---
             "iter": iterno,
             "idx": idx,
             "dataset": dataset,
+            "t": rec.get("t"),
+            "qid": rec.get("qid"),
+
+            # --- phases/stage ---
             "phase_before": rec.get("phase_before"),
             "phase_after": rec.get("phase_after"),
             "stage_before": rec.get("stage_before"),
             "stage_after": rec.get("stage_after"),
+
+            # --- prompts & outputs ---
             "prompt_full": rec.get("prompt_full", rec.get("prompt_in", "")),
             "prompt_tokens": rec.get("prompt_tokens"),
+            "prompt_decoded_raw": rec.get("prompt_decoded_raw", ""),
             "response_text": rec.get("response_text", ""),
             "response_tokens": rec.get("response_tokens"),
             "next_state_full": rec.get("next_state_full", ""),
+
+            # --- chat templating audit ---
+            "chat_mode": rec.get("chat_mode"),
+            "chat_backend": rec.get("chat_backend"),
+            "chat_used": rec.get("chat_used"),
+
+            # --- rewards ---
             "reward": {
                 "raw": rec.get("r_raw", 0.0),
                 "penalty": rec.get("penalty", 0.0),
                 "final": rec.get("r_final", 0.0),
             },
-            "err_code": rec.get("err_code"),
-            "done": rec.get("done", False),
             "last_action_reward": rec.get("last_action_reward", 0.0),
             "mirrored_reward_for_last_thought": rec.get("mirrored_reward_for_last_thought", 0.0),
+
+            # --- status ---
+            "err_code": rec.get("err_code"),
+            "done": rec.get("done", False),
+
+            # --- pretty view (human-friendly) ---
             "pretty": rec.get("pretty", ""),
         }
 
@@ -207,7 +226,7 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.model_id, use_fast=True, trust_remote_code=True)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id or 0
-    pad_id = _ensure_pad_id(tok)
+    _ = _ensure_pad_id(tok)  # kept for parity / future use
 
     # ---- model (mirror training: 4-bit NF4 quant, balanced sharding)
     bnb_cfg = BitsAndBytesConfig(
@@ -262,6 +281,7 @@ def main():
         raise SystemExit("[chat][FATAL] --require-chat is set, but neither ChatHFWrapper.build_query_ids "
                          "nor tokenizer.apply_chat_template is available. Ensure you use an *Instruct* model "
                          "and pass ChatHFWrapper to EnvCursor.")
+
     rewarder = RewardComputer(cursor)
 
     # ---- STRICT-SERIAL rollout loop (no PPO/updates)
@@ -273,9 +293,10 @@ def main():
                 # 1) 只取 1 条
                 item = cursor.next_prompt()
 
-                # 2) 生成（与训练同一函数/同一设置）
+                # 2) 生成（与训练同一函数/同一设置） ★ 强制用“底座 LM”
+                base_for_gen = getattr(policy, "pretrained_model", policy)
                 (resp_ids, resp_text) = generate_for_batch(
-                    actor_pretrained=policy,
+                    actor_pretrained=base_for_gen,
                     tokenizer=tok,
                     device=dev,
                     prompts=[item],
@@ -293,7 +314,7 @@ def main():
                 )
                 step_logs_all.extend(step_logs)
 
-        # 4) 每步写文件（JSON + pretty TXT）
+        # 4) 每步写文件（JSON + pretty TXT）——包含原始解码与 chat 审计字段
         _save_step_records(step_root, args.dataset, run_tag, it, step_logs_all, args.log_steps_stdout)
 
     print("[done] dry-run sampler completed.")
