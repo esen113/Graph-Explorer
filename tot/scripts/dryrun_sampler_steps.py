@@ -101,6 +101,8 @@ def _save_step_records(step_root: str, dataset: str, run_tag: str, iterno: int,
             "chat_mode": rec.get("chat_mode"),
             "chat_backend": rec.get("chat_backend"),
             "chat_used": rec.get("chat_used"),
+            "chat_pre_templated": rec.get("chat_pre_templated"),
+            "chat_decision": rec.get("chat_decision"),
 
             # --- rewards ---
             "reward": {
@@ -188,6 +190,9 @@ def build_argparser():
     ap.set_defaults(use_planner=True)
 
     ap.add_argument("--stage-reward", type=float, default=0.25)
+    ap.add_argument("--penalty-parse", type=float, default=0.5)
+    ap.add_argument("--penalty-dup-thought", type=float, default=0.1)
+    ap.add_argument("--penalty-tool", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=42)
 
     # Chat templating in encode_query (same as training: "auto")
@@ -271,18 +276,34 @@ def main():
     # ---- cursor/rewarder (training parity)
     cursor = EnvCursor(env, tok, chat_helper=helper, chat_mode=args.chat_mode, device=dev)
 
-    # === 强校验（与训练一致） ===
+    # === 强校验（与训练一致，但允许“预模板化”） ===
     mode = getattr(cursor, "chat_mode", "auto")
     has_helper = bool(helper is not None and hasattr(helper, "build_query_ids"))
     has_template = hasattr(tok, "apply_chat_template")
-    will_use_chat = (mode in ("on", "auto")) and (has_helper or has_template)
-    print(f"[chat] mode={mode} helper={has_helper} template={has_template} -> use_chat={will_use_chat}")
-    if args.require_chat and not will_use_chat:
-        raise SystemExit("[chat][FATAL] --require-chat is set, but neither ChatHFWrapper.build_query_ids "
-                         "nor tokenizer.apply_chat_template is available. Ensure you use an *Instruct* model "
-                         "and pass ChatHFWrapper to EnvCursor.")
 
-    rewarder = RewardComputer(cursor)
+    first_obs = getattr(cursor, "obs", "") or ""
+
+    def _looks_pre_templated_chat(text: str) -> bool:
+        markers = ("<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|im_start|>", "<|im_end|>")
+        return isinstance(text, str) and any(m in text for m in markers)
+
+    pre_templated = _looks_pre_templated_chat(first_obs)
+
+    will_use_chat = ((mode in ("on", "auto")) and (has_helper or has_template)) or pre_templated
+    print(f"[chat] mode={mode} helper={has_helper} template={has_template} pre_templated={pre_templated} -> use_chat={will_use_chat}")
+
+    if args.require_chat and not will_use_chat:
+        raise SystemExit(
+            "[chat][FATAL] --require-chat is set, but neither ChatHFWrapper.build_query_ids/tokenizer.apply_chat_template "
+            "is available, nor is the prompt pre-templated. Use an *Instruct* model or a pre-templated prompt."
+        )
+
+    rewarder = RewardComputer(
+        cursor,
+        penalty_parse=args.penalty_parse,
+        penalty_dup_thought=args.penalty_dup_thought,
+        penalty_tool=args.penalty_tool,
+    )
 
     # ---- STRICT-SERIAL rollout loop (no PPO/updates)
     for it in range(1, int(args.iters) + 1):
