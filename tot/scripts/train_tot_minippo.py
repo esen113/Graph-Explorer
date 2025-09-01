@@ -218,6 +218,10 @@ def build_argparser():
     ap.add_argument("--penalty-parse", type=float, default=0.05)
     ap.add_argument("--penalty-dup-thought", type=float, default=0.05)
     ap.add_argument("--penalty-tool", type=float, default=0.05)
+    ap.add_argument("--penalty-default", type=float, default=0.03,
+                    help="fallback penalty for any unknown error code")
+    ap.add_argument("--penalty-reflection-mul", type=float, default=1.0,
+                    help="multiplier when the step leads to or is in reflection phase")
 
     # --- Per-step files (one file per step) ---
     ap.add_argument("--log-steps", action="store_true",
@@ -417,7 +421,9 @@ def main():
     rewarder = RewardComputer(cursor,
                               penalty_parse=args.penalty_parse,
                               penalty_dup_thought=args.penalty_dup_thought,
-                              penalty_tool=args.penalty_tool)
+                              penalty_tool=args.penalty_tool,
+                              penalty_default=args.penalty_default,
+                              penalty_reflection_mul=args.penalty_reflection_mul)
 
     # logging (train progress)
     logf = _open_jsonl(args.log_file)
