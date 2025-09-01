@@ -553,7 +553,7 @@ def main():
             flat_old = out2["flat_old_logp"]
             flat_ref = out2["flat_ref_logp"]
             lens = out2["lens"]
-            kl_mean2 = out2["kl_mean"]
+            kl_mean2 = float(out2.get("kl_abs_mean", abs(out2["kl_mean"])))
 
             # Phase 3: KL shaping with current kl_coef
             final_rewards = [float(e.final_reward) for e in mb_exps]
@@ -621,7 +621,8 @@ def main():
                 "n_exp": len(mb_exps),
                 "sum_mask": step_logs_ppo[-1]["sum_mask"],
                 "ppo": step_logs_ppo[-1],
-                "kl_mean_mb": float(kl_mean2),
+                "kl_mean_mb": kl_mean2,
+                "kl_signed_mb": float(out2.get("kl_mean", 0.0)),
             })
             torch.cuda.empty_cache()
 
