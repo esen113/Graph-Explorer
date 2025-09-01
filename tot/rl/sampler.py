@@ -308,7 +308,7 @@ def _one_line(s: str) -> str:
 class RewardComputer:
     """
     奖励计算与推进（Phase 1）：
-      - 只罚“当前步出现的错误码”（parse/duplicate_thought/tool_error，可扩展）
+      - 只要“本步出现了错误码(last_err_code)”就扣分；未知错误也按默认值扣
       - 若当前步 phase == "action"：把同一份 final_reward 镜像给“上一条 thought”
     结果：
       - experiences: List[Experience]   （含 action → thought_mirror 的补票）
@@ -322,25 +322,64 @@ class RewardComputer:
         penalty_parse: float = 0.05,
         penalty_dup_thought: float = 0.05,
         penalty_tool: float = 0.05,
+        penalty_default: float = 0.03,
+        penalty_reflection_mul: float = 1.0,
     ):
         self.cursor = cursor
+        # 覆盖常见错误；没列到的一律用 penalty_default
+        self.penalty_default = float(penalty_default)
+        self.penalty_reflection_mul = float(penalty_reflection_mul)
         self.penalty_map = {
+            # 解析/契约类
             "parse": float(penalty_parse),
+            "unknown_fn": 0.05,
+            "k_too_large": 0.02,
+            # 思考/重复
             "duplicate_thought": float(penalty_dup_thought),
+            "duplicate_action": 0.05,
+            # 流程约束
+            "need_hop_after_retrieve": 0.03,
+            "need_hop_chain": 0.03,
+            "repeated_retrieve": 0.03,
+            "repeated_keyword": 0.02,
+            "retr_budget_exhausted": 0.02,
+            # 图/检索类
+            "not_found": 0.03,
+            "id_not_retrieved": 0.05,
+            "rel_unknown": 0.05,
+            "invalid_node_type": 0.05,
+            "no_such_neighbor": 0.03,
+            "maybe_you_need_reverse": 0.02,
+            "features_unknown": 0.03,
+            "attr_invalid": 0.03,
+            "value_missing": 0.03,
+            "nodetype_keyword": 0.02,
+            # 执行错误
             "tool_error": float(penalty_tool),
+            # 兜底型（你新增）
+            "all_src_failed": 0.04,
         }
         # 记录单个 episode 内的 step 序号，便于 pretty 的 "t="
         self._t_counter = 0
 
     def _apply_error_shaping(self, base_reward: float, info: Dict[str, Any]) -> Tuple[float, float, Optional[str]]:
         """
-        只在“本步出现明确错误码”时扣分；没有错误码则不扣。
+        任何 last_err_code 都扣分；未知错误用 penalty_default。
+        若本步直接把 phase 推到了 reflection，可用倍率加强或等同处理。
         返回：(final_reward, penalty_value, err_code or None)
         """
-        err = info.get("last_err_code")
+        # 优先读取环境报告的错误码；兼容某些路径用 err_code 字段
+        err = (info.get("last_err_code") or info.get("err_code") or "") or None
+        # 若没有明确错误码，但“进入/处于 reflection”，可选择仍给一个统一的扣分标签
+        if (not err) and str(info.get("phase_after") or info.get("phase") or "") == "reflection":
+            err = "reflection_trigger"
         if not err:
             return float(base_reward), 0.0, None
-        p = float(self.penalty_map.get(err, 0.0))
+
+        p = float(self.penalty_map.get(err, self.penalty_default))
+        # 进入 reflection 的步（或本步即 reflection），按倍率调整
+        if str(info.get("phase_after") or "") == "reflection" or str(info.get("phase") or "") == "reflection":
+            p *= self.penalty_reflection_mul
         return float(base_reward) - p, p, str(err)
 
     def score_and_advance(
