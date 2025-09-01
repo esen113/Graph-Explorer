@@ -424,6 +424,8 @@ def main():
         want_logs = bool(args.log_steps or args.log_steps_stdout)
         exps, stats, step_logs = [], [], []
 
+        # Phase 1 rollout 必须在 eval()（防止 dropout）
+        policy.eval()
         with torch.no_grad():
             for _ in range(int(args.steps)):
                 item = cursor.next_prompt()  # 只取 1 条（不推进 env）
@@ -436,6 +438,7 @@ def main():
                     max_new_action=args.max_new_action,
                     max_new_reflection=args.max_new_reflection,
                     temperature=args.temperature,
+                    top_p=0.95,
                 )[0]
                 e, s, sl = rewarder.score_and_advance(
                     [item], [(resp_ids, resp_text)],
@@ -525,7 +528,8 @@ def main():
         # micro-batch slicing
         mb_list = list(_chunks(exps, args.micro_batch)) if args.micro_batch > 0 else [exps]
         mb_logs: List[Dict] = []
-        kl_acc = 0.0
+        kl_acc = 0.0           # accumulate |kl_t|
+        kl_signed_acc = 0.0    # optional: for diagnostics
         kl_tok = 0
 
         acc_bucket = 0  # for gradient accumulation across calls
@@ -562,6 +566,8 @@ def main():
                 values_old = torch.zeros_like(r_t)
             adv, ret = gae(rewards=r_t.to(values_old.device), values=values_old,
                            lens=lens, gamma=args.gamma, lam=args.lam)
+            # ★ 标准化（非常建议）
+            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
 
             # Phase 5: PPO update (epochs)
             step_logs_ppo = []
@@ -606,7 +612,8 @@ def main():
                     acc_bucket = 0
 
             if kl_t.numel() > 0:
-                kl_acc += float(kl_t.sum().item())
+                kl_acc += float(kl_t.abs().sum().item())     # ★ use absolute
+                kl_signed_acc += float(kl_t.sum().item())    #   keep signed for logging
                 kl_tok += int(kl_t.numel())
 
             mb_logs.append({
@@ -619,7 +626,8 @@ def main():
             torch.cuda.empty_cache()
 
         # —— Adaptive KL after this iter ——
-        kl_mean_iter = (kl_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0
+        kl_mean_iter = (kl_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0      # 非负“平均距离”
+        kl_signed_iter = (kl_signed_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0
         adapt_msg = ""
         if args.kl_adapt:
             hi = args.kl_target * 1.2
@@ -640,7 +648,8 @@ def main():
             "iter": it, "time_sec": elapsed, "since_start_sec": round(time.time() - start_ts, 3),
             "phase_counts": phase_counts, "err_counts": err_counts,
             "micro_batches": mb_logs,
-            "kl_mean_iter": round(kl_mean_iter, 6),
+            "kl_mean_iter": round(kl_mean_iter, 6),          # 非负
+            "kl_signed_iter": round(kl_signed_iter, 6),      # 诊断用
             "kl_coef": round(args.kl_coef, 6),
             "lr": cur_lr, "global_step": global_step,
             "gpu_mem": mem,

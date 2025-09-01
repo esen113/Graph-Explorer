@@ -137,6 +137,7 @@ def generate_for_batch(
     max_new_action: int = 128,
     max_new_reflection: int = 192,
     temperature: float = 0.7,
+    top_p: float = 0.95,
 ) -> List[Tuple[torch.Tensor, str]]:
     """
     逐条生成，每条返回 (resp_ids_1D, resp_text)。
@@ -144,6 +145,9 @@ def generate_for_batch(
     - 生成长度按 phase 选择。
     """
     outs: List[Tuple[torch.Tensor, str]] = []
+    # NEW: generation must run in eval() to disable dropout
+    was_training = bool(getattr(actor_pretrained, "training", False))
+    actor_pretrained.eval()
 
     def _phase_len(ph: str) -> int:
         if ph == "thought":
@@ -152,21 +156,26 @@ def generate_for_batch(
             return max_new_reflection
         return max_new_action
 
-    for it in prompts:
-        with torch.no_grad():
-            out = actor_pretrained.generate(
-                input_ids=it.prompt_ids.unsqueeze(0).to(device),
-                attention_mask=it.prompt_attn.unsqueeze(0).to(device),
-                max_new_tokens=_phase_len(it.phase),
-                do_sample=True,
-                temperature=float(temperature),
-                pad_token_id=_ensure_pad_id(tokenizer),
-                eos_token_id=tokenizer.eos_token_id,
-                use_cache=True,
-            )
-        resp_ids = out[0, it.prompt_ids.size(0):].detach()  # 1D
-        resp_text = tokenizer.decode(resp_ids, skip_special_tokens=True)
-        outs.append((resp_ids, resp_text))
+    try:
+        for it in prompts:
+            with torch.no_grad():
+                out = actor_pretrained.generate(
+                    input_ids=it.prompt_ids.unsqueeze(0).to(device),
+                    attention_mask=it.prompt_attn.unsqueeze(0).to(device),
+                    max_new_tokens=_phase_len(it.phase),
+                    do_sample=True,
+                    temperature=float(temperature),
+                    top_p=float(top_p),
+                    pad_token_id=_ensure_pad_id(tokenizer),
+                    eos_token_id=tokenizer.eos_token_id,
+                    use_cache=True,
+                )
+            resp_ids = out[0, it.prompt_ids.size(0):].detach()  # 1D
+            resp_text = tokenizer.decode(resp_ids, skip_special_tokens=True)
+            outs.append((resp_ids, resp_text))
+    finally:
+        if was_training:
+            actor_pretrained.train()
     return outs
 
 
