@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Phase 3: KL 奖励塑形 + 构造 r_t（token 级）
+Phase 3: KL 奖励塑形 + 构造 r_t（token 级，★奖励均摊★）
 - 输入：扁平的 old_logp / ref_logp（仅 response-token）、每条样本的 lens 和 final_reward
 - 输出：r_t（逐 token），kl_t（逐 token），以及一些诊断统计
 
@@ -12,7 +12,7 @@ Phase 3: KL 奖励塑形 + 构造 r_t（token 级）
 约定：
 - KL 定义： kl_t = (old_logp - ref_logp)
 - KL 惩罚： r_kl = - kl_coef * kl_t
-- 仅把样本级 final_reward 加到“该样本最后一个 response-token”
+  - 样本级 final_reward **按该样本 response 段长度均分**到每个 token（量纲对齐）
 
 健壮性：
 - 校验维度与类型；允许 lens 求和与 flat 长度不一致（不中断，给尽可能多的信息）
@@ -75,7 +75,7 @@ def build_kl_rewards(
     kl_coef: float,                  # KL 系数（>=0）
 ) -> Dict[str, torch.Tensor | float | List[int]]:
     """
-    计算 KL 逐 token 负奖励，并把样本级 final_reward 加到每条样本最后一个 token。
+    计算 KL 逐 token 负奖励，并把样本级 final_reward 均分到各自 response 段的每个 token。
 
     返回：
       {
@@ -118,13 +118,33 @@ def build_kl_rewards(
     kl_t = (flat_old - flat_ref)               # [N]
     r_t = (-float(kl_coef)) * kl_t             # [N]
 
-    # ---- 样本级 final_reward 只加到“末位 token” ----
-    tails = _tail_indices_from_lens(lens, device=device)  # [M] M<=B
-    if tails.numel() > 0:
-        fr = torch.as_tensor(final_rewards, dtype=r_t.dtype, device=device)
-        nz_mask = torch.as_tensor(lens, device=device, dtype=torch.long) > 0
-        # 只给 resp_len>0 的样本注入末位奖励
-        r_t.index_add_(0, tails, fr[nz_mask])
+    # ---- 样本级 final_reward ★均摊★ 到各自 response 段 ----
+    # 说明：相较于“末位注入一次”，均摊能把每 token 的“正向奖励”与 KL（逐 token）处于同一量纲，
+    #       避免长回复被 KL 惩罚成比例放大而奖励只打一枪的失衡。
+    if len(lens) > 0:
+        lens_t = torch.as_tensor(lens, dtype=torch.long, device=device)
+        nz = (lens_t > 0)
+        if nz.any():
+            fr = torch.as_tensor(final_rewards, dtype=r_t.dtype, device=device)
+            lens_nz = lens_t[nz]
+            fr_nz = fr[nz].to(r_t.dtype)
+
+            # 逐样本均值：fr_i / lens_i
+            per_tok_vals = fr_nz / lens_nz.clamp_min(1).to(r_t.dtype)
+            # 计算每个样本在扁平序列中的起止（右开区间）
+            offsets = torch.cumsum(lens_t, dim=0) - lens_t  # [B]
+            # 按段落填充（对齐 N，安全裁剪）
+            for i in range(lens_t.numel()):
+                Li = int(lens_t[i].item())
+                if Li <= 0:
+                    continue
+                s = int(offsets[i].item())
+                e = min(N, s + Li)
+                if e <= s:
+                    continue
+                # 如果该样本在 nz（len>0），发均摊奖励
+                if nz[i].item():
+                    r_t[s:e] += per_tok_vals[int((nz[:i]).sum().item())]
 
     kl_mean = float(kl_t.mean().item())
 
