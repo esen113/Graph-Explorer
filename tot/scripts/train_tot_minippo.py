@@ -220,7 +220,7 @@ def build_argparser():
     ap.add_argument("--penalty-tool", type=float, default=0.05)
     ap.add_argument("--penalty-default", type=float, default=0.03,
                     help="fallback penalty for any unknown error code")
-    ap.add_argument("--penalty-reflection-mul", type=float, default=1.0,
+    ap.add_argument("--penalty-reflection-mul", type=float, default=0.1,
                     help="multiplier when the step leads to or is in reflection phase")
 
     # --- Per-step files (one file per step) ---
