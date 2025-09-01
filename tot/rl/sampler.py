@@ -323,7 +323,7 @@ class RewardComputer:
         penalty_dup_thought: float = 0.05,
         penalty_tool: float = 0.05,
         penalty_default: float = 0.03,
-        penalty_reflection_mul: float = 1.0,
+        penalty_reflection_mul: float = 0.1,
     ):
         self.cursor = cursor
         # 覆盖常见错误；没列到的一律用 penalty_default
