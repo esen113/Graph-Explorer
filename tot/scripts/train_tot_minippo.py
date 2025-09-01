@@ -166,10 +166,10 @@ def build_argparser():
 
     # Rollout
     ap.add_argument("--steps", type=int, default=8, help="rollouts per iter (sequential)")
-    ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--max-new-thought", type=int, default=64)
+    ap.add_argument("--temperature", type=float, default=0.3)
+    ap.add_argument("--max-new-thought", type=int, default=256)
     ap.add_argument("--max-new-action", type=int, default=128)
-    ap.add_argument("--max-new-reflection", type=int, default=192)
+    ap.add_argument("--max-new-reflection", type=int, default=256)
 
     # PPO / reward
     ap.add_argument("--kl-coef", type=float, default=0.02)
@@ -215,9 +215,9 @@ def build_argparser():
     ap.add_argument("--resume", default="", help="path to a previous checkpoint dir")
 
     # Penalties used by RewardComputer
-    ap.add_argument("--penalty-parse", type=float, default=0.5)
-    ap.add_argument("--penalty-dup-thought", type=float, default=0.1)
-    ap.add_argument("--penalty-tool", type=float, default=0.2)
+    ap.add_argument("--penalty-parse", type=float, default=0.05)
+    ap.add_argument("--penalty-dup-thought", type=float, default=0.05)
+    ap.add_argument("--penalty-tool", type=float, default=0.05)
 
     # --- Per-step files (one file per step) ---
     ap.add_argument("--log-steps", action="store_true",
