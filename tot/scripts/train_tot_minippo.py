@@ -215,10 +215,10 @@ def build_argparser():
     ap.add_argument("--resume", default="", help="path to a previous checkpoint dir")
 
     # Penalties used by RewardComputer
-    ap.add_argument("--penalty-parse", type=float, default=0.05)
-    ap.add_argument("--penalty-dup-thought", type=float, default=0.05)
-    ap.add_argument("--penalty-tool", type=float, default=0.05)
-    ap.add_argument("--penalty-default", type=float, default=0.03,
+    ap.add_argument("--penalty-parse", type=float, default=0.1)
+    ap.add_argument("--penalty-dup-thought", type=float, default=0.1)
+    ap.add_argument("--penalty-tool", type=float, default=0.1)
+    ap.add_argument("--penalty-default", type=float, default=0.1,
                     help="fallback penalty for any unknown error code")
     ap.add_argument("--penalty-reflection-mul", type=float, default=0.1,
                     help="multiplier when the step leads to or is in reflection phase")
