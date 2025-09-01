@@ -127,6 +127,7 @@ def compute_old(
         "flat_value":    FloatTensor [sum(lens)] or None if v_head missing,
         "lens":          List[int],            # per-sample response length
         "kl_mean":       float,                # mean(old - ref) over response tokens
+        "kl_abs_mean":   float,                # mean(abs(old - ref)) over response tokens
       }
     """
     if not {"input_ids", "attention_mask", "response_mask"}.issubset(batch.keys()):
@@ -201,7 +202,9 @@ def compute_old(
         # As a safety, recompute lens from mask to avoid any upstream mismatch.
         lens = mask.sum(dim=1).tolist()
 
-    kl_mean = (flat_old - flat_ref).mean().item() if flat_old.numel() > 0 else 0.0
+    kl = (flat_old - flat_ref)
+    kl_mean = kl.mean().item() if kl.numel() > 0 else 0.0
+    kl_abs_mean = kl.abs().mean().item() if kl.numel() > 0 else 0.0
 
     return {
         "flat_old_logp": flat_old.detach(),
@@ -209,6 +212,7 @@ def compute_old(
         "flat_value": None if flat_val is None else flat_val.detach(),
         "lens": lens,
         "kl_mean": kl_mean,
+        "kl_abs_mean": kl_abs_mean,  # helpful for diagnostics
     }
 
 
