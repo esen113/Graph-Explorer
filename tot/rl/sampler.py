@@ -62,6 +62,21 @@ def _ensure_pad_id(tok: PreTrainedTokenizerBase) -> int:
     return 0
 
 
+def _collect_eos_ids(tok: PreTrainedTokenizerBase) -> list[int]:
+    ids: list[int] = []
+    if getattr(tok, "eos_token_id", None) is not None:
+        ids.append(int(tok.eos_token_id))
+    # Llama-3/3.1 chat 终止符
+    try:
+        eot = tok.convert_tokens_to_ids("<|eot_id|>")
+        if isinstance(eot, int) and eot >= 0:
+            if eot not in ids:
+                ids.append(eot)
+    except Exception:
+        pass
+    return [i for i in ids if i is not None]
+
+
 _PRE_CHAT_MARKERS = (
     "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|begin_of_text|>",  # Llama-3/3.1 常见
     "<|im_start|>", "<|im_end|>",                              # 一些老模板系
@@ -156,20 +171,35 @@ def generate_for_batch(
             return max_new_reflection
         return max_new_action
 
+    eos_ids = _collect_eos_ids(tokenizer)
     try:
         for it in prompts:
             with torch.no_grad():
-                out = actor_pretrained.generate(
-                    input_ids=it.prompt_ids.unsqueeze(0).to(device),
-                    attention_mask=it.prompt_attn.unsqueeze(0).to(device),
-                    max_new_tokens=_phase_len(it.phase),
-                    do_sample=True,
-                    temperature=float(temperature),
-                    top_p=float(top_p),
-                    pad_token_id=_ensure_pad_id(tokenizer),
-                    eos_token_id=tokenizer.eos_token_id,
-                    use_cache=True,
-                )
+                try:
+                    out = actor_pretrained.generate(
+                        input_ids=it.prompt_ids.unsqueeze(0).to(device),
+                        attention_mask=it.prompt_attn.unsqueeze(0).to(device),
+                        max_new_tokens=_phase_len(it.phase),
+                        do_sample=True,
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                        pad_token_id=_ensure_pad_id(tokenizer),
+                        eos_token_id=(eos_ids if len(eos_ids) > 1 else (eos_ids[0] if eos_ids else tokenizer.eos_token_id)),
+                        use_cache=True,
+                    )
+                except TypeError:
+                    # 兼容老版 transformers 不接受 list 的情况
+                    out = actor_pretrained.generate(
+                        input_ids=it.prompt_ids.unsqueeze(0).to(device),
+                        attention_mask=it.prompt_attn.unsqueeze(0).to(device),
+                        max_new_tokens=_phase_len(it.phase),
+                        do_sample=True,
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                        pad_token_id=_ensure_pad_id(tokenizer),
+                        eos_token_id=(eos_ids[0] if eos_ids else tokenizer.eos_token_id),
+                        use_cache=True,
+                    )
             resp_ids = out[0, it.prompt_ids.size(0):].detach()  # 1D
             resp_text = tokenizer.decode(resp_ids, skip_special_tokens=True)
             outs.append((resp_ids, resp_text))

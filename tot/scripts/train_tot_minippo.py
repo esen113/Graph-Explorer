@@ -319,6 +319,23 @@ def main():
     try: torch.backends.cuda.matmul.allow_tf32 = True
     except Exception: pass
 
+    # --------- ★ ref 常驻（4-bit）---------
+    ref = AutoModelForCausalLM.from_pretrained(
+        ref_id,
+        quantization_config=BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
+        ),
+        device_map="balanced",
+        max_memory=_guess_max_memory(args.reserve_gib),
+        trust_remote_code=True
+    )
+    ref.eval()
+    for p in ref.parameters():
+        p.requires_grad_(False)
+
     # v_head attach & load
     _attach_v_head_if_missing(policy)
     if args.resume:
@@ -535,20 +552,10 @@ def main():
         acc_bucket = 0  # for gradient accumulation across calls
 
         for mb_idx, mb_exps in enumerate(mb_list, 1):
-            # Phase 2: token stats (no grad); build a temp ref and free it later to save memory
-            ref = AutoModelForCausalLM.from_pretrained(
-                ref_id, quantization_config=BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
-                ),
-                device_map="balanced", max_memory=_guess_max_memory(args.reserve_gib), trust_remote_code=True
-            )
+            # Phase 2: token stats (no grad) — 直接复用常驻 ref
             batch = collate_experiences(mb_exps, pad_id=pad_id, device=dev)
             with torch.no_grad():
                 out2 = compute_old(policy=policy, ref=ref, batch=batch)
-            del ref; torch.cuda.empty_cache()
 
             flat_old = out2["flat_old_logp"]
             flat_ref = out2["flat_ref_logp"]
