@@ -362,25 +362,34 @@ class RewardComputer:
         # 记录单个 episode 内的 step 序号，便于 pretty 的 "t="
         self._t_counter = 0
 
-    def _apply_error_shaping(self, base_reward: float, info: Dict[str, Any]) -> Tuple[float, float, Optional[str]]:
+    def _apply_error_shaping(
+        self, base_reward: float, info: Dict[str, Any]
+    ) -> Tuple[float, float, Optional[str]]:
         """
-        任何 last_err_code 都扣分；未知错误用 penalty_default。
-        若本步直接把 phase 推到了 reflection，可用倍率加强或等同处理。
+        仅在【造成进入反思】的那一步加乘 penalty_reflection_mul；
+        真正的 reflection 步不额外惩罚（除非它自己也报错）。
         返回：(final_reward, penalty_value, err_code or None)
         """
-        # 优先读取环境报告的错误码；兼容某些路径用 err_code 字段
-        err = (info.get("last_err_code") or info.get("err_code") or "") or None
-        # 若没有明确错误码，但“进入/处于 reflection”，可选择仍给一个统一的扣分标签
-        if (not err) and str(info.get("phase_after") or info.get("phase") or "") == "reflection":
-            err = "reflection_trigger"
-        if not err:
-            return float(base_reward), 0.0, None
+        phase_now  = str(info.get("phase") or "")
+        phase_next = str(info.get("phase_after") or "")
+        entering_reflection = (phase_now != "reflection" and phase_next == "reflection")
 
-        p = float(self.penalty_map.get(err, self.penalty_default))
-        # 进入 reflection 的步（或本步即 reflection），按倍率调整
-        if str(info.get("phase_after") or "") == "reflection" or str(info.get("phase") or "") == "reflection":
-            p *= self.penalty_reflection_mul
-        return float(base_reward) - p, p, str(err)
+        # 真实错误优先；兼容某些路径用 err_code 字段
+        err = (info.get("last_err_code") or info.get("err_code") or None)
+
+        # 基础惩罚：有明确错误用映射；否则 0
+        p = float(self.penalty_map.get(err, self.penalty_default)) if err else 0.0
+
+        # 如果这一“action 步”导致进入反思：即使没有显式错误，也给予一个基础惩罚并乘倍率
+        if entering_reflection:
+            if p == 0.0:
+                p = float(self.penalty_default)
+            p *= float(self.penalty_reflection_mul)
+            # 可选：给个标记便于日志检索
+            if not err:
+                err = "enter_reflection"
+
+        return float(base_reward) - p, p, (str(err) if err else None)
 
     def score_and_advance(
         self,
