@@ -19,27 +19,21 @@ full prompt 与 output，进行逐步对齐比对，输出布尔匹配结果与�
     --num_samples 3 \
     --gen-max-new 128 \
     --show-full
-
-注意：
-- 为了严格对齐采样，本脚本会在 GraphAgent 回合与 Sampler 回合“各自开始”前
-  分别 set_seed 到相同的 (seed + qid*1000)，并让两条路线的 planner 都运行。
-- 仅对 Thought/Action/Reflection 的 prompt & output 进行记录与比对（planner/关键词解析不记录）。
 """
 
 from __future__ import annotations
 import os, sys, json, re, argparse, random
 from dataclasses import dataclass
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Optional
 
 import torch
 from transformers import AutoTokenizer
 
-# === 你的工程模块 ===
+# === 项目模块 ===
 from tot.chat_hf_wrapper import ChatHFWrapper, _get_base_lm
 from tot.agent.GraphAgent import GraphAgent
-from tot.agent.search_node import SearchNode
 from tot.env.rl_env import TotEnv
-from tot.rl.sampler import EnvCursor, PromptProvider, RewardComputer, generate_for_batch
+from tot.rl.sampler import EnvCursor, RewardComputer, generate_for_batch
 
 # 规划器（与 TotEnv.reset/GraphAgent 外挂 planner 同源）
 from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
@@ -96,20 +90,16 @@ def norm_ws(s: str) -> str:
     return "\n".join([ln.rstrip() for ln in s.split("\n")]).strip()
 
 def canonical_json_text(s: str) -> str:
-    """
-    把文本中的第一段 JSON（或整段就是 JSON）解析为规范字符串；
-    失败则回退到仅空白规范化。
-    """
+    """尽量把 JSON 文本规范化；失败则回退到空白规范化。"""
     if s is None:
         return ""
     t = s.strip()
-    # 直接尝试
     try:
         obj = json.loads(t)
         return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except Exception:
         pass
-    # 提取第一段平衡大括号
+    # 提取第一段平衡 JSON
     stack, start = [], None
     for i, ch in enumerate(t):
         if ch == "{":
@@ -120,7 +110,7 @@ def canonical_json_text(s: str) -> str:
             if stack:
                 stack.pop()
             if not stack and start is not None:
-                frag = t[start : i + 1]
+                frag = t[start:i+1]
                 try:
                     obj = json.loads(frag)
                     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -128,17 +118,12 @@ def canonical_json_text(s: str) -> str:
                     break
     return norm_ws(t)
 
-def looks_action_phase_from_prompt(prompt_text: str) -> bool:
-    # 粗略判断 prompt 是否 Action 相位（包含相位契约强提示）
-    p = (prompt_text or "")
-    return ("PHASE‑CONTRACT – ACTION" in p) or ("Output exactly ONE Action JSON" in p)
-
 def looks_reflection_phase_from_prompt(prompt_text: str) -> bool:
     p = (prompt_text or "")
     return ("PHASE‑CONTRACT – REFLECTION" in p) or ("Write exactly TWO lines" in p)
 
 
-# ------------------ 记录器：拦截 LLM 调用，仅记录 ToT 三相 ------------------
+# ------------------ 记录器（拦截 LLM，仅记录 ToT 三相） ------------------
 
 @dataclass
 class TraceItem:
@@ -152,17 +137,20 @@ class TraceItem:
 class TracingLLM:
     """
     包一层 ChatHFWrapper：仅在 ToT 三个相位（thought/action/reflection）时记录
-    'prompt_full' 与 'response_text'，planner/解析等非 ToT 调用不记录。
-
-    关键：用 helper.build_query_ids(...) 生成“真正送进生成器”的 chat 模板 ids，再 decode
-    成和 sampler 一致的 prompt_full（skip_special_tokens=True）与 prompt_raw（False）。
+    'prompt_full' 与 'response_text'；planner/解析等非 ToT 调用不记录。
     """
     def __init__(self, helper: ChatHFWrapper, tokenizer: AutoTokenizer):
         self.helper = helper
         self.tok = tokenizer
+        # 让 GraphAgent 能调用 llm.enc.encode(...)
+        self.enc = getattr(helper, "enc", tokenizer)
         self.records: List[TraceItem] = []
         self.current_qid = "NA"
         self._step_local = 0
+
+    # 属性兜底透传
+    def __getattr__(self, name):
+        return getattr(self.helper, name)
 
     def set_qid(self, qid: str):
         self.current_qid = str(qid)
@@ -179,55 +167,51 @@ class TracingLLM:
             return "reflection"
         if "Respond with 'Thought:" in (prompt or "") or "PHASE‑CONTRACT – THOUGHT" in (prompt or ""):
             return "thought"
-        # 非 ToT（例如 planner / resolver），不记录
         return "other"
 
     def invoke(self, prompt: str, *, expect_json: bool = False, **kw) -> str:
-        # 1) 判相位（只记录 thought/action/reflection）
         phase = self._decide_phase(prompt, expect_json)
-
-        # 2) 用 ChatHFWrapper 的模板生成 ids 来复现 sampler 的 prompt_full
+        # 用 ChatHFWrapper 的模板生成 ids 复现 sampler 的 prompt_full
         try:
             ids = self.helper.build_query_ids(
-                [{"role": "user", "content": str(prompt)}],
-                device=None,
-                add_generation_prompt=True,
+                [{"role":"user","content": str(prompt)}],
+                device=None, add_generation_prompt=True,
             )
             prompt_full = self.tok.decode(ids[0], skip_special_tokens=True)
             prompt_raw  = self.tok.decode(ids[0], skip_special_tokens=False)
         except Exception:
             prompt_full, prompt_raw = str(prompt), str(prompt)
 
-        # 3) 真正调底座 LLM
         out = self.helper.invoke(prompt, expect_json=expect_json, **kw)
 
-        # 4) 只在 ToT 三相记录
         if phase in ("thought", "action", "reflection"):
             self._step_local += 1
-            self.records.append(
-                TraceItem(
-                    qid=self.current_qid,
-                    step=self._step_local,
-                    phase=phase,
-                    prompt_full=prompt_full,
-                    prompt_raw=prompt_raw,
-                    response_text=str(out).strip(),
-                )
-            )
+            self.records.append(TraceItem(
+                qid=self.current_qid, step=self._step_local, phase=phase,
+                prompt_full=prompt_full, prompt_raw=prompt_raw,
+                response_text=str(out).strip(),
+            ))
         return out
 
 
-# ------------------ GraphAgent：单题运行（含 planner 注入，但不记录 planner） ------------------
+# ------------------ GraphAgent 构造/Planner 注入 ------------------
 
 def build_graph_agent_for_dataset(llm: Any, data_dir: str, dataset: str, temperature: float, max_steps: int):
+    """
+    - 使用与 run.sh 一致的 graph_agent_prompt
+    - 把 args 挂到 agent.args（兼容外部访问）
+    """
     class _Args: pass
     args = _Args()
     args.dataset = dataset
     args.path = data_dir
     args.temperature = float(temperature)
     args.max_steps = int(max_steps)
-    # 其它默认值按 GraphAgent 内部取
-    agent = GraphAgent(llm, args, prompt_tmpl=None)  # GraphAgent 会从 prompts 加载模板
+
+    from tot.prompts.graph_prompts import graph_agent_prompt as _prompt
+    agent = GraphAgent(llm, args, prompt_tmpl=_prompt)
+    setattr(agent, "args", args)
+
     # 尝试注入只读检索器
     if IndexRetriever is not None:
         index_dir = os.path.join(data_dir, "index")
@@ -244,7 +228,6 @@ def build_graph_agent_for_dataset(llm: Any, data_dir: str, dataset: str, tempera
 
 def prepare_plan_for_agent(agent: GraphAgent, question: str, data_dir: str):
     """与 TotEnv.reset 的 planner 注入逻辑对齐：先生成线性 steps，再放入 agent.plan_linear。"""
-    # 加载图配置（包含 NODE_TYPES/REVERSE_MAP 等）
     graph_cfg = None
     try:
         import importlib.util
@@ -256,10 +239,11 @@ def prepare_plan_for_agent(agent: GraphAgent, question: str, data_dir: str):
     except Exception:
         graph_cfg = None
 
-    # 参数沿用 TotEnv.reset 的策略
-    _max_combo = getattr(agent.args, "max_combo", 2048)
-    _max_hops  = getattr(agent.args, "max_hops", 8)
+    a = getattr(agent, "args", None)
+    _max_combo = getattr(a, "max_combo", 2048)
+    _max_hops  = getattr(a, "max_hops", 8)
     _temp      = getattr(agent, "temperature", 0.0)
+
     bundle = plan_strong_for_question(
         question=question,
         agent=agent,
@@ -269,7 +253,6 @@ def prepare_plan_for_agent(agent: GraphAgent, question: str, data_dir: str):
         temperature=_temp,
     )
     agent.plan_linear = list(bundle.get("linear", []) or [])
-    # 将 planner 日志注入 agent（行为与 TotEnv.reset 一致）
     try:
         if not getattr(agent, "_planner_injected", False):
             inject_boot_log(
@@ -284,34 +267,24 @@ def prepare_plan_for_agent(agent: GraphAgent, question: str, data_dir: str):
         pass
 
 
+# ------------------ GraphAgent 路线 ------------------
+
 def run_graphagent_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
                        data_dir: str, dataset: str,
                        qid: int, question: str, answer: str,
                        temperature: float, max_steps: int,
                        gen_max_new: int) -> List[Dict[str, Any]]:
-    """
-    用 GraphAgent.run 跑一题；TracingLLM 只记录 thought/action/reflection 三相。
-    返回：[{qid, step, phase, prompt_full, response_text}, ...]
-    """
-    # ① 给 ChatHFWrapper 统一 max_new_tokens，避免与 sampler 不同
     helper.max_new_tokens = int(gen_max_new)
-
-    # ② 包装成 TracingLLM（只记录 ToT 三相）
     tracer = TracingLLM(helper, tokenizer)
     tracer.set_qid(qid)
     tracer.reset()
 
-    # ③ 构造/配置 GraphAgent
     agent = build_graph_agent_for_dataset(tracer, data_dir, dataset, temperature, max_steps)
     setattr(agent, "_qid", str(qid))
-
-    # ④ 提前生成 planner（两侧都跑一次，保持 RNG 对齐；TracingLLM 不会记录这些步骤）
     prepare_plan_for_agent(agent, question, data_dir)
 
-    # ⑤ 运行 GA
     agent.run(question, answer)
 
-    # ⑥ 抽取记录
     rows = []
     for r in tracer.records:
         rows.append({
@@ -324,7 +297,47 @@ def run_graphagent_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
     return rows
 
 
-# ------------------ Sampler 路线：TotEnv + generate_for_batch ------------------
+# ------------------ Sampler 路线（兼容不同返回签名） ------------------
+
+def _decode_gen_output(gen_out, tokenizer: AutoTokenizer):
+    """
+    兼容不同 generate_for_batch 返回：
+    - (ids, text)
+    - ids_list
+    - text
+    """
+    if isinstance(gen_out, tuple):
+        if len(gen_out) >= 2:
+            return gen_out[0], gen_out[1]
+        elif len(gen_out) == 1:
+            ids = gen_out[0]
+            if isinstance(ids, list) and ids and isinstance(ids[0], int):
+                return ids, tokenizer.decode(ids, skip_special_tokens=True)
+            return [], str(ids)
+    if isinstance(gen_out, list) and (not gen_out or isinstance(gen_out[0], int)):
+        return gen_out, tokenizer.decode(gen_out, skip_special_tokens=True)
+    # 其它一律当文本
+    return [], str(gen_out)
+
+def _unpack_score_and_advance(ret):
+    """
+    兼容不同版本 RewardComputer.score_and_advance 返回：
+    - 4元组: (_, _, _, step_logs)
+    - 3元组: (_, _, step_logs)
+    - 2元组: (_, _)
+    - dict:  包含 'logs' / 'step_logs'
+    """
+    step_logs = []
+    if isinstance(ret, tuple):
+        if len(ret) == 4:
+            step_logs = ret[3]
+        elif len(ret) == 3:
+            step_logs = ret[2]
+        else:
+            step_logs = []
+    elif isinstance(ret, dict):
+        step_logs = ret.get("step_logs") or ret.get("logs") or []
+    return step_logs
 
 def run_sampler_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
                     data_dir: str, dataset: str,
@@ -335,12 +348,10 @@ def run_sampler_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
     严格串行 rollout：每次取一条 prompt → 生成 → env.step()，直到 done 或 max_steps。
     返回：与上面一致的行格式（phase / prompt_full / response_text）。
     """
-    # 为了与 GraphAgent 统一长度，把三相的 max_new 全设成同一个值
     max_new_thought = int(gen_max_new)
     max_new_action  = int(gen_max_new)
     max_new_refl    = int(gen_max_new)
 
-    # 构建环境（注意：env 内部也会调用 planner；两侧 RNG 对齐）
     env = TotEnv(
         dataset_name=dataset,
         path=data_dir,
@@ -348,10 +359,9 @@ def run_sampler_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
         external_thought=True,
         external_reflection=True,
         use_planner=True,
-        stage_reward=0.0,    # 这里不关心奖励，保持 0 即可
+        stage_reward=0.0,
         eval_mode="exact",
     )
-    # 指定具体 Q/A
     env.reset(question=question, answer=answer, sample="sequence")
 
     cursor = EnvCursor(env, tokenizer, helper, chat_mode="auto")
@@ -364,7 +374,8 @@ def run_sampler_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
     while (not done) and steps < int(max_steps):
         steps += 1
         item = cursor.next_prompt()
-        (resp_ids, resp_text) = generate_for_batch(
+
+        gen_out = generate_for_batch(
             actor_pretrained=_get_base_lm(helper.model),
             tokenizer=tokenizer,
             device=next(_get_base_lm(helper.model).parameters()).device if hasattr(helper.model, "parameters") else torch.device("cuda" if torch.cuda.is_available() else "cpu"),
@@ -375,29 +386,33 @@ def run_sampler_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
             temperature=float(temperature),
             top_p=0.95,
         )[0]
-        # 写回 env 并拿日志（want_logs=True 时会收集 prompt_full/response_text 等）
-        _, _, _, step_logs = rewarder.score_and_advance(
+        resp_ids, resp_text = _decode_gen_output(gen_out, tokenizer)
+
+        # 写回 env 并拿日志（不同版本返回长度不同，这里做解包兼容）
+        ret = rewarder.score_and_advance(
             [item], [(resp_ids, resp_text)],
             want_logs=True,
-            prompt_max_chars=0,  # 文件里我们要完整 prompt
+            prompt_max_chars=0,  # 我们要完整 prompt
         )
+        step_logs = _unpack_score_and_advance(ret)
+
         if step_logs:
             sl = step_logs[-1]
             rows.append({
                 "qid": str(qid),
                 "step": int(sl.get("t", steps)),
-                "phase": str(sl.get("phase_before") or ""),
-                "prompt_full": sl.get("prompt_full", sl.get("prompt_in", "")),
-                "response_text": (sl.get("response_text") or "").strip(),
+                "phase": str(sl.get("phase_before") or sl.get("phase") or ""),
+                "prompt_full": (sl.get("prompt_full") or sl.get("prompt_in") or sl.get("prompt") or ""),
+                "response_text": (sl.get("response_text") or sl.get("output_text") or resp_text or "").strip(),
             })
             done = bool(sl.get("done", False))
         else:
-            # 理论上不会走到；防御逻辑
+            # 兜底：没日志也尽量记录
             rows.append({
                 "qid": str(qid),
                 "step": steps,
                 "phase": str(env.info.get("phase") or ""),
-                "prompt_full": "<missing>",
+                "prompt_full": "",  # 无法从老版本取到
                 "response_text": str(resp_text).strip(),
             })
             done = cursor.done
@@ -408,9 +423,6 @@ def run_sampler_one(helper: ChatHFWrapper, tokenizer: AutoTokenizer,
 # ------------------ 比对与打印 ------------------
 
 def cmp_text(a: str, b: str, mode: str, is_action: bool) -> bool:
-    """
-    mode: 'strict' | 'loose' | 'semantic'
-    """
     if mode == "strict":
         return (a or "") == (b or "")
     if mode == "loose":
@@ -468,16 +480,13 @@ def main():
     ap.add_argument("--load-in-4bit", action="store_true", help="用 4bit 加载模型（省显存）")
     args = ap.parse_args()
 
-    # 1) 统一环境参数，尽量消除“实现差异”
+    # 统一环境参数
     os.environ["TOT_DO_SAMPLE"] = "1"                  # 与 sampler 一致：启用采样
     os.environ.setdefault("TOT_TEMPERATURE", str(args.temperature))
     os.environ.setdefault("TOT_TOP_P", "0.95")
-    os.environ.setdefault("TOT_ATTN_IMPL", "sdpa")     # 或 flash_attention_2（两侧一致即可）
-    os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")  # 软截断阈值调高，避免两侧截断差异
-    # （可选）Pad id 若需要强行对齐（一般 tokenizer 有 pad/eos 即可）
-    # os.environ.setdefault("TOT_PAD_ID", "2")  # 例如 Llama3 系 pad=2
+    os.environ.setdefault("TOT_ATTN_IMPL", "sdpa")     # 或 flash_attention_2
+    os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")
 
-    # 2) 数据与模型
     data_dir = find_data_dir(args.dataset, args.data_dir)
     qa = load_qa_list(data_dir, args.num_samples)
     if not qa:
@@ -492,14 +501,11 @@ def main():
         trust_remote_code=True,
     )
 
-    all_pairs_to_dump = []
-
-    # 3) 逐题跑：先 GA，再重置种子跑 Sampler
     for idx, rec in enumerate(qa, 0):
         q = rec.get("question",""); a = rec.get("answer","")
         print(f"\n========== QID {idx} ==========\nQ: {q}\nA(gt): {a}")
 
-        # -- GraphAgent 回合 --
+        # GraphAgent 回合
         set_global_seed(args.seed + idx * 1000)
         ga_rows = run_graphagent_one(
             helper, tok, data_dir, args.dataset,
@@ -508,7 +514,7 @@ def main():
             gen_max_new=args.gen_max_new,
         )
 
-        # -- Sampler 回合（重置种子）--
+        # Sampler 回合（重置种子）
         set_global_seed(args.seed + idx * 1000)
         sp_rows = run_sampler_one(
             helper, tok, data_dir, args.dataset,
@@ -532,3 +538,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
