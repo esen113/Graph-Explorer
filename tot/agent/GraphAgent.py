@@ -732,29 +732,38 @@ class GraphAgent:
 
         # ---- Phase‑Contract (always append at the very end; strongest) ----
         def _phase_contract(ph: str) -> str:
-            allow = "<RetrieveNode|Hop|NodeFeature|Finish>"
+            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
+
             if ph == "thought":
                 return (
                     "\n\n[PHASE‑CONTRACT – THOUGHT]\n"
-                    "Output exactly ONE line:  `Thought: ...`\n"
+                    "Output exactly ONE line:  `Thought: <your next step>`\n"
                     "- Plain text only (no `{` or `}`).\n"
-                    "- Do NOT output any JSON / Action in this step."
+                    "- If the information you already have is sufficient to answer the question, your next Action MUST be `Finish`.\n"
+                    "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.\n"
                 )
+
             if ph == "action":
                 return (
                     "\n\n[PHASE‑CONTRACT – ACTION]\n"
-                    "Output exactly ONE JSON object on a single line:\n"
-                    f'{{"name":"{allow}", "args":{{...}}}}\n'
+                    "Output exactly ONE JSON object on a single line.\n"
+                    f"- Allowed names: {allowed}\n"
+                    '- Example skeleton: {"name":"Hop","args":{...}}\n'
                     "- Do NOT write any \"Thought:\" line.\n"
-                    "- Use double quotes; no trailing text."
+                    "- Use double quotes; no trailing text.\n"
+                    '- If you can answer now, output exactly: {"name":"Finish","args":{"final answer":"<answer>"}}.\n'
+                    "- Otherwise choose exactly ONE of RetrieveNode, Hop, or NodeFeature.\n"
+                    "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature; do NOT modify or retract prior outputs.\n"
                 )
+
             if ph == "reflection":
                 return (
                     "\n\n[PHASE‑CONTRACT – REFLECTION]\n"
                     "Write exactly TWO lines:\n"
-                    "1) Reflection: <≤2 sentences, why it failed and the fix>\n"
-                    "2) <ONE corrected Action JSON>"
+                    "1) Reflection: \u22642 sentences—explain why the last action failed and the ONE minimal fix. If the current context already contains the answer, say so and choose `Finish`.\n"
+                    "2) ONE corrected Action JSON that only changes what is necessary (incremental-only; smallest delta from the failed action). If you can answer now, output the exact Finish JSON with `final answer`.\n"
                 )
+
             return ""
 
         return text + sys_hint + _phase_contract(phase)
@@ -1558,21 +1567,21 @@ class GraphAgent:
         last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
         header = (
-            f"You seem stuck.\n\n"
+            "You seem stuck.\n\n"
             f"Depth = {node.depth}\u2009Reflection attempt #{attempt}\n"
             f"Last valid Action \u2192 {last_valid}\n"
             f"Failed Action     \u2192 {failed_act}\n"
             f"Error message     \u2192 {obs}\n\n"
             "Write **two lines only**:\n"
-            "1. Summarize what you\u2019ve done so far and explain why the last action failed. "
-            "Then think about one action that would move the problem\u2011solving process forward.\n"
-            "[What you CAN do next]\n"
-            "• Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
-            "• Hop: k=1; use relations with count>0 first.\n"
-            "• NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
-            "• Do NOT repeat any past action signature.\n\n"
-            "If the information you already have is enough to answer the question, call Finish and give the answer in\n"
-            "2. ONE corrected Action JSON (change only what is necessary).\n\n"
+            "1) Reflection: \u22642 sentences—summarize what has been done, why the last action failed, and the ONE minimal fix.\n"
+            "   If the information you already have is enough to answer the question, explicitly say so and choose `Finish` next.\n"
+            "   [What you CAN do next]\n"
+            "   • Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
+            "   • Hop: k=1; prefer relations with count>0.\n"
+            "   • NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
+            "   • Do NOT repeat any past action signature.\n"
+            "   • INCREMENTAL ONLY: change the smallest possible piece (e.g., toggle `reverse`, change `rel`, pick exactly one id).\n"
+            "2) ONE corrected Action JSON (incremental-only, change only what is necessary). If you can answer now, output the exact Finish JSON with `final answer`.\n\n"
         )
 
         example_block = r"""
