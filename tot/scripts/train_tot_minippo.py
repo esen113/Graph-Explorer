@@ -342,6 +342,8 @@ def main():
 
     # v_head attach & load
     _attach_v_head_if_missing(policy)
+    # P0‑2: 强制 value head 为 FP32，数值更稳
+    policy.v_head.float()
     if args.resume:
         vhead_path = os.path.join(args.resume, "v_head.pt")
         if os.path.isfile(vhead_path):
@@ -557,16 +559,35 @@ def main():
 
         acc_bucket = 0  # for gradient accumulation across calls
 
-        for mb_idx, mb_exps in enumerate(mb_list, 1):
-            # Phase 2: token stats (no grad) — 直接复用常驻 ref
-            batch = collate_experiences(mb_exps, pad_id=pad_id, device=dev)
-            with torch.no_grad():
-                out2 = compute_old(policy=policy, ref=ref, batch=batch)
+        # P0‑1: 在任何参数更新前，预先计算所有 micro‑batch 的 old/ref/value/lens（固定 old）
+        mb_batches = [collate_experiences(mb, pad_id=pad_id, device=dev) for mb in mb_list]
+        with torch.no_grad():
+            precomp = []
+            for b in mb_batches:
+                out2 = compute_old(policy=policy, ref=ref, batch=b)  # 此时 policy 仍为“采样时”的参数
+                flat_val = out2.get("flat_value")
+                precomp.append({
+                    "flat_old":  out2["flat_old_logp"].detach(),
+                    "flat_ref":  out2["flat_ref_logp"].detach(),
+                    "values_old": (flat_val if isinstance(flat_val, torch.Tensor) else None),
+                    "lens":      out2["lens"],
+                    "kl_abs_mean": float(out2.get("kl_abs_mean", abs(out2.get("kl_mean", 0.0)))),
+                    "kl_signed":   float(out2.get("kl_mean", 0.0)),
+                })
 
-            flat_old = out2["flat_old_logp"]
-            flat_ref = out2["flat_ref_logp"]
-            lens = out2["lens"]
-            kl_mean2 = float(out2.get("kl_abs_mean", abs(out2["kl_mean"])))
+        # P1‑1: 为 approx_kl（policy vs old）做长度加权累计
+        approx_kl_sum = 0.0
+        tok_sum_ppo   = 0.0
+
+        for mb_idx, mb_exps in enumerate(mb_list, 1):
+            # Phase 2: 读取预计算缓存（固定 old，不再重算）
+            batch = mb_batches[mb_idx - 1]
+            cache = precomp[mb_idx - 1]
+
+            flat_old = cache["flat_old"]
+            flat_ref = cache["flat_ref"]
+            lens     = cache["lens"]
+            kl_mean2 = cache["kl_abs_mean"]
 
             # Phase 3: KL shaping with current kl_coef
             final_rewards = [float(e.final_reward) for e in mb_exps]
@@ -574,9 +595,11 @@ def main():
             r_t = out3["r_t"]; kl_t = out3["kl_t"]
 
             # Phase 4: GAE
-            values_old = out2.get("flat_value", None)
+            values_old = cache["values_old"]
             if values_old is None:
                 values_old = torch.zeros_like(r_t)
+            else:
+                values_old = values_old.to(r_t.device)
             adv, ret = gae(rewards=r_t.to(values_old.device), values=values_old,
                            lens=lens, gamma=args.gamma, lam=args.lam)
             # ★ 标准化（非常建议）
@@ -629,30 +652,36 @@ def main():
                 kl_signed_acc += float(kl_t.sum().item())    #   keep signed for logging
                 kl_tok += int(kl_t.numel())
 
+            # P1‑1: 累计 approx_kl（policy vs old），做长度加权
+            for st in step_logs_ppo:
+                approx_kl_sum += float(st.get("approx_kl", 0.0)) * float(st.get("sum_mask", 1.0))
+                tok_sum_ppo   += float(st.get("sum_mask", 1.0))
+
             mb_logs.append({
                 "mb_idx": mb_idx,
                 "n_exp": len(mb_exps),
                 "sum_mask": step_logs_ppo[-1]["sum_mask"],
                 "ppo": step_logs_ppo[-1],
                 "kl_mean_mb": kl_mean2,
-                "kl_signed_mb": float(out2.get("kl_mean", 0.0)),
+                "kl_signed_mb": cache["kl_signed"],
             })
             torch.cuda.empty_cache()
 
         # —— Adaptive KL after this iter ——
-        kl_mean_iter = (kl_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0      # 非负“平均距离”
+        kl_mean_iter   = (kl_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0      # 诊断：policy-ref
         kl_signed_iter = (kl_signed_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0
+        approx_kl_iter = (approx_kl_sum / max(1.0, tok_sum_ppo))               # ★ 核心：policy-old
         adapt_msg = ""
         if args.kl_adapt:
             hi = args.kl_target * 1.2
             lo = args.kl_target * 0.8
             old_coef = args.kl_coef
-            if kl_mean_iter > hi:
+            if approx_kl_iter > hi:
                 args.kl_coef = min(args.kl_coef * args.kl_up_mul, args.kl_max)
-                adapt_msg = f"↑KL ({kl_mean_iter:.4f} > {hi:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
-            elif kl_mean_iter < lo:
+                adapt_msg = f"↑approx_kl ({approx_kl_iter:.4f} > {hi:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
+            elif approx_kl_iter < lo:
                 args.kl_coef = max(args.kl_coef / max(1e-8, args.kl_down_div), args.kl_min)
-                adapt_msg = f"↓KL ({kl_mean_iter:.4f} < {lo:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
+                adapt_msg = f"↓approx_kl ({approx_kl_iter:.4f} < {lo:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
 
         # —— logging —— 
         mem = _cuda_mem_snapshot()
@@ -664,6 +693,7 @@ def main():
             "micro_batches": mb_logs,
             "kl_mean_iter": round(kl_mean_iter, 6),          # 非负
             "kl_signed_iter": round(kl_signed_iter, 6),      # 诊断用
+            "approx_kl_iter": round(approx_kl_iter, 6),
             "kl_coef": round(args.kl_coef, 6),
             "lr": cur_lr, "global_step": global_step,
             "gpu_mem": mem,
@@ -672,7 +702,7 @@ def main():
         logf.write(json.dumps(out_line, ensure_ascii=False) + "\n"); logf.flush()
 
         last = mb_logs[-1]["ppo"] if mb_logs else {}
-        print(f"[iter {it}] kl={kl_mean_iter:.6f} coef={args.kl_coef:.4g} "
+        print(f"[iter {it}] approx_kl={approx_kl_iter:.6f} (ref_kl={kl_mean_iter:.6f}) coef={args.kl_coef:.4g} "
               f"loss={last.get('loss', 0):.4f} lr={cur_lr:.2e} "
               f"mem={mem['alloc_gb']:.2f}/{mem['reserved_gb']:.2f}GB "
               f"phases={phase_counts} errs={err_counts} {adapt_msg}")
