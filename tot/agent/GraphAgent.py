@@ -748,7 +748,6 @@ class GraphAgent:
                     "\n\n[PHASE‑CONTRACT – ACTION]\n"
                     "Output exactly ONE JSON object on a single line.\n"
                     f"- Allowed names: {allowed}\n"
-                    '- Example skeleton: {"name":"Hop","args":{...}}\n'
                     "- Do NOT write any \"Thought:\" line.\n"
                     "- Use double quotes; no trailing text.\n"
                     '- If you can answer now, output exactly: {"name":"Finish","args":{"final answer":"<answer>"}}.\n'
