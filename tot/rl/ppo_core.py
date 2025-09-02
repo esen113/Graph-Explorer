@@ -189,7 +189,10 @@ def update_minibatch(
             v_pred = values + (new_v - values).clamp(-clip, clip)
         else:
             v_pred = new_v
-        loss_v = F.mse_loss(v_pred, ret)
+        # P0‑2: 在 FP32 域计算 value loss（脱离 AMP），提升数值稳定性
+        _fp32 = (torch.amp.autocast("cuda", enabled=False) if device.type == "cuda" else nullcontext())
+        with _fp32:
+            loss_v = F.mse_loss(v_pred.float(), ret.float(), reduction="mean")
 
     loss_ent = -ent_mean
     loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent
@@ -200,8 +203,30 @@ def update_minibatch(
     # ---- 可选：裁剪 & step（仅在 do_step=True 时执行）----
     train_params = [p for g in optimizer.param_groups for p in g.get("params", []) if p.grad is not None]
     if do_step:
-        grad_norm = torch.nn.utils.clip_grad_norm_(train_params, max_norm=float(grad_clip))
+        # P0‑3: 非有限梯度保护 + 裁剪；若出现 NaN/Inf，跳步并退火 LR
+        total_norm = torch.nn.utils.clip_grad_norm_(train_params, max_norm=float(grad_clip), error_if_nonfinite=False)
+        if not torch.isfinite(total_norm):
+            optimizer.zero_grad(set_to_none=True)
+            for g in optimizer.param_groups:
+                if isinstance(g.get("lr", None), float):
+                    g["lr"] *= 0.5  # 简单 backoff；也可由外层统一管理
+            return {
+                "loss": float("nan"),
+                "loss_policy": float("nan"),
+                "loss_value": float("nan"),
+                "loss_entropy": float("nan"),
+                "entropy": float(ent_mean.item()) if isinstance(ent_mean, torch.Tensor) else 0.0,
+                "approx_kl": 0.0,
+                "approx_kl_linear": 0.0,
+                "clipfrac": 0.0,
+                "ratio_mean": 1.0,
+                "grad_norm": float(total_norm if isinstance(total_norm, float) else total_norm.item()),
+                "sum_mask": float(N_mask),
+                "sum_lens": float(sum(int(x) for x in lens)),
+                "nan_skip": True,
+            }
         optimizer.step()
+        grad_norm = float(total_norm if isinstance(total_norm, float) else total_norm.item())
         # 不在此处 zero_grad：是否清零由下一次调用的 pre_zero_grad 决定
     else:
         # 累积阶段不做裁剪与 step；grad_norm 仅返回占位值，避免额外代价
