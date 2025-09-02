@@ -211,23 +211,80 @@ class RetrieverSpy:
 # ================== 辅助 ==================
 
 def _flatten_relations(relations_obj: Dict[str, Any]) -> List[List[str]]:
+    """
+    将各种『宽松』表示（dict/list/tuple，且 s/o 可为标量或序列）统一扁平化为
+    严格的字符串三元组列表：List[List[str]]，每项恰好为 [subj, pred, obj] 三个 str。
+    规则：
+      - 容忍 relations_obj 是 dict({"relations": [...]}) 或直接是 list/tuple
+      - 三元组支持 dict/list/tuple 两种写法；s/o 若为 list/tuple 做笛卡儿展开
+      - s/p/o 最终都会转为去空白后的 str；为空则跳过
+      - 遍历顺序与展开顺序稳定；不去重，不改变大小写
+    """
+    def _as_rel_list(x: Any) -> List[Any]:
+        if isinstance(x, dict):
+            return list(x.get("relations", []) or [])
+        if isinstance(x, (list, tuple)):
+            return list(x)
+        return []
+
+    def _pick_spo(tri: Any) -> Tuple[Any, Any, Any] | None:
+        # dict 形式（含别名）
+        if isinstance(tri, dict):
+            s = tri.get("s", tri.get("subj", tri.get("subject")))
+            p = tri.get("p", tri.get("r", tri.get("rel", tri.get("predicate"))))
+            o = tri.get("o", tri.get("obj", tri.get("object")))
+            return (s, p, o)
+        # list/tuple 形式
+        if isinstance(tri, (list, tuple)) and len(tri) == 3:
+            return (tri[0], tri[1], tri[2])
+        return None
+
+    def _to_list(x: Any) -> List[Any]:
+        if x is None:
+            return []
+        if isinstance(x, (list, tuple)):
+            return list(x)
+        return [x]
+
+    def _as_text(x: Any) -> str | None:
+        try:
+            s = str(x).strip()
+            return s if s else None
+        except Exception:
+            return None
+
+    rels_raw = _as_rel_list(relations_obj)
     out: List[List[str]] = []
-    if not isinstance(relations_obj, dict):
-        return out
-    rels = relations_obj.get("relations", [])
-    for rel in rels:
-        if isinstance(rel, (list, tuple)) and len(rel) == 3:
-            s, p, o = rel
-        elif isinstance(rel, dict) and {"s", "p", "o"} <= rel.keys():
-            s, p, o = rel["s"], rel["p"], rel["o"]
-        else:
+
+    for tri in rels_raw:
+        spo = _pick_spo(tri)
+        if spo is None:
+            log.debug("[_flatten_relations] skip malformed triple: %r", tri)
             continue
-        subj_list = s if isinstance(s, (list, tuple)) else [s]
-        obj_list  = o if isinstance(o, (list, tuple)) else [o]
-        for ss in subj_list:
-            for oo in obj_list:
-                if isinstance(ss, str) and isinstance(p, str) and isinstance(oo, str):
-                    out.append([ss, p, oo])
+
+        s_raw, p_raw, o_raw = spo
+
+        # 谓词：强制转 str 并去空白；空则跳过
+        p = _as_text(p_raw)
+        if p is None:
+            log.debug("[_flatten_relations] skip: empty predicate: %r", p_raw)
+            continue
+
+        # 主体/客体：允许序列，逐一展开；每个元素转 str 去空白；空则丢弃
+        s_list = [t for t in _to_list(s_raw) if _as_text(t) is not None]
+        o_list = [t for t in _to_list(o_raw) if _as_text(t) is not None]
+        if not s_list or not o_list:
+            log.debug("[_flatten_relations] skip: empty subject/object after filtering: s=%r o=%r", s_raw, o_raw)
+            continue
+
+        for s_item in s_list:
+            s = _as_text(s_item)  # type: ignore
+            for o_item in o_list:
+                o = _as_text(o_item)  # type: ignore
+                if s is None or o is None:
+                    continue
+                out.append([s, p, o])
+
     return out
 
 
