@@ -185,27 +185,39 @@ class StageManager:
             )
         except Exception:
             pass
+        # === 注入历史动作（显示成“与当时输出一模一样”的 JSON） ===
         history_actions = set()
         for s in self.stack:
             history_actions |= getattr(s, "executed_actions", set())
         if history_actions:
-            actions_list = []
-            for sig in sorted(history_actions):
+            sig2pretty = getattr(self.agent, "_sig2pretty", {}) or {}
+
+            def _fallback_pretty(sig: str):
+                # 仅当缺少原样 JSON 时，用人类可读顺序做兜底（展示层，不影响去重）
                 try:
                     name, args_json = sig.split(":", 1)
-                    try:
-                        args_obj = json.loads(args_json)
-                        args_json = json.dumps(
-                            args_obj,
-                            ensure_ascii=False,
-                            sort_keys=True,
-                            separators=(", ", ": "),
-                        )
-                    except Exception:
-                        pass
-                    actions_list.append(f'{{"name":"{name}","args":{args_json}}}')
+                    args_obj = json.loads(args_json)
                 except Exception:
-                    continue
+                    return None
+                preferred = {
+                    "Hop": ["src", "rel", "k", "reverse"],
+                    "RetrieveNode": ["keyword"],
+                    "NodeFeature": ["ids", "attr"],
+                    "Finish": ["final answer"],
+                }.get(name)
+                if preferred:
+                    ordered = {k: args_obj[k] for k in preferred if k in args_obj}
+                    for k, v in args_obj.items():
+                        if k not in ordered:
+                            ordered[k] = v
+                else:
+                    ordered = args_obj
+                return json.dumps({"name": name, "args": ordered}, ensure_ascii=False, separators=(",", ":"))
+
+            actions_list = []
+            for sig in sorted(history_actions):
+                actions_list.append(sig2pretty.get(sig) or _fallback_pretty(sig) or sig)
+
             if actions_list:
                 do_not_repeat = ("Do not repeat any of the following actions:\n- "
                                  + "\n- ".join(actions_list))

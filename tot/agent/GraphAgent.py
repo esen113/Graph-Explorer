@@ -416,6 +416,8 @@ class GraphAgent:
         # cache thought texts to detect duplicates
         self.executed_thoughts: Set[str] = set()
         self.hop_counter = 0
+        # 显示用：规范化签名 -> 模型当时输出顺序的 JSON（一模一样的键顺序/紧凑分隔）
+        self._sig2pretty: Dict[str, str] = {}
         self.finished = False
         self.answer = ""
         self.score = 0.0
@@ -1194,6 +1196,16 @@ class GraphAgent:
         action_signature = (
             f"{fn}:{json.dumps(args_local, sort_keys=True, ensure_ascii=False)}"
         )
+        # 记录“显示用”的原样 JSON（与正常输出完全一致的键顺序与紧凑分隔）
+        try:
+            pretty_action = json.dumps(
+                {"name": fn, "args": action.get("args", {})},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            self._sig2pretty[action_signature] = pretty_action
+        except Exception:
+            pass
 
         # -------- ② 重复检测（提前） --------
         if action_signature in self.executed_actions:
@@ -1933,7 +1945,7 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                     self._log("backbone", f"(snapshot error: {e})")
                 delta_inc = (
                     f"Thought: {t}\n"
-                    f"Action: {json.dumps(aobj, ensure_ascii=False)}\n"
+                    f"Action: {json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))}\n"
                     f"Observation: {ob}"
                 )
                 stage = self.stage_mgr.stack[-1]
