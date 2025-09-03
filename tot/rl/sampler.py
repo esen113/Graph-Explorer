@@ -437,6 +437,11 @@ class RewardComputer:
             # 2) 奖励整形（只罚当前步错误）
             final_r, penalty, err_code = self._apply_error_shaping(base_r, info_after)
 
+            # --- 仅用于日志展示的镜像标记 ---
+            mirror_applied = False
+            mirror_qid: Optional[int] = None
+            mirror_reward = 0.0
+
             # 3) 打包当前步 Experience（★ phase 用 phase_before）
             exp_main = pack_experience(
                 qid=item.qid,
@@ -474,6 +479,13 @@ class RewardComputer:
                         },
                     )
                     exps.append(exp_mirror)
+                    # —— 日志专用的镜像标记 —— #
+                    mirror_applied = True
+                    mirror_qid = tqid
+                    mirror_reward = float(final_r)
+                    # 兼容旧日志字段：用于 pretty/外部分析脚本的平滑过渡
+                    info_after["last_action_reward"] = float(final_r)
+                    info_after["mirrored_reward_for_last_thought"] = float(final_r)
             # reflection：不镜像
 
             # 5) 记录统计
@@ -520,8 +532,7 @@ class RewardComputer:
                     + " penalty=" + f"{float(penalty):.6f}"
                     + " final=" + f"{float(final_r):.6f}",
                     "TOKENS: prompt=" + str(prompt_tok) + " resp=" + str(resp_tok),
-                    "MIRROR: last_action_reward=" + str(info_after.get("last_action_reward", 0.0))
-                    + " mirrored_for_last_thought=" + str(info_after.get("mirrored_reward_for_last_thought", 0.0)),
+                    f"MIRROR: applied={mirror_applied} thought_qid={mirror_qid} reward={mirror_reward:.6f}",
                     "-" * 80,
                 ])
                 chat_decision = (
@@ -557,8 +568,13 @@ class RewardComputer:
                     "r_final": float(final_r),
                     "err_code": err_code,
                     "done": bool(done),
-                    "last_action_reward": float(info_after.get("last_action_reward", 0.0)),
-                    "mirrored_reward_for_last_thought": float(info_after.get("mirrored_reward_for_last_thought", 0.0)),
+                    # —— 新字段（推荐使用）——
+                    "mirror_applied": bool(mirror_applied),
+                    "mirror_qid": (int(mirror_qid) if mirror_qid is not None else None),
+                    "mirror_reward": float(mirror_reward),
+                    # —— 旧字段（向后兼容；与新字段等值）——
+                    "last_action_reward": float(info_after.get("last_action_reward", mirror_reward if mirror_applied else 0.0)),
+                    "mirrored_reward_for_last_thought": float(info_after.get("mirrored_reward_for_last_thought", mirror_reward if mirror_applied else 0.0)),
                     "pretty": pretty,
                 })
 

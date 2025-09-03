@@ -683,10 +683,12 @@ def main():
                 args.kl_coef = max(args.kl_coef / max(1e-8, args.kl_down_div), args.kl_min)
                 adapt_msg = f"↓approx_kl ({approx_kl_iter:.4f} < {lo:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
 
-        # —— logging —— 
+        # —— logging ——
         mem = _cuda_mem_snapshot()
         elapsed = round(time.time() - t0, 3)
         cur_lr = optimizer.param_groups[0]["lr"]
+        # 统计：一共产出多少条 Experience，其中有多少是镜像（thought_mirror）
+        n_mirrors = sum(1 for e in exps if getattr(e, "phase", "") == "thought_mirror")
         out_line = {
             "iter": it, "time_sec": elapsed, "since_start_sec": round(time.time() - start_ts, 3),
             "phase_counts": phase_counts, "err_counts": err_counts,
@@ -698,6 +700,8 @@ def main():
             "lr": cur_lr, "global_step": global_step,
             "gpu_mem": mem,
             "adapt": adapt_msg,
+            "n_exps": len(exps),
+            "n_mirrors": n_mirrors,
         }
         logf.write(json.dumps(out_line, ensure_ascii=False) + "\n"); logf.flush()
 
