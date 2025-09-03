@@ -463,7 +463,14 @@ class StageDetectorSteps:
 
         nxt = self.current_step()
         if nxt is None:
-            return "\n".join(plan_lines + ["", "Completed plan.", "[Plan complete]"])
+            # 所有步骤都完成：明确要求给出最终答案，并调用 Finish
+            tail = [
+                "",
+                "Completed plan.",
+                "[Plan complete]",
+                "You have completed all steps and have all necessary information. Now provide the final answer",
+            ]
+            return "\n".join(plan_lines + tail)
 
         next_idx = self.idx + 1
         kind = nxt.get("kind", "")
