@@ -737,8 +737,8 @@ class GraphAgent:
             if ph == "thought":
                 return (
                     "\n\n[PHASE‑CONTRACT – THOUGHT]\n"
-                    "Output exactly ONE line:  `Thought: <your next step>`\n"
-                    "- Plain text only (no `{` or `}`).\n"
+                    "Output exactly ONE line of Thought\n"
+                    "do not output any action or json\n"
                     "- If the information you already have is sufficient to answer the question, your next Action MUST be `Finish`.\n"
                     "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.\n"
                 )
