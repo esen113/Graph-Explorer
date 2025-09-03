@@ -398,6 +398,62 @@ class GraphAgent:
         feats = info.get("features", {}) or {}
         return feats.get("node_type", "") or ""
 
+    @staticmethod
+    def _strip_phase_contract_blocks(text: str) -> str:
+        """
+        删除模板/示例中自带的 [PHASE‑CONTRACT – ...] 提示块，
+        以便只在末尾统一追加一次。
+        结束边界：遇到下一段 Thought:/Action:/Observation:/Do not repeat/System:/或新的方括号块。
+        """
+        if not isinstance(text, str) or not text:
+            return text
+        pat = re.compile(
+            r'(?ims)^\s*\[\s*phase\s*[-‑–—]\s*contract[^\]]*\]\s*'
+            r'(?:.*?(?=^\s*(?:Thought|Action|Observation|Do\s+not\s+repeat|System:|\[|$)))'
+        )
+        return pat.sub('', text)
+
+    def _phase_contract_tail(self, phase: str) -> str:
+        """
+        单一出口：把 System 行 + 短版合同 + 长版合同（或对应阶段文案）统一集中到尾部。
+        """
+        if phase == "action":
+            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
+            parts = [
+                "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.",
+                "[PHASE‑CONTRACT – ACTION]\n"
+                "Output exactly ONE line of JSON\n"
+                "- The JSON object should be in the format of {\"name\":\"ActionName\",\"args\":{...}}.",
+                "[PHASE‑CONTRACT – ACTION]\n"
+                "Output exactly ONE JSON object on a single line.\n"
+                f"- Allowed names: {allowed}\n"
+                "- Do NOT write any \"Thought:\" line.\n"
+                "- Use double quotes; no trailing text.\n"
+                "- If you can answer now, output exactly: {\"name\":\"Finish\",\"args\":{\"final answer\":\"<answer>\"}}.\n"
+                "- Otherwise choose exactly ONE of RetrieveNode, Hop, or NodeFeature.\n"
+                "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature; do NOT modify or retract prior outputs.",
+            ]
+            return "\n\n" + "\n\n".join(parts)
+        if phase == "thought":
+            parts = [
+                "System: Respond with 'Thought: <your thought>' only.",
+                "[PHASE‑CONTRACT – THOUGHT]\n"
+                "Output exactly ONE line of Thought\n"
+                "do not output any action or json\n"
+                "- If the information you already have is sufficient to answer the question, your next Action MUST be `Finish`.\n"
+                "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.",
+            ]
+            return "\n\n" + "\n\n".join(parts)
+        if phase == "reflection":
+            parts = [
+                "[PHASE‑CONTRACT – REFLECTION]\n"
+                "Write exactly TWO lines:\n"
+                "1) Reflection: ≤2 sentences—explain why the last action failed and the ONE minimal fix. If the current context already contains the answer, say so and choose `Finish`.\n"
+                "2) ONE corrected Action JSON that only changes what is necessary (incremental-only; smallest delta from the failed action). If you can answer now, output the exact Finish JSON with `final answer`.",
+            ]
+            return "\n\n" + "\n\n".join(parts)
+        return ""
+
     # ======★ 状态初始化与重置 ★======
     def _init_state(self):
         """Initialize all mutable runtime fields."""
@@ -685,6 +741,8 @@ class GraphAgent:
             scratchpad=scratch,
         ).to_messages()
         base_text = str(msgs[-1].content) if msgs else ""
+        # 模板/示例里自带的 PHASE‑CONTRACT 先清掉，统一在末尾追加一次
+        base_text = self._strip_phase_contract_blocks(base_text)
 
         # ---------- Suggested-Path ----------
         if self.best_path_hint:
@@ -731,58 +789,13 @@ class GraphAgent:
     def _prompt(
         self, scratch: str, phase: str, st=None, *, append_sys_hint: bool = True
     ) -> str:
-        # 统一通过 StageManager.build_prompt 构造 Prompt
+        # 统一通过 StageManager.build_prompt 构造 Prompt（不注入 System）
         temp_node = SearchNode(st or {}, scratch, 0, None, backbone_log="")
         text = self.stage_mgr.build_prompt(
             phase, branch_point=temp_node, add_sys_hint=False
         )
-
-        sys_hint = ""
-        if append_sys_hint:
-            if phase == "thought":
-                sys_hint = "\n\nSystem: Respond with 'Thought: <your thought>' only."
-            elif phase == "action":
-                sys_hint = (
-                    "\n\nSystem: Output exactly ONE Action JSON on a single line. "
-                    "Do not write any 'Thought:' line."
-                )
-
-        # ---- Phase‑Contract (always append at the very end; strongest) ----
-        def _phase_contract(ph: str) -> str:
-            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
-
-            if ph == "thought":
-                return (
-                    "\n\n[PHASE‑CONTRACT – THOUGHT]\n"
-                    "Output exactly ONE line of Thought\n"
-                    "do not output any action or json\n"
-                    "- If the information you already have is sufficient to answer the question, your next Action MUST be `Finish`.\n"
-                    "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.\n"
-                )
-
-            if ph == "action":
-                return (
-                    "\n\n[PHASE‑CONTRACT – ACTION]\n"
-                    "Output exactly ONE JSON object on a single line.\n"
-                    f"- Allowed names: {allowed}\n"
-                    "- Do NOT write any \"Thought:\" line.\n"
-                    "- Use double quotes; no trailing text.\n"
-                    '- If you can answer now, output exactly: {"name":"Finish","args":{"final answer":"<answer>"}}.\n'
-                    "- Otherwise choose exactly ONE of RetrieveNode, Hop, or NodeFeature.\n"
-                    "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature; do NOT modify or retract prior outputs.\n"
-                )
-
-            if ph == "reflection":
-                return (
-                    "\n\n[PHASE‑CONTRACT – REFLECTION]\n"
-                    "Write exactly TWO lines:\n"
-                    "1) Reflection: \u22642 sentences—explain why the last action failed and the ONE minimal fix. If the current context already contains the answer, say so and choose `Finish`.\n"
-                    "2) ONE corrected Action JSON that only changes what is necessary (incremental-only; smallest delta from the failed action). If you can answer now, output the exact Finish JSON with `final answer`.\n"
-                )
-
-            return ""
-
-        return text + sys_hint + _phase_contract(phase)
+        # 只在末尾追加一个统一的尾块（System + 短版 + 长版）
+        return text + self._phase_contract_tail(phase)
 
     # ---------------- 统一获取上下文上限 ----------------
     def _max_ctx_len(self) -> int:
