@@ -1956,11 +1956,9 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
                     )
                 except Exception as e:
                     self._log("backbone", f"(snapshot error: {e})")
-                delta_inc = (
-                    f"Thought: {t}\n"
-                    f"Action: {json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))}\n"
-                    f"Observation: {ob}"
-                )
+                action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
+                delta_inc = "Thought: {}\nAction: {}\nObservation: {}".format(t, action_json, ob)
+                
                 stage = self.stage_mgr.stack[-1]
                 child = SearchNode(
                     new_st,
