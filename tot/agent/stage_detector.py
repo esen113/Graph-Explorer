@@ -151,7 +151,11 @@ class StageDetector:
         info = self.current()
         past_str = self._past_path()
         if self.idx >= len(self.segments):
-            return f"Completed path: {past_str}\n[Milestone reached]\n"
+            return (
+                f"Completed path: {past_str}\n"
+                "[Milestone reached]\n"
+                "You now have all necessary information. If you can answer, call Finish.\n"
+            )
         return build_prompt(info, past_str) + "\n"
 
     # ---------- 对接 StageManager ----------
