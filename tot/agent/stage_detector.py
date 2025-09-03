@@ -154,7 +154,7 @@ class StageDetector:
             return (
                 f"Completed path: {past_str}\n"
                 "[Milestone reached]\n"
-                "You now have all necessary information. If you can answer, call Finish.\n"
+                "You now have all necessary information. try to give final answer, call Finish.\n"
             )
         return build_prompt(info, past_str) + "\n"
 
