@@ -62,7 +62,7 @@ GRAPH_DEFINITION = {
 _GRAPH_AGENT_INSTRUCTION = escape_braces(dedent("""
 You will answer a question by reasoning **step‑by‑step**.
 At each step, follow the **Phase‑Contract** appended at the end of the prompt:
-• **THOUGHT** → output exactly one line: `Thought: ...` (plain text, no braces).
+• **THOUGHT** → output exactly one line: `Thought: ...` (plain text, no braces). Do not output any JSON or Action here.
 • **ACTION** → output exactly **one** JSON object on a single line.
 • **REFLECTION** → output exactly two lines: `Reflection: ...` (≤2 sentences) + **one** corrected Action JSON.
 
@@ -118,6 +118,8 @@ Observation format:
  Every `Hop`’s **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
  – If the requested target appears under **Features** for the node → **do NOT Hop**; call **NodeFeature**.
  – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **Hop**.
+ - If the needed Feature value is already visible in the latest Observation (e.g., `name`), 
+  do NOT call NodeFeature again for it.
 
 """))
 
