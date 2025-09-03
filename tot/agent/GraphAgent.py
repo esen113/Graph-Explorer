@@ -422,9 +422,6 @@ class GraphAgent:
             parts = [
                 "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.",
                 "[PHASE‑CONTRACT – ACTION]\n"
-                "Output exactly ONE line of JSON\n"
-                "- The JSON object should be in the format of {\"name\":\"ActionName\",\"args\":{...}}.",
-                "[PHASE‑CONTRACT – ACTION]\n"
                 "Output exactly ONE JSON object on a single line.\n"
                 f"- Allowed names: {allowed}\n"
                 "- Do NOT write any \"Thought:\" line.\n"
