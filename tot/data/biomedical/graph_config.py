@@ -121,6 +121,10 @@ REVERSE_MAP = {
     ),
 }
 
+# Configure automatic reverse edge detection
+AUTO_REVERSE_SOURCE = "reverse_map"   # 让 GraphAgent 用 REVERSE_MAP 的键全量作为候选
+AUTO_REVERSE_ENABLED = True
+
 # ---------------------- (NEW) feature-as-pseudo-node -------------------------
 # This dataset currently exposes no pseudo feature nodes, but we define the
 # structures for interface consistency.
