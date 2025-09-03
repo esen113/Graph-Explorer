@@ -200,6 +200,27 @@ class Node:
 
 
 class GraphAgent:
+    def _sanitize_thought_output(self, resp: str) -> str:
+        """Keep exactly one line: 'Thought: <...>' and drop everything else."""
+        if not isinstance(resp, str):
+            resp = str(resp)
+        # 1) 优先抓第一行以 Thought: 开头的内容
+        m = re.search(r'(?im)^\s*thought\s*:\s*(.*)$', resp)
+        if m:
+            core = m.group(1).strip()
+        else:
+            # 2) 回退：取第一行非空行，去掉可能的标签前缀
+            lines = [ln.strip() for ln in resp.splitlines() if ln.strip()]
+            core = lines[0] if lines else ""
+            core = re.sub(r'^(Action|Reflection|Observation)\s*:\s*', '', core, flags=re.I)
+            core = re.sub(r'^[Tt]hought\s*:\s*', '', core)
+        # 3) 一旦出现其它标签/换行，立即截断
+        core = re.split(r'(?:\n|Action\s*:|Reflection\s*:|Observation\s*:)', core)[0].strip()
+        # 4) 可选长度上限，避免超长
+        if len(core) > 2000:
+            core = core[:2000].rstrip()
+        return "Thought: " + (core if core else "…")
+
     def __init__(self, llm, args, prompt_tmpl):
         self.max_steps = getattr(args, "max_steps", 200)
         # few-shot & definition
@@ -435,10 +456,14 @@ class GraphAgent:
             parts = [
                 "System: Respond with 'Thought: <your thought>' only.",
                 "[PHASE‑CONTRACT – THOUGHT]\n"
-                "Output exactly ONE line of Thought\n"
-                "do not output any action or json\n"
-                "- If the information you already have is sufficient to answer the question, your next Action MUST be `Finish`.\n"
-                "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.",
+                "Output exactly ONE line that matches this regex:\n"
+                "  ^Thought: [^\\n]+$\n"
+                "Rules:\n"
+                "- ONE line only; no trailing text, no extra lines.\n"
+                "- Do NOT output `Action:`, `Reflection:`, `Observation:`, any JSON, or code fences.\n"
+                "- Planning only. If you can answer now, say you will call `Finish` next (do NOT output the Finish JSON here).\n"
+                "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.\n"
+                "\nNow write the single required line **on the same line** and stop:\nThought: ",
             ]
             return "\n\n" + "\n\n".join(parts)
         if phase == "reflection":
@@ -860,6 +885,11 @@ class GraphAgent:
         resp = self.llm.invoke(
             prompt, temperature=self.temperature, expect_json=(phase == "action")
         ).strip()
+
+        # ★ 在 thought 阶段启用“只留一行 Thought”的硬清洗
+        if phase == "thought":
+            resp = self._sanitize_thought_output(resp)
+
         if phase == "action":
             # dict ⇒ 直接返回（logging 里序列化）
             if isinstance(resp, dict):
