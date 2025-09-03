@@ -222,6 +222,7 @@ def build_argparser():
                     help="fallback penalty for any unknown error code")
     ap.add_argument("--penalty-reflection-mul", type=float, default=1.0,
                     help="multiplier when the step leads to or is in reflection phase")
+    ap.add_argument("--penalty-thought-contam", type=float, default=0.08)
 
     # --- Per-step files (one file per step) ---
     ap.add_argument("--log-steps", action="store_true",
@@ -425,7 +426,8 @@ def main():
                               penalty_dup_thought=args.penalty_dup_thought,
                               penalty_tool=args.penalty_tool,
                               penalty_default=args.penalty_default,
-                              penalty_reflection_mul=args.penalty_reflection_mul)
+                              penalty_reflection_mul=args.penalty_reflection_mul,
+                              penalty_thought_contam=args.penalty_thought_contam)
 
     # logging (train progress)
     logf = _open_jsonl(args.log_file)
@@ -501,6 +503,7 @@ def main():
                     },
                     "prompt_tokens": rec.get("prompt_tokens"),
                     "response_text": rec.get("response_text", ""),
+                    "response_text_raw": rec.get("response_text_raw", ""),
                     "response_tokens": rec.get("response_tokens"),
                     "next_state_full": rec.get("next_state_full", ""),
                     "reward": {
@@ -512,28 +515,35 @@ def main():
                     "done": rec.get("done", False),
                     "last_action_reward": rec.get("last_action_reward", 0.0),
                     "mirrored_reward_for_last_thought": rec.get("mirrored_reward_for_last_thought", 0.0),
+                    "mirror_applied": rec.get("mirror_applied"),
+                    "mirror_qid": rec.get("mirror_qid"),
+                    "mirror_reward": rec.get("mirror_reward"),
+                    "thought_sanitized": rec.get("thought_sanitized"),
+                    "thought_sanitized_raw_len": rec.get("thought_sanitized_raw_len"),
+                    "thought_sanitized_kept_len": rec.get("thought_sanitized_kept_len"),
                     "pretty": rec.get("pretty", ""),
                 }
                 base = os.path.join(iter_dir, f"step_{idx:04d}")
                 with open(base + ".json", "w", encoding="utf-8") as jf:
                     json.dump(rec_out, jf, ensure_ascii=False, indent=2)
-                hdr = (f"[iter {it} | step {idx}] "
-                       f"phase={rec_out['phase_before']}→{rec_out['phase_after']} "
-                       f"stage={rec_out['stage_before']}→{rec_out['stage_after']} "
-                       f"err={rec_out['err_code']} done={rec_out['done']}")
-                pretty_txt = "\n".join([
-                    hdr,
-                    "STATE:",
-                    rec_out["prompt_full"] or "",
-                    "OUTPUT:",
-                    rec_out["response_text"] or "",
-                    f"REWARD: raw={rec_out['reward']['raw']:.6f} "
-                    f"penalty={rec_out['reward']['penalty']:.6f} "
-                    f"final={rec_out['reward']['final']:.6f}",
-                    f"TOKENS: prompt={rec_out['prompt_tokens']} resp={rec_out['response_tokens']}",
-                    ("NEXT_STATE: " + (rec_out["next_state_full"] or "")),
-                    "-" * 80,
-                ])
+                # 直接使用 sampler 生成的 pretty（包含 MIRROR/THOUGHT_SANITIZE 等行）
+                pretty_txt = rec_out["pretty"] or ""
+                if not pretty_txt:
+                    # 旧版本兜底：构造一个简化版
+                    hdr = (f"[iter {it} | step {idx}] "
+                           f"phase={rec_out['phase_before']}→{rec_out['phase_after']} "
+                           f"stage={rec_out['stage_before']}→{rec_out['stage_after']} "
+                           f"err={rec_out['err_code']} done={rec_out['done']}")
+                    pretty_txt = "\n".join([
+                        hdr, "STATE:", rec_out["prompt_full"] or "", "OUTPUT:",
+                        rec_out["response_text"] or "",
+                        f"REWARD: raw={rec_out['reward']['raw']:.6f} "
+                        f"penalty={rec_out['reward']['penalty']:.6f} "
+                        f"final={rec_out['reward']['final']:.6f}",
+                        f"TOKENS: prompt={rec_out['prompt_tokens']} resp={rec_out['response_tokens']}",
+                        ("NEXT_STATE: " + (rec_out["next_state_full"] or "")),
+                        "-" * 80,
+                    ])
                 with open(base + ".txt", "w", encoding="utf-8") as tf:
                     tf.write(pretty_txt + ("\n" if not pretty_txt.endswith("\n") else ""))
                 if args.log_steps_stdout:
@@ -709,7 +719,7 @@ def main():
         print(f"[iter {it}] approx_kl={approx_kl_iter:.6f} (ref_kl={kl_mean_iter:.6f}) coef={args.kl_coef:.4g} "
               f"loss={last.get('loss', 0):.4f} lr={cur_lr:.2e} "
               f"mem={mem['alloc_gb']:.2f}/{mem['reserved_gb']:.2f}GB "
-              f"phases={phase_counts} errs={err_counts} {adapt_msg}")
+              f"phases={phase_counts} errs={err_counts} mirrors={n_mirrors} {adapt_msg}")
 
         # periodic checkpoint
         if (it % args.save_every) == 0:

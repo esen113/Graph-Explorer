@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 
 from dataclasses import dataclass
+import re
 from typing import List, Tuple, Optional, Dict, Any
 
 import torch
@@ -305,6 +306,45 @@ def _one_line(s: str) -> str:
         return str(s)
 
 
+# ---------- Thought sanitizer (RewardComputer‑local) ----------
+_THOUGHT_START_RE = re.compile(r'(?im)^\s*thought\s*[:：]\s*(.*)$')
+_THOUGHT_CUT_RE   = re.compile(
+    r'(?:\n'
+    r'|Action\s*[:：]'
+    r'|Reflection\s*[:：]'
+    r'|Observation\s*[:：]'
+    r'|System\s*[:：]'
+    r'|Finish\s*[:：]?'
+    r'|```)',
+    re.I,
+)
+
+def _sanitize_thought_only(text: str):
+    """
+    只保留“一行 Thought”，裁掉任何其它标签/JSON/围栏。
+    返回 (sanitized_text, applied, raw_len, kept_len)
+    """
+    raw = "" if text is None else str(text)
+    body = raw.strip()
+    kept = ""
+    m = _THOUGHT_START_RE.search(body)
+    if m:
+        kept = m.group(1).strip()
+    else:
+        for ln in body.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            ln = re.sub(r'^(Thought|Action|Reflection|Observation)\s*[:：]\s*', '', ln, flags=re.I)
+            kept = ln.strip()
+            break
+    kept = _THOUGHT_CUT_RE.split(kept)[0].strip()
+    if len(kept) > 2000:
+        kept = kept[:2000].rstrip()
+    out = "Thought: " + (kept if kept else "…")
+    return out, (out != raw), len(raw), len(out)
+
+
 class RewardComputer:
     """
     奖励计算与推进（Phase 1）：
@@ -324,6 +364,7 @@ class RewardComputer:
         penalty_tool: float = 0.1,
         penalty_default: float = 0.1,
         penalty_reflection_mul: float = 0.1,
+        penalty_thought_contam: float = 0.08,
     ):
         self.cursor = cursor
         # 覆盖常见错误；没列到的一律用 penalty_default
@@ -359,6 +400,9 @@ class RewardComputer:
             # 兜底型（你新增）
             "all_src_failed": 0.04,
         }
+        self.penalty_map.update({
+            "thought_contamination": float(penalty_thought_contam),
+        })
         # 记录单个 episode 内的 step 序号，便于 pretty 的 "t="
         self._t_counter = 0
 
@@ -431,8 +475,20 @@ class RewardComputer:
             prompt_text_raw = tok.decode(item.prompt_ids, skip_special_tokens=False)
             pre_chat_step = _looks_pre_templated_chat(prompt_text_raw)
 
-            # 1) 推进环境
-            next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text)
+            # 1) 推进环境（★ Thought 先强清洗，阻断“顺手生成的 Action/JSON”）
+            resp_text_raw = resp_text
+            thought_sanitized = False
+            kept_len = raw_len = 0
+            if phase_before == "thought":
+                resp_text_clean, thought_sanitized, raw_len, kept_len = _sanitize_thought_only(resp_text)
+            else:
+                resp_text_clean = resp_text
+            next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text_clean)
+
+            # ★ 在调用 _apply_error_shaping 之前注入一个“软错误”
+            if phase_before == "thought" and thought_sanitized and kept_len < raw_len:
+                info_after = dict(info_after)
+                info_after.setdefault("last_err_code", "thought_contamination")
 
             # 2) 奖励整形（只罚当前步错误）
             final_r, penalty, err_code = self._apply_error_shaping(base_r, info_after)
@@ -526,7 +582,9 @@ class RewardComputer:
                     prompt_text_full,
                     "CHAT: mode=%s backend=%s used=%s" % (str(self.cursor.chat_mode), chat_backend, str(bool(used_chat))),
                     "ACTION_KIND: " + _one_line(phase_before or ""),
-                    "ACTION: " + _one_line(resp_text or ""),
+                    "ACTION: " + _one_line(resp_text_clean or ""),
+                    *( ["THOUGHT_SANITIZE: applied=True raw_len=%d kept_len=%d" % (raw_len, kept_len)]
+                       if (phase_before == "thought" and thought_sanitized) else [] ),
                     "NEXT_STATE: " + _one_line(next_obs or ""),
                     "REWARD: raw=" + f"{float(base_r):.6f}"
                     + " penalty=" + f"{float(penalty):.6f}"
@@ -560,7 +618,8 @@ class RewardComputer:
                     "chat_pre_templated": bool(pre_chat_step),
                     "chat_decision": chat_decision,
                     "prompt_decoded_raw": prompt_text_raw,
-                    "response_text": (resp_text or "").strip(),
+                    "response_text": (resp_text_clean or "").strip(),
+                    "response_text_raw": (resp_text_raw or "").strip(),
                     "response_tokens": resp_tok,
                     "next_state_full": next_obs or "",
                     "r_raw": float(base_r),
@@ -572,6 +631,9 @@ class RewardComputer:
                     "mirror_applied": bool(mirror_applied),
                     "mirror_qid": (int(mirror_qid) if mirror_qid is not None else None),
                     "mirror_reward": float(mirror_reward),
+                    "thought_sanitized": bool(thought_sanitized) if phase_before == "thought" else False,
+                    "thought_sanitized_raw_len": (int(raw_len) if phase_before == "thought" else None),
+                    "thought_sanitized_kept_len": (int(kept_len) if phase_before == "thought" else None),
                     # —— 旧字段（向后兼容；与新字段等值）——
                     "last_action_reward": float(info_after.get("last_action_reward", mirror_reward if mirror_applied else 0.0)),
                     "mirrored_reward_for_last_thought": float(info_after.get("mirrored_reward_for_last_thought", mirror_reward if mirror_applied else 0.0)),
