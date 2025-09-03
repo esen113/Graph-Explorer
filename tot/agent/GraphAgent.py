@@ -359,10 +359,25 @@ class GraphAgent:
         #  (如有其它方式存储罕见关系，可在此补充遍历 self.graph)
         # -----------------------------------------------------------------
 
-        SYMM_REL_HINTS = {"also_viewed_item", "co_viewed", "co_cited"}  # 视数据集调整
-        self.undirected_relations: Set[str] = {r for r in self.allowed_relations if r in SYMM_REL_HINTS}
-        # 开关：是否启用自动反跳
-        self.auto_reverse_enabled = True
+        # === per‑dataset 无向关系（支持从 reverse_map 自动派生） ===
+        dataset_symm = set()
+        try:
+            src_mode = getattr(cfg, "AUTO_REVERSE_SOURCE", "config")  # "config" | "reverse_map"
+            cfg_symm = getattr(cfg, "UNDIRECTED_RELATIONS", set())
+            if src_mode == "reverse_map" or cfg_symm == "__ALL_FROM_REVERSE_MAP__":
+                dataset_symm = set(getattr(cfg, "REVERSE_MAP", {}).keys())
+            else:
+                dataset_symm = set(cfg_symm or getattr(cfg, "SYMM_REL_HINTS", set()))
+        except Exception:
+            dataset_symm = set()
+
+        # 仅保留 schema/图里实际存在的关系名，避免拼写错误引发静默失效
+        self.undirected_relations: Set[str] = {r for r in dataset_symm if r in self.allowed_relations}
+
+        # 开关：是否启用自动反跳（也允许在 graph_config 里覆盖）
+        self.auto_reverse_enabled = bool(getattr(cfg, "AUTO_REVERSE_ENABLED", True))
+        if dataset_symm and not self.undirected_relations:
+            self._log("boot", f"UNDIRECTED_RELATIONS configured but none recognized: {sorted(dataset_symm)[:8]}")
 
     def set_retriever(self, retriever):
         """供 run.py 在构造后注入只读索引检索器"""
