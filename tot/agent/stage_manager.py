@@ -193,6 +193,16 @@ class StageManager:
             for sig in sorted(history_actions):
                 try:
                     name, args_json = sig.split(":", 1)
+                    try:
+                        args_obj = json.loads(args_json)
+                        args_json = json.dumps(
+                            args_obj,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(", ", ": "),
+                        )
+                    except Exception:
+                        pass
                     actions_list.append(f'{{"name":"{name}","args":{args_json}}}')
                 except Exception:
                     continue
@@ -230,7 +240,10 @@ class StageManager:
                     text += (f"\n\n{tip}\nStart next Thought like: Thought: I should {hop_hint} …")
         if add_sys_hint:
             if phase == "thought":
-                text += "\n\nSystem: Respond with 'Thought: <your thought>' only."
+                text += (
+                    "\n\nSystem: Respond with 'Thought: <your thought>' only.\n"
+                    "Do not output any Action or JSON here."
+                )
             elif phase == "action":
                 text += ("\n\nSystem: If the previous Thought already output a valid Action JSON, "
                          "copy **exactly** that JSON here. Otherwise output ONE Action JSON.")
