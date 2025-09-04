@@ -242,6 +242,12 @@ class GraphAgent:
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None
 
+        # --- 新增：模板清理与尾巴占位符控制 ---
+        # strip_deprecated_phase_blocks 为灰度/回滚开关，用于临时清理旧模板中的
+        # [PHASE‑CONTRACT – ...] 块；默认开启，可通过修改该属性或环境变量控制。
+        self.strip_deprecated_phase_blocks = True
+        self.phase_tail_placeholder = "{{PHASE_TAIL}}"
+
         # 加载图
         with open(os.path.join(args.path, "graph.json"), encoding="utf-8") as f:
             self.graph = json.load(f)
@@ -468,64 +474,50 @@ class GraphAgent:
         no_cur = (not cur) or (isinstance(cur, dict) and "idx" not in cur)
         return bool(no_cur and msg_flag)
 
-    def _phase_contract_tail(self, phase: str) -> str:
-        """
-        单一出口：把 System 行 + 短版合同 + 长版合同（或对应阶段文案）统一集中到尾部。
-        """
+    def _compose_phase_tail(self, phase: str) -> str:
+        """Return the unified tail block for a given phase."""
+        plan_done = self._plan_is_complete()
+
         if phase == "action":
-            if self._plan_is_complete():
-                # ★ 计划已完成 ⇒ 只允许 Finish；避免与上文冲突，直接给“Finish-only”合同
-                parts = [
-                    "System: PLAN COMPLETE — output exactly ONE Finish JSON now.",
-                    "No other actions. No 'Thought:' line. No extra text.",
-                ]
-                return "\n\n" + "\n\n".join(parts)
-            else:
-                allowed = "RetrieveNode | Hop | NodeFeature | Finish"
-                parts = [
-                    "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.",
-                    "[PHASE‑CONTRACT – ACTION]\n"
-                    "Output exactly ONE JSON object on a single line.\n"
-                    f"- Allowed names: {allowed}\n"
-                    "- Do NOT write any \"Thought:\" line.\n"
-                    "- Use double quotes; no trailing text.\n"
-                    "- Otherwise choose exactly ONE of RetrieveNode, Hop, or NodeFeature.\n"
-                    "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature; do NOT modify or retract prior outputs.",
-                ]
-                return "\n\n" + "\n\n".join(parts)
+            if plan_done:
+                return (
+                    "System: PLAN COMPLETE — output exactly ONE Finish JSON now.\n"
+                    "No other actions. No 'Thought:' line. No extra text."
+                )
+            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
+            return (
+                "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.\n"
+                "[CONTRACT–ACTION]\n"
+                "Output exactly ONE JSON object on a single line.\n"
+                f"- Allowed names: {allowed}\n"
+                "- Use double quotes; no trailing text.\n"
+                "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature."
+            )
 
         if phase == "thought":
-            parts = [
-                "System: Respond with 'Thought: <your thought>' only.",
-                "[PHASE‑CONTRACT – THOUGHT]\n"
-                "Output exactly ONE line that matches this regex:\n"
-                "  ^Thought: [^\\n]+$\n"
-                "Rules:\n"
-                "- ONE line only; no trailing text, no extra lines.\n"
-                "- Do NOT output `Action:`, `Reflection:`, `Observation:`, any JSON, or code fences.\n"
-                "- Planning only. If you can answer now, say you will call `Finish` next (do NOT output the Finish JSON here).\n"
-                "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.\n"
-                "\nNow write the single required line **on the same line** and stop:\nThought: ",
-            ]
-            tail = "\n\n" + "\n\n".join(parts)
-            if self._plan_is_complete():
-                # ★ 计划已完成 ⇒ 在尾部再加一锤定音
-                tail += (
+            base = (
+                "System: Respond with 'Thought: <your thought>' only.\n"
+                "[CONTRACT–THOUGHT]\n"
+                "Output exactly ONE line matching: ^Thought: [^\\n]+$\n"
+                "- ONE line only; no JSON/Action/Reflection/Observation or code fences.\n"
+                "- Planning only. If you can answer now, say you will call `Finish` next (do NOT output JSON here).\n"
+                "- INCREMENTAL ONLY: smallest next step; do NOT restate or retract earlier content.\n"
+                "\nThought: "
+            )
+            if plan_done:
+                base += (
                     "\n\n[FINALIZATION]\n"
-                    "Plan completed — your single Thought must state you will call `Finish` now "
-                    "(do NOT include the JSON here)."
+                    "Plan completed — your single Thought must state you will call `Finish` next."
                 )
-            return tail
+            return base
 
         if phase == "reflection":
-            parts = [
-                "[PHASE‑CONTRACT – REFLECTION]\n"
+            return (
+                "[CONTRACT–REFLECTION]\n"
                 "Write exactly TWO lines:\n"
-                "1) Reflection: ≤2 sentences—explain why the last action failed and the ONE minimal fix. If the current context already contains the answer, say so and choose `Finish`.\n"
-                "2) ONE corrected Action JSON that only changes what is necessary (incremental-only; smallest delta from the failed action). If you can answer now, output the exact Finish JSON with `final answer`.",
-            ]
-            # 可选：也可在计划完成时追加一个 Finish-only 提示，但通常进入 reflection 的概率小
-            return "\n\n" + "\n\n".join(parts)
+                "1) Reflection: ≤2 sentences — why the last action failed + ONE minimal fix (or say 'Finish' if answer is already known).\n"
+                "2) ONE corrected Action JSON (smallest delta). If you can answer now, output the exact Finish JSON."
+            )
 
         return ""
 
@@ -816,8 +808,6 @@ class GraphAgent:
             scratchpad=scratch,
         ).to_messages()
         base_text = str(msgs[-1].content) if msgs else ""
-        # 模板/示例里自带的 PHASE‑CONTRACT 先清掉，统一在末尾追加一次
-        base_text = self._strip_phase_contract_blocks(base_text)
 
         # ---------- Suggested-Path ----------
         if self.best_path_hint:
@@ -864,13 +854,23 @@ class GraphAgent:
     def _prompt(
         self, scratch: str, phase: str, st=None, *, append_sys_hint: bool = True
     ) -> str:
-        # 统一通过 StageManager.build_prompt 构造 Prompt（不注入 System）
+        # 由 StageManager 产出主体，不注入 System 行
         temp_node = SearchNode(st or {}, scratch, 0, None, backbone_log="")
-        text = self.stage_mgr.build_prompt(
-            phase, branch_point=temp_node, add_sys_hint=False
-        )
-        # 只在末尾追加一个统一的尾块（System + 短版 + 长版）
-        return text + self._phase_contract_tail(phase)
+        text = self.stage_mgr.build_prompt(phase, branch_point=temp_node)
+
+        # 过渡期：清理模板里残留的旧 [PHASE-CONTRACT] 块
+        if getattr(self, "strip_deprecated_phase_blocks", True):
+            text = self._strip_phase_contract_blocks(text)
+
+        # 阶段尾巴：若存在占位符则替换，否则直接附加在末尾
+        tail = self._compose_phase_tail(phase)
+        ph = getattr(self, "phase_tail_placeholder", "{{PHASE_TAIL}}")
+        if ph in text:
+            text = text.replace(ph, tail)
+        elif tail:
+            text = text.rstrip() + "\n\n" + tail
+
+        return text
 
     # ---------------- 统一获取上下文上限 ----------------
     def _max_ctx_len(self) -> int:

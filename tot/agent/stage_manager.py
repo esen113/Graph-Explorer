@@ -150,8 +150,6 @@ class StageManager:
         self,
         phase: str,
         branch_point: Optional['SearchNode'] = None,
-        *,
-        add_sys_hint: bool = True,
     ) -> str:
         from .GraphAgent import _TIPS_EN
         if branch_point is not None:
@@ -250,15 +248,6 @@ class StageManager:
                         if rel:
                             hop_hint += f" via {rel}"
                     text += (f"\n\n{tip}\nStart next Thought like: Thought: I should {hop_hint} …")
-        if add_sys_hint:
-            if phase == "thought":
-                text += (
-                    "\n\nSystem: Respond with 'Thought: <your thought>' only.\n"
-                    "Do not output any Action or JSON here."
-                )
-            elif phase == "action":
-                text += ("\n\nSystem: If the previous Thought already output a valid Action JSON, "
-                         "copy **exactly** that JSON here. Otherwise output ONE Action JSON.")
         return text
 
     # ---------- 生命周期 ----------
