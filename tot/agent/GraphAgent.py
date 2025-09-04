@@ -200,6 +200,7 @@ class Node:
 
 
 class GraphAgent:
+    enforce_finish_only: bool = False
     def _sanitize_thought_output(self, resp: str) -> str:
         """Keep exactly one line: 'Thought: <...>' and drop everything else."""
         if not isinstance(resp, str):
@@ -247,6 +248,7 @@ class GraphAgent:
         # [PHASE‑CONTRACT – ...] 块；默认开启，可通过修改该属性或环境变量控制。
         self.strip_deprecated_phase_blocks = True
         self.phase_tail_placeholder = "{{PHASE_TAIL}}"
+        self.enforce_finish_only = bool(int(os.getenv("TOT_ENFORCE_FINISH_ONLY", "0")))
 
         # 加载图
         with open(os.path.join(args.path, "graph.json"), encoding="utf-8") as f:
@@ -444,8 +446,13 @@ class GraphAgent:
         det = getattr(self, "detector", None)
         if not det or not getattr(det, "enabled", False):
             return False
+        try:
+            if hasattr(det, "current_step") and callable(det.current_step):
+                if det.current_step() is None:
+                    return True
+        except Exception:
+            pass
 
-        # ① 优先用明确的布尔接口（若存在）
         for attr in ("is_complete", "is_done", "done", "finished"):
             flag = getattr(det, attr, None)
             try:
@@ -455,7 +462,6 @@ class GraphAgent:
             if isinstance(val, bool) and val:
                 return True
 
-        # ② 回退：无 current() 且 hint() 明确说“已完成/请给最终答案”
         try:
             cur = det.current()
         except Exception:
@@ -471,8 +477,9 @@ class GraphAgent:
             "provide the final answer",
             "you have completed all steps",
         ))
+        no_next = isinstance(cur, dict) and not cur.get("nxt")
         no_cur = (not cur) or (isinstance(cur, dict) and "idx" not in cur)
-        return bool(no_cur and msg_flag)
+        return bool((no_next or no_cur) and msg_flag)
 
     def _compose_phase_tail(self, phase: str) -> str:
         """Return the unified tail block for a given phase."""
@@ -858,17 +865,26 @@ class GraphAgent:
         temp_node = SearchNode(st or {}, scratch, 0, None, backbone_log="")
         text = self.stage_mgr.build_prompt(phase, branch_point=temp_node)
 
-        # 过渡期：清理模板里残留的旧 [PHASE-CONTRACT] 块
         if getattr(self, "strip_deprecated_phase_blocks", True):
             text = self._strip_phase_contract_blocks(text)
 
-        # 阶段尾巴：若存在占位符则替换，否则直接附加在末尾
+        original_text = text
+
         tail = self._compose_phase_tail(phase)
         ph = getattr(self, "phase_tail_placeholder", "{{PHASE_TAIL}}")
         if ph in text:
             text = text.replace(ph, tail)
         elif tail:
             text = text.rstrip() + "\n\n" + tail
+
+        try:
+            self._log(
+                "prompt",
+                f"phase_tail injected: phase={phase} done={self._plan_is_complete()} "
+                f"ph_found={ph in original_text} tail_len={len(tail)}",
+            )
+        except Exception:
+            pass
 
         return text
 
@@ -1259,6 +1275,11 @@ class GraphAgent:
                 "action",
                 f"step={getattr(self, '_step_no', 0)+1} <EMPTY_NAME> ERROR parse",
             )
+            return (obs_text, False, None, 0, False, [])
+        if self.enforce_finish_only and self._plan_is_complete() and fn != "Finish":
+            st["last_err_code"] = "plan_complete_finish_only"
+            obs_text = "PLAN COMPLETE — only `Finish` is allowed now. Output exactly ONE Finish JSON."
+            self._log("action", "blocked non-Finish action after plan completion")
             return (obs_text, False, None, 0, False, [])
         # ------- 执行前，给步号 --------
         if not hasattr(self, "_step_no"):

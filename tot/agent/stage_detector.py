@@ -499,6 +499,12 @@ class StageDetectorSteps:
             j += 1
         return None
 
+    def is_complete(self) -> bool:
+        try:
+            return self.current_step() is None
+        except Exception:
+            return False
+
     def _is_step_done(self, step: Dict[str, Any], state: dict) -> bool:
         kind = step.get("kind")
         produces = step.get("produces")
