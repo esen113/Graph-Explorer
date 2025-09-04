@@ -434,24 +434,68 @@ class GraphAgent:
         )
         return pat.sub('', text)
 
+    def _plan_is_complete(self) -> bool:
+        det = getattr(self, "detector", None)
+        if not det or not getattr(det, "enabled", False):
+            return False
+
+        # ① 优先用明确的布尔接口（若存在）
+        for attr in ("is_complete", "is_done", "done", "finished"):
+            flag = getattr(det, attr, None)
+            try:
+                val = flag() if callable(flag) else flag
+            except Exception:
+                val = None
+            if isinstance(val, bool) and val:
+                return True
+
+        # ② 回退：无 current() 且 hint() 明确说“已完成/请给最终答案”
+        try:
+            cur = det.current()
+        except Exception:
+            cur = None
+        try:
+            hint = (det.hint() or "").lower()
+        except Exception:
+            hint = ""
+
+        msg_flag = any(s in hint for s in (
+            "plan complete",
+            "completed all steps",
+            "provide the final answer",
+            "you have completed all steps",
+        ))
+        no_cur = (not cur) or (isinstance(cur, dict) and "idx" not in cur)
+        return bool(no_cur and msg_flag)
+
     def _phase_contract_tail(self, phase: str) -> str:
         """
         单一出口：把 System 行 + 短版合同 + 长版合同（或对应阶段文案）统一集中到尾部。
         """
         if phase == "action":
-            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
-            parts = [
-                "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.",
-                "[PHASE‑CONTRACT – ACTION]\n"
-                "Output exactly ONE JSON object on a single line.\n"
-                f"- Allowed names: {allowed}\n"
-                "- Do NOT write any \"Thought:\" line.\n"
-                "- Use double quotes; no trailing text.\n"
-                "- If you can answer now, output exactly: {\"name\":\"Finish\",\"args\":{\"final answer\":\"<answer>\"}}.\n"
-                "- Otherwise choose exactly ONE of RetrieveNode, Hop, or NodeFeature.\n"
-                "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature; do NOT modify or retract prior outputs.",
-            ]
-            return "\n\n" + "\n\n".join(parts)
+            if self._plan_is_complete():
+                # ★ 计划已完成 ⇒ 只允许 Finish；避免与上文冲突，直接给“Finish-only”合同
+                parts = [
+                    "System: PLAN COMPLETE — output exactly ONE Finish JSON now.",
+                    'Format (one line): {"name":"Finish","args":{"final answer":"<answer>"}}',
+                    "No other actions. No 'Thought:' line. No extra text.",
+                ]
+                return "\n\n" + "\n\n".join(parts)
+            else:
+                allowed = "RetrieveNode | Hop | NodeFeature | Finish"
+                parts = [
+                    "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.",
+                    "[PHASE‑CONTRACT – ACTION]\n"
+                    "Output exactly ONE JSON object on a single line.\n"
+                    f"- Allowed names: {allowed}\n"
+                    "- Do NOT write any \"Thought:\" line.\n"
+                    "- Use double quotes; no trailing text.\n"
+                    "- If you can answer now, output exactly: {\"name\":\"Finish\",\"args\":{\"final answer\":\"<answer>\"}}.\n"
+                    "- Otherwise choose exactly ONE of RetrieveNode, Hop, or NodeFeature.\n"
+                    "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature; do NOT modify or retract prior outputs.",
+                ]
+                return "\n\n" + "\n\n".join(parts)
+
         if phase == "thought":
             parts = [
                 "System: Respond with 'Thought: <your thought>' only.",
@@ -465,7 +509,16 @@ class GraphAgent:
                 "- INCREMENTAL ONLY: plan the smallest next step; do NOT restate, rewrite, or delete earlier content.\n"
                 "\nNow write the single required line **on the same line** and stop:\nThought: ",
             ]
-            return "\n\n" + "\n\n".join(parts)
+            tail = "\n\n" + "\n\n".join(parts)
+            if self._plan_is_complete():
+                # ★ 计划已完成 ⇒ 在尾部再加一锤定音
+                tail += (
+                    "\n\n[FINALIZATION]\n"
+                    "Plan completed — your single Thought must state you will call `Finish` now "
+                    "(do NOT include the JSON here)."
+                )
+            return tail
+
         if phase == "reflection":
             parts = [
                 "[PHASE‑CONTRACT – REFLECTION]\n"
@@ -473,7 +526,9 @@ class GraphAgent:
                 "1) Reflection: ≤2 sentences—explain why the last action failed and the ONE minimal fix. If the current context already contains the answer, say so and choose `Finish`.\n"
                 "2) ONE corrected Action JSON that only changes what is necessary (incremental-only; smallest delta from the failed action). If you can answer now, output the exact Finish JSON with `final answer`.",
             ]
+            # 可选：也可在计划完成时追加一个 Finish-only 提示，但通常进入 reflection 的概率小
             return "\n\n" + "\n\n".join(parts)
+
         return ""
 
     # ======★ 状态初始化与重置 ★======
