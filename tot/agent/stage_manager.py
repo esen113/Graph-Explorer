@@ -248,6 +248,9 @@ class StageManager:
                         if rel:
                             hop_hint += f" via {rel}"
                     text += (f"\n\n{tip}\nStart next Thought like: Thought: I should {hop_hint} …")
+        ph = getattr(self.agent, "phase_tail_placeholder", "{{PHASE_TAIL}}")
+        if ph not in text:
+            text = text.rstrip() + "\n\n" + ph
         return text
 
     # ---------- 生命周期 ----------
