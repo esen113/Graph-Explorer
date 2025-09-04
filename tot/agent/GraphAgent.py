@@ -477,7 +477,6 @@ class GraphAgent:
                 # ★ 计划已完成 ⇒ 只允许 Finish；避免与上文冲突，直接给“Finish-only”合同
                 parts = [
                     "System: PLAN COMPLETE — output exactly ONE Finish JSON now.",
-                    'Format (one line): {"name":"Finish","args":{"final answer":"<answer>"}}',
                     "No other actions. No 'Thought:' line. No extra text.",
                 ]
                 return "\n\n" + "\n\n".join(parts)
@@ -490,7 +489,6 @@ class GraphAgent:
                     f"- Allowed names: {allowed}\n"
                     "- Do NOT write any \"Thought:\" line.\n"
                     "- Use double quotes; no trailing text.\n"
-                    "- If you can answer now, output exactly: {\"name\":\"Finish\",\"args\":{\"final answer\":\"<answer>\"}}.\n"
                     "- Otherwise choose exactly ONE of RetrieveNode, Hop, or NodeFeature.\n"
                     "- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature; do NOT modify or retract prior outputs.",
                 ]
