@@ -187,6 +187,12 @@ def build_argparser():
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--gamma", type=float, default=1.0)
     ap.add_argument("--lam", type=float, default=0.95)
+    ap.add_argument("--adv-tau", type=float,
+                    default=float(os.getenv("ADV_TAU", "0.3")),
+                    help="shrink-to-mean coef (recommend 0.2~0.5)")
+    ap.add_argument("--adv-mean-cap", type=float,
+                    default=float(os.getenv("ADV_MEAN_CAP", "0.2")),
+                    help="cap for residual mean shift (recommend 0.1~0.3)")
 
     # Train schedule
     ap.add_argument("--iters", type=int, default=50)
@@ -658,8 +664,16 @@ def main():
                 values_old = values_old.to(r_t.device)
             adv, ret = gae(rewards=r_t.to(values_old.device), values=values_old,
                            lens=lens, gamma=args.gamma, lam=args.lam)
-            # ★ 标准化（非常建议）
-            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+            # ★ Advantage normalization：收缩去均值 + 归一化（更稳）
+            with torch.no_grad():
+                mu  = adv.mean()
+                std = adv.std(unbiased=False).clamp_min(1e-8)
+            adv = (adv - args.adv_tau * mu) / std
+            # 可选：限制剩余整体偏移，防止整批单边推进过猛
+            with torch.no_grad():
+                m = adv.mean()
+                delta = m.clamp(min=-args.adv_mean_cap, max=args.adv_mean_cap)
+            adv = adv - delta
 
             # Phase 5: PPO update (epochs)
             step_logs_ppo = []
