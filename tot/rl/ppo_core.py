@@ -19,6 +19,7 @@ Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip），显存友好版�
 from __future__ import annotations
 from typing import Dict, List, Optional
 from contextlib import nullcontext
+import math
 
 import torch
 import torch.nn.functional as F
@@ -200,16 +201,49 @@ def update_minibatch(
     # ---- 反传 ----
     loss.backward()
 
+    # ---- （新增）按 param_group 统计梯度，发生在 clip/step 之前 ----
+    grad_groups = None
+    if do_step:
+        grad_groups = []
+        for g in optimizer.param_groups:
+            n_tensors = 0
+            n_elems = 0
+            sum_abs = 0.0
+            l2_sum = 0.0
+            finite = True
+            for p in g.get("params", []):
+                if p.grad is None:
+                    continue
+                gp = p.grad.detach()
+                n_tensors += 1
+                n_elems += gp.numel()
+                sum_abs += gp.abs().sum().item()
+                l2_sum += gp.float().pow(2).sum().item()
+                if not torch.isfinite(gp).all():
+                    finite = False
+            grad_groups.append({
+                "tag": str(g.get("tag", "")),
+                "kind": str(g.get("kind", "")),
+                "decay": bool(g.get("decay", False)),
+                "lr": float(g.get("lr", 0.0)),
+                "n_tensors": int(n_tensors),
+                "n_elems": int(n_elems),
+                "grad_abs_mean": (float(sum_abs) / float(max(1, n_elems))),
+                "grad_l2": math.sqrt(max(0.0, float(l2_sum))),
+                "finite": bool(finite),
+            })
+
     # ---- 可选：裁剪 & step（仅在 do_step=True 时执行）----
     train_params = [p for g in optimizer.param_groups for p in g.get("params", []) if p.grad is not None]
     if do_step:
-        # P0‑3: 非有限梯度保护 + 裁剪；若出现 NaN/Inf，跳步并退火 LR
-        total_norm = torch.nn.utils.clip_grad_norm_(train_params, max_norm=float(grad_clip), error_if_nonfinite=False)
+        total_norm = torch.nn.utils.clip_grad_norm_(
+            train_params, max_norm=float(grad_clip), error_if_nonfinite=False
+        )
         if not torch.isfinite(total_norm):
             optimizer.zero_grad(set_to_none=True)
             for g in optimizer.param_groups:
                 if isinstance(g.get("lr", None), float):
-                    g["lr"] *= 0.5  # 简单 backoff；也可由外层统一管理
+                    g["lr"] *= 0.5  # backoff
             return {
                 "loss": float("nan"),
                 "loss_policy": float("nan"),
@@ -223,13 +257,13 @@ def update_minibatch(
                 "grad_norm": float(total_norm if isinstance(total_norm, float) else total_norm.item()),
                 "sum_mask": float(N_mask),
                 "sum_lens": float(sum(int(x) for x in lens)),
-                "nan_skip": True,
+                "nan_skip": True,               # ★ 总是返回（真 NaN）
+                "did_step": True,               # ★ 这次意图做 step
+                "grad_groups": grad_groups or []  # ★ 预裁剪时的按组梯度体检
             }
         optimizer.step()
         grad_norm = float(total_norm if isinstance(total_norm, float) else total_norm.item())
-        # 不在此处 zero_grad：是否清零由下一次调用的 pre_zero_grad 决定
     else:
-        # 累积阶段不做裁剪与 step；grad_norm 仅返回占位值，避免额外代价
         grad_norm = float("nan")
 
     # ---- 统计信息 ----
@@ -251,6 +285,9 @@ def update_minibatch(
         "grad_norm": float(grad_norm if isinstance(grad_norm, float) else grad_norm.item()),
         "sum_mask": float(N_mask),
         "sum_lens": float(sum(int(x) for x in lens)),
+        "nan_skip": False,             # ★ 正常返回也带上（假 NaN 占位之外，便于统计）
+        "did_step": bool(do_step),     # ★ 是否执行了 step
+        "grad_groups": grad_groups or []
     }
 
 
