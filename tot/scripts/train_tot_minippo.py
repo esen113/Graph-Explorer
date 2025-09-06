@@ -433,6 +433,47 @@ def main():
     logf = _open_jsonl(args.log_file)
     start_ts = time.time()
 
+    def _summarize_trainables(model):
+        trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        total_elems = sum(p.numel() for _, p in trainable)
+        has_lora = any(("lora" in n.lower()) for n, _ in trainable)
+        has_vhead = any(("v_head" in n) for n, _ in trainable)
+        top = [n for n, _ in trainable[:50]]
+        return {
+            "count": len(trainable),
+            "total_elems": int(total_elems),
+            "has_lora": bool(has_lora),
+            "has_v_head": bool(has_vhead),
+            "top50_names": top,
+        }
+
+    def _summarize_optimizer_groups(optimizer):
+        groups = []
+        for i, g in enumerate(optimizer.param_groups):
+            sz = sum(p.numel() for p in g.get("params", []))
+            groups.append({
+                "idx": i,
+                "tag": str(g.get("tag", "")),
+                "kind": str(g.get("kind", "")),
+                "decay": bool(g.get("decay", False)),
+                "lr": float(g.get("lr", 0.0)),
+                "n_tensors": int(sum(1 for p in g.get("params", []) if p is not None)),
+                "n_elems": int(sz),
+                "weight_decay": float(g.get("weight_decay", 0.0)),
+            })
+        return groups
+
+    # ---- 训练前体检：可训练参数 + 优化器分组（一次性）----
+    init_train = _summarize_trainables(policy)
+    init_groups = _summarize_optimizer_groups(optimizer)
+    print("[trainables]", init_train)
+    print("[opt_groups]", init_groups)
+    logf.write(json.dumps({
+        "event": "init",
+        "trainables": init_train,
+        "optimizer_groups": init_groups
+    }, ensure_ascii=False) + "\n"); logf.flush()
+
     # ----------------------------- TRAIN LOOP ----------------------------- #
     import inspect
     sig_params = {}
@@ -567,6 +608,11 @@ def main():
         kl_signed_acc = 0.0    # optional: for diagnostics
         kl_tok = 0
 
+        # 统计本 iter 的 NaN 情况及梯度快照（首个 step）
+        nan_skip_count = 0
+        nan_by_kind = {}
+        grad_snapshot_iter = None
+
         acc_bucket = 0  # for gradient accumulation across calls
 
         # P0‑1: 在任何参数更新前，预先计算所有 micro‑batch 的 old/ref/value/lens（固定 old）
@@ -667,11 +713,24 @@ def main():
                 approx_kl_sum += float(st.get("approx_kl", 0.0)) * float(st.get("sum_mask", 1.0))
                 tok_sum_ppo   += float(st.get("sum_mask", 1.0))
 
+            # 控制 JSON 体积：不在 micro_batches[*].ppo 内重复写 grad_groups
+            ppo_last = dict(step_logs_ppo[-1])
+            grad_groups = ppo_last.pop("grad_groups", None)
+            if ppo_last.get("nan_skip", False):
+                nan_skip_count += 1
+            if grad_groups:
+                for gs in grad_groups:
+                    if not gs.get("finite", True):
+                        k = gs.get("kind", "?")
+                        nan_by_kind[k] = nan_by_kind.get(k, 0) + 1
+                if grad_snapshot_iter is None and ppo_last.get("did_step", False):
+                    grad_snapshot_iter = grad_groups
+
             mb_logs.append({
                 "mb_idx": mb_idx,
                 "n_exp": len(mb_exps),
-                "sum_mask": step_logs_ppo[-1]["sum_mask"],
-                "ppo": step_logs_ppo[-1],
+                "sum_mask": ppo_last.get("sum_mask"),
+                "ppo": ppo_last,
                 "kl_mean_mb": kl_mean2,
                 "kl_signed_mb": cache["kl_signed"],
             })
@@ -712,6 +771,9 @@ def main():
             "adapt": adapt_msg,
             "n_exps": len(exps),
             "n_mirrors": n_mirrors,
+            "nan_skip_count": int(nan_skip_count),          # 本 iter 有多少次“真 NaN 跳步”
+            "nan_by_group_kind": nan_by_kind,               # 哪些组出现了非有限梯度（lora/v_head）
+            "grad_snapshot_first_step": grad_snapshot_iter  # 本 iter 第一次 step 的按组梯度体检
         }
         logf.write(json.dumps(out_line, ensure_ascii=False) + "\n"); logf.flush()
 
