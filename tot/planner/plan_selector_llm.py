@@ -148,6 +148,12 @@ def _call_llm_json(llm, system_txt: str, user_txt: str, temperature: float = 0.0
                 )
             elif hasattr(llm, "complete"):
                 resp = llm.complete(system_txt + "\n\n" + user_txt, temperature=temperature)
+            elif hasattr(llm, "invoke"):
+                # 许多本地 wrapper 暴露的是 .invoke(prompt, **kw)
+                try:
+                    resp = llm.invoke(system_txt + "\n\n" + user_txt, temperature=temperature, expect_json=True)
+                except TypeError:
+                    resp = llm.invoke(system_txt + "\n\n" + user_txt, temperature=temperature)
             elif callable(llm):
                 resp = llm(system_txt + "\n\n" + user_txt)
             else:
