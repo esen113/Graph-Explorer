@@ -516,9 +516,31 @@ def plan_strong_for_question(
             )
             relations_raw  = rels_obj.get("relations", [])
             relations_flat = _flatten_relations(rels_obj)
-            if (not relations_flat) and isinstance(relations_raw, list):
-                if all(isinstance(r, (list, tuple)) and len(r) == 3 for r in relations_raw):
-                    relations_flat = [list(r) for r in relations_raw]
+            # 回退：对 list 形式的 relations 做强力展平（宽容 s/o 为序列、允许空 predicate）
+            if (not relations_flat) and isinstance(relations_raw, list) and relations_raw:
+                tmp = []
+                for r in relations_raw:
+                    try:
+                        if isinstance(r, dict):
+                            s = r.get("s") or r.get("subj") or r.get("subject")
+                            p = r.get("p") or r.get("r") or r.get("rel") or r.get("predicate")
+                            o = r.get("o") or r.get("obj") or r.get("object")
+                        elif isinstance(r, (list, tuple)) and len(r) >= 3:
+                            s, p, o = r[0], r[1], r[2]
+                        else:
+                            continue
+                        s_list = s if isinstance(s, (list, tuple, set)) else [s]
+                        o_list = o if isinstance(o, (list, tuple, set)) else [o]
+                        p_txt  = ("" if p is None else str(p)).strip()
+                        for si in s_list:
+                            for oi in o_list:
+                                si_txt = ("" if si is None else str(si)).strip()
+                                oi_txt = ("" if oi is None else str(oi)).strip()
+                                if si_txt and oi_txt:
+                                    tmp.append([si_txt, p_txt, oi_txt])
+                    except Exception:
+                        continue
+                relations_flat = tmp
         except Exception as e:
             log.warning("extract_relations_ultra_simple failed: %s", e)
             relations_raw, relations_flat = [], []
@@ -698,8 +720,41 @@ def inject_boot_log(
     inject.append(f"[INJECT] anchors_readable={[f'{a}({_safe_name(a)})' for a in (anchors_show or [])]}")
     if extra:
         inject.append(f"[INJECT] args: {extra}")
+    # 安全统计：兼容 list/tuple/dict/长度不等/空 predicate 的关系项
+    def _safe_expected_obj_count(rels):
+        objs = set()
+        if not rels:
+            return 0
+        for tri in rels:
+            try:
+                # 支持 dict 形式
+                if isinstance(tri, dict):
+                    o = tri.get("o") or tri.get("obj") or tri.get("object")
+                # 支持 list/tuple
+                elif isinstance(tri, (list, tuple)):
+                    o = tri[2] if len(tri) >= 3 else None
+                else:
+                    o = None
+                if o is None:
+                    continue
+                # 展开可迭代客体
+                if isinstance(o, (list, tuple, set)):
+                    for x in o:
+                        if x is None:
+                            continue
+                        sx = str(x).strip()
+                        if sx:
+                            objs.add(sx)
+                else:
+                    sx = str(o).strip()
+                    if sx:
+                        objs.add(sx)
+            except Exception:
+                # 单条坏样本不影响整体
+                continue
+        return len(objs)
 
-    expected_objs = len({o for (_, _, o) in relations_flat}) if relations_flat else 0
+    expected_objs = _safe_expected_obj_count(relations_flat)
     kinds = [s.get("kind") for s in (linear or [])]
     if expected_objs >= 2 and "postprocess" not in kinds:
         inject.append("[INJECT][WARN] no postprocess (INTERSECT) despite multi-target relations")
