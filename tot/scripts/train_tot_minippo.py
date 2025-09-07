@@ -786,6 +786,11 @@ def main():
             value_weights_flat = W[rmask].contiguous()
             values_for_clip = values_for_adv.detach()
 
+            # 与 ppo_core 里的 N_mask 保持一致
+            N_mask = int(rmask.sum().item())
+            assert value_weights_flat.numel() == N_mask, \
+                   f"value_weights_flat length mismatch: got={value_weights_flat.numel()} vs N_mask={N_mask}"
+
             # Phase 5: PPO update (epochs)
             step_logs_ppo = []
             for ep in range(1, args.epochs + 1):

@@ -4,7 +4,7 @@ Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip），显存友好版�
 
 关键点 & 本版更新
 - 仅在 response tokens 上计算 log p(y|x)：
-    new_logp = -cross_entropy(logits_masked, targets_masked, reduction="none")
+    先 log_softmax 再 gather（等价于 cross_entropy，更易调试）
   避免对 [B, L-1, V] 全时序/全词表做 log_softmax。
 - 熵正则可选分块计算，默认关闭 (ent_coef=0.0) 以进一步压峰值。
 - 优先走 base.model（backbone）拿 last_hidden_state；拿不到时回退到
@@ -20,9 +20,39 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 from contextlib import nullcontext
 import math
+import os
 
 import torch
 import torch.nn.functional as F
+
+
+# ==== DEBUG GUARDS (add once near the top) ====
+def _debug_check_logits_targets(
+    logits_masked: torch.Tensor,
+    targets_masked: torch.Tensor,
+    where: str = "ppo_core.update_minibatch",
+):
+    """Strong sanity checks. Raise early with helpful context."""
+    if int(os.getenv("TOT_DEBUG_ASSERTS", "1")) != 1:
+        return  # allow disabling via env
+
+    if targets_masked.numel() == 0:
+        raise RuntimeError(
+            f"[{where}] targets_masked is empty (sum(response_mask[:,1:])==0)"
+        )
+
+    V = int(logits_masked.size(-1))
+    tmin = int(targets_masked.min().item())
+    tmax = int(targets_masked.max().item())
+    if not (tmin >= 0 and tmax < V):
+        raise AssertionError(
+            f"[{where}] target id out of range: min={tmin}, max={tmax}, V={V}; "
+            f"N={targets_masked.numel()}, logits_masked.shape={tuple(logits_masked.shape)}"
+        )
+    if not torch.isfinite(logits_masked).all():
+        raise RuntimeError(
+            f"[{where}] logits_masked contains non-finite values (NaN/Inf)"
+        )
 
 
 def _base_model(m):
@@ -161,11 +191,15 @@ def update_minibatch(
                 hidden_all = hidden_seq[:, :-1, :]
 
         # ===== 只在 response tokens 上计算 logp/entropy =====
-        logits_masked  = logits_all[m].contiguous()            # [N, V]
+        logits_masked = logits_all[m].contiguous()             # [N, V]
         targets_masked = targets[m].contiguous()               # [N]
 
+        # --- debug guards (仅用于定位/可保留) ---
+        _debug_check_logits_targets(logits_masked, targets_masked)
+
         # new_logp（避免对全 [B,L-1,V] 做 log_softmax）
-        new_logp = -F.cross_entropy(logits_masked, targets_masked, reduction="none")  # [N]
+        lp = F.log_softmax(logits_masked, dim=-1)               # [N, V]
+        new_logp = lp.gather(-1, targets_masked.view(-1, 1)).squeeze(-1)  # [N]
 
         # 熵正则：仅当 ent_coef>0 再算，并分块控制峰值显存
         if float(ent_coef) > 0.0 and logits_masked.numel() > 0:
