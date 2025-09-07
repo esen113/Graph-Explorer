@@ -191,15 +191,16 @@ def update_minibatch(
                 hidden_all = hidden_seq[:, :-1, :]
 
         # ===== 只在 response tokens 上计算 logp/entropy =====
-        logits_masked = logits_all[m].contiguous()             # [N, V]
+        logits_masked  = logits_all[m].contiguous()            # [N, V]
         targets_masked = targets[m].contiguous()               # [N]
 
-        # --- debug guards (仅用于定位/可保留) ---
+        # --- debug guards ---
         _debug_check_logits_targets(logits_masked, targets_masked)
 
-        # new_logp（避免对全 [B,L-1,V] 做 log_softmax）
-        lp = F.log_softmax(logits_masked, dim=-1)               # [N, V]
-        new_logp = lp.gather(-1, targets_masked.view(-1, 1)).squeeze(-1)  # [N]
+        # 内存友好的 new_logp：target 对数几率 − logsumexp
+        tgt_logits = logits_masked.gather(-1, targets_masked.view(-1, 1)).squeeze(-1)  # [N]
+        lse        = torch.logsumexp(logits_masked, dim=-1)                             # [N]
+        new_logp   = tgt_logits - lse                                                   # [N]
 
         # 熵正则：仅当 ent_coef>0 再算，并分块控制峰值显存
         if float(ent_coef) > 0.0 and logits_masked.numel() > 0:
