@@ -53,10 +53,13 @@ def collate_experiences(
 
     Returns:
       {
-        "input_ids":      LongTensor [B, Lmax],
-        "attention_mask": LongTensor [B, Lmax] (0/1),
-        "response_mask":  LongTensor [B, Lmax] (0/1),
-        "lens":           LongTensor [B]       (response lengths)
+        "input_ids":       LongTensor [B, Lmax],
+        "attention_mask":  LongTensor [B, Lmax] (0/1),
+        "response_mask":   LongTensor [B, Lmax] (0/1),
+        "lens":            LongTensor [B]       (response lengths),
+        "thought_mask":    LongTensor [B, Lmax] (0/1, optional),
+        "action_mask":     LongTensor [B, Lmax] (0/1, optional),
+        "reflection_mask": LongTensor [B, Lmax] (0/1, optional),
       }
     """
     if not exps:
@@ -71,6 +74,11 @@ def collate_experiences(
     response_mask  = torch.zeros((B, Lmax), dtype=torch.long)
     lens           = torch.zeros((B,), dtype=torch.long)
 
+    # Optional phase masks
+    thought_mask    = torch.zeros((B, Lmax), dtype=torch.long)
+    action_mask     = torch.zeros((B, Lmax), dtype=torch.long)
+    reflection_mask = torch.zeros((B, Lmax), dtype=torch.long)
+
     # Copy per row
     for i, e in enumerate(exps):
         L = int(e.input_ids.numel())
@@ -79,17 +87,38 @@ def collate_experiences(
         response_mask[i, :L]  = e.response_mask.long()
         lens[i]               = int(e.resp_len)
 
+        # Optional masks: if provided on Experience, copy; else default to 0
+        if hasattr(e, "thought_mask") and getattr(e, "thought_mask") is not None:
+            tl = int(e.thought_mask.numel())
+            thought_mask[i, :tl] = e.thought_mask.long()
+        if hasattr(e, "action_mask") and getattr(e, "action_mask") is not None:
+            al = int(e.action_mask.numel())
+            action_mask[i, :al] = e.action_mask.long()
+        if hasattr(e, "reflection_mask") and getattr(e, "reflection_mask") is not None:
+            rl = int(e.reflection_mask.numel())
+            reflection_mask[i, :rl] = e.reflection_mask.long()
+
+        # Fallback: if no action_mask but response tokens exist, treat response as action
+        if action_mask[i].sum().item() == 0 and response_mask[i].sum().item() > 0:
+            action_mask[i, :L] = response_mask[i, :L]
+
     if device is not None:
-        input_ids      = input_ids.to(device)
-        attention_mask = attention_mask.to(device)
-        response_mask  = response_mask.to(device)
-        lens           = lens.to(device)
+        input_ids       = input_ids.to(device)
+        attention_mask  = attention_mask.to(device)
+        response_mask   = response_mask.to(device)
+        lens            = lens.to(device)
+        thought_mask    = thought_mask.to(device)
+        action_mask     = action_mask.to(device)
+        reflection_mask = reflection_mask.to(device)
 
     return {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
         "response_mask": response_mask,
         "lens": lens,
+        "thought_mask": thought_mask,
+        "action_mask": action_mask,
+        "reflection_mask": reflection_mask,
     }
 
 
