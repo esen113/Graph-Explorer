@@ -162,10 +162,11 @@ def compute_old(
     logits_p = logits_p[:, :-1, :]           # [B, L-1, V]
     mask = response_mask[:, 1:]              # [B, L-1]
 
-    # Log-softmax in float32 for numerical stability
-    logp_p = F.log_softmax(logits_p.float(), dim=-1) \
-                .gather(-1, targets.unsqueeze(-1)) \
-                .squeeze(-1)                 # [B, L-1], float32 on device
+    # ★ Memory-safe log p(y|x): logit(target) − logsumexp(logits)
+    #   避免 materialize 全词表的 log_softmax([B,L-1,V]) 巨张量
+    tgt_logits_p = logits_p.gather(-1, targets.unsqueeze(-1)).squeeze(-1)  # [B, L-1]
+    lse_p = torch.logsumexp(logits_p, dim=-1)                               # [B, L-1]
+    logp_p = (tgt_logits_p - lse_p)                                         # [B, L-1]
 
     # Value head (if present on the wrapper)
     values = None
@@ -185,9 +186,10 @@ def compute_old(
         use_cache=False,
     )
     logits_r = out_r.logits[:, :-1, :]       # [B, L-1, V]
-    logp_r = F.log_softmax(logits_r.float(), dim=-1) \
-                .gather(-1, targets.unsqueeze(-1)) \
-                .squeeze(-1)                 # [B, L-1]
+    # ★ 同上：仅按目标词取值并做 LSE 规约
+    tgt_logits_r = logits_r.gather(-1, targets.unsqueeze(-1)).squeeze(-1)   # [B, L-1]
+    lse_r = torch.logsumexp(logits_r, dim=-1)                                # [B, L-1]
+    logp_r = (tgt_logits_r - lse_r)                                          # [B, L-1]
 
     # ---- Keep only response tokens ----
     m = mask.bool()                          # [B, L-1]
