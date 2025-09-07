@@ -194,6 +194,41 @@ def build_argparser():
                     default=float(os.getenv("ADV_MEAN_CAP", "0.2")),
                     help="cap for residual mean shift (recommend 0.1~0.3)")
 
+    # --- 3-phase schedule ---
+    ap.add_argument("--phase-a-iters", type=int, default=5,
+                    help="段A轮数：REINFORCE，baseline=0，v_head关闭")
+    ap.add_argument("--phase-b-iters", type=int, default=8,
+                    help="段B轮数：只训练critic，不参与adv")
+    ap.add_argument("--ramp-iters", type=int, default=10,
+                    help="段C渐变轮数：baseline从0→1，vf从B→C")
+
+    # vf系数在各段的目标值
+    ap.add_argument("--vf-coef-a", type=float, default=0.0)
+    ap.add_argument("--vf-coef-b", type=float, default=0.02)
+    ap.add_argument("--vf-coef-c", type=float, default=0.10)
+
+    # 各段学习率（按参数组 kind 调度）
+    ap.add_argument("--lora-lr-a", type=float, default=1e-4)
+    ap.add_argument("--lora-lr-b", type=float, default=0.0)
+    ap.add_argument("--lora-lr-c", type=float, default=1e-4)
+
+    ap.add_argument("--vhead-lr-a", type=float, default=0.0)
+    ap.add_argument("--vhead-lr-b", type=float, default=3e-6)
+    ap.add_argument("--vhead-lr-c", type=float, default=3e-6)
+
+    # baseline 渐变范围
+    ap.add_argument("--adv-baseline-scale-start", type=float, default=0.0)
+    ap.add_argument("--adv-baseline-scale-end", type=float, default=1.0)
+
+    # value 损失类型与 Huber δ
+    ap.add_argument("--value-loss-type", choices=["mse", "huber"], default="huber")
+    ap.add_argument("--value-huber-delta", type=float, default=1.0)
+
+    # 只在 action tokens 上训练 value；thought/reflection 可给权重（默认 0）
+    ap.add_argument("--value-weight-action", type=float, default=1.0)
+    ap.add_argument("--value-weight-thought", type=float, default=0.0)
+    ap.add_argument("--value-weight-reflection", type=float, default=0.0)
+
     # Train schedule
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--epochs", type=int, default=1)
@@ -491,8 +526,62 @@ def main():
     if args.acc_steps > 1 and ("pre_zero_grad" not in sig_params or "do_step" not in sig_params):
         print("[warn] update_minibatch 不支持 (pre_zero_grad, do_step)，将忽略 --acc-steps 进行普通更新。")
 
+    # -------- 调度器：阶段划分 + lr/grad 开关 --------
+    def _phase_schedule(it: int):
+        A, B, R = int(args.phase_a_iters), int(args.phase_b_iters), int(args.ramp_iters)
+        if it <= A:
+            stage = "A"
+            baseline_s = args.adv_baseline_scale_start
+            vf = args.vf_coef_a
+            lora_lr = args.lora_lr_a
+            vhead_lr = args.vhead_lr_a
+        elif it <= A + B:
+            stage = "B"
+            baseline_s = args.adv_baseline_scale_start
+            vf = args.vf_coef_b
+            lora_lr = args.lora_lr_b
+            vhead_lr = args.vhead_lr_b
+        else:
+            stage = "C"
+            k = 0.0 if R <= 0 else min(1.0, max(0.0, (it - (A + B)) / float(max(1, R))))
+            baseline_s = (1.0 - k) * args.adv_baseline_scale_start + k * args.adv_baseline_scale_end
+            vf = (1.0 - k) * args.vf_coef_b + k * args.vf_coef_c
+            lora_lr = args.lora_lr_c
+            vhead_lr = args.vhead_lr_c
+        return stage, float(baseline_s), float(vf), float(lora_lr), float(vhead_lr)
+
+    def _set_group_lr(optimizer, kind: str, lr: float):
+        for g in optimizer.param_groups:
+            if str(g.get("kind", "")) == kind:
+                g["lr"] = float(lr)
+
+    def _toggle_requires_grad(model, kind: str, enable: bool):
+        for n, p in model.named_parameters():
+            lname = n.lower()
+            if kind == "lora" and (("lora" in lname) or ("adapter" in lname)):
+                p.requires_grad_(bool(enable))
+            if kind == "v_head" and ("v_head" in n):
+                p.requires_grad_(bool(enable))
+
+    last_stage = None
+
     for it in range(1, args.iters + 1):
         t0 = time.time()
+
+        stage, baseline_s, vf_now, lora_lr_now, vhead_lr_now = _phase_schedule(it)
+        if last_stage != stage:
+            if stage == "A":
+                _toggle_requires_grad(policy, "lora", True)
+                _toggle_requires_grad(policy, "v_head", False)
+            elif stage == "B":
+                _toggle_requires_grad(policy, "lora", False)
+                _toggle_requires_grad(policy, "v_head", True)
+            else:
+                _toggle_requires_grad(policy, "lora", True)
+                _toggle_requires_grad(policy, "v_head", True)
+            last_stage = stage
+        _set_group_lr(optimizer, "lora", lora_lr_now)
+        _set_group_lr(optimizer, "v_head", vhead_lr_now)
 
         # ===== Phase 1: rollout — 严格串行，每步取 1 条 → 生成 → 立即 env.step() =====
         want_logs = bool(args.log_steps or args.log_steps_stdout)
@@ -656,13 +745,14 @@ def main():
             out3 = build_kl_rewards(flat_old, flat_ref, lens, final_rewards, kl_coef=args.kl_coef)
             r_t = out3["r_t"]; kl_t = out3["kl_t"]
 
-            # Phase 4: GAE
+            # Phase 4: GAE with baseline scaling
             values_old = cache["values_old"]
             if values_old is None:
                 values_old = torch.zeros_like(r_t)
             else:
                 values_old = values_old.to(r_t.device)
-            adv, ret = gae(rewards=r_t.to(values_old.device), values=values_old,
+            values_for_adv = baseline_s * values_old
+            adv, ret = gae(rewards=r_t.to(values_old.device), values=values_for_adv,
                            lens=lens, gamma=args.gamma, lam=args.lam)
             # ★ Advantage normalization：收缩去均值 + 归一化（更稳）
             with torch.no_grad():
@@ -675,6 +765,27 @@ def main():
                 delta = m.clamp(min=-args.adv_mean_cap, max=args.adv_mean_cap)
             adv = adv - delta
 
+            # 构造 value 权重（仅在 action token 上回归）
+            rmask = batch["response_mask"][:, 1:].to(dev).bool()
+            def _get(name):
+                return batch.get(name, torch.zeros_like(batch["response_mask"])).to(dev)
+
+            w_action     = args.value_weight_action
+            w_thought    = args.value_weight_thought
+            w_reflection = args.value_weight_reflection
+
+            W = torch.zeros_like(rmask, dtype=torch.float32)
+            if "action_mask" in batch:
+                W = W + _get("action_mask")[:, 1:].float() * float(w_action)
+            else:
+                W = W + batch["response_mask"][:, 1:].float() * float(w_action)
+            if "thought_mask" in batch:
+                W = W + _get("thought_mask")[:, 1:].float() * float(w_thought)
+            if "reflection_mask" in batch:
+                W = W + _get("reflection_mask")[:, 1:].float() * float(w_reflection)
+            value_weights_flat = W[rmask].contiguous()
+            values_for_clip = values_for_adv.detach()
+
             # Phase 5: PPO update (epochs)
             step_logs_ppo = []
             for ep in range(1, args.epochs + 1):
@@ -685,15 +796,19 @@ def main():
                     optimizer=optimizer,
                     batch=batch,
                     old_logp=flat_old.detach(),
-                    values=values_old.detach() if isinstance(values_old, torch.Tensor) else None,
+                    values=values_for_clip,
                     adv=adv.detach(),
                     ret=ret.detach(),
                     lens=lens,
                     clip=args.clip,
-                    vf_coef=args.vf_coef,
+                    vf_coef=vf_now,
                     ent_coef=args.ent_coef,
                     grad_clip=args.grad_clip,
                     autocast_dtype=(torch.bfloat16 if _bf16_ok() else None),
+                    value_weights=value_weights_flat,
+                    value_loss_type=args.value_loss_type,
+                    value_huber_delta=args.value_huber_delta,
+                    fit_value_only=(stage == "B"),
                 )
                 if "pre_zero_grad" in sig_params:
                     kwargs5["pre_zero_grad"] = pre_zero
@@ -783,6 +898,11 @@ def main():
             "lr": cur_lr, "global_step": global_step,
             "gpu_mem": mem,
             "adapt": adapt_msg,
+            "stage": stage,
+            "baseline_scale": round(baseline_s, 4),
+            "vf_coef_now": round(vf_now, 6),
+            "lr_lora_now": lora_lr_now,
+            "lr_vhead_now": vhead_lr_now,
             "n_exps": len(exps),
             "n_mirrors": n_mirrors,
             "nan_skip_count": int(nan_skip_count),          # 本 iter 有多少次“真 NaN 跳步”

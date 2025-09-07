@@ -60,6 +60,11 @@ def update_minibatch(
     # ★ 新增：梯度累积相关
     pre_zero_grad: bool = True,
     do_step: bool = True,
+    # ★ 新增：value loss 配置
+    value_weights: Optional[torch.Tensor] = None,   # [N] 逐 token 权重
+    value_loss_type: str = "huber",                 # "huber" | "mse"
+    value_huber_delta: float = 1.0,
+    fit_value_only: bool = False,                   # 仅训练 value head
 ) -> Dict[str, float]:
     """
     对一个 mini-batch（已右对齐 pad，带 response_mask）执行一次 PPO 更新。
@@ -89,11 +94,17 @@ def update_minibatch(
     ret      = _as_1d_float(ret.to(device), "ret")
     if values is not None:
         values = _as_1d_float(values.to(device), "values")
+    if value_weights is not None:
+        value_weights = _as_1d_float(value_weights.to(device), "value_weights")
 
     if not (old_logp.numel() == adv.numel() == ret.numel() == N_mask):
         raise ValueError(
             f"长度不匹配：sum(mask)={N_mask}, old_logp={old_logp.numel()}, adv={adv.numel()}, ret={ret.numel()}"
             + ("" if values is None else f", values={values.numel()}")
+        )
+    if value_weights is not None and value_weights.numel() != N_mask:
+        raise ValueError(
+            f"value_weights 长度不匹配：sum(mask)={N_mask}, value_weights={value_weights.numel()}"
         )
 
     # ---- 模式 & autocast ----
@@ -185,18 +196,38 @@ def update_minibatch(
 
     if new_v is None:
         loss_v = torch.tensor(0.0, device=device)
+        v_unred = None
+        v_elems = 0.0
     else:
         if values is not None and values.numel() == new_v.numel():
             v_pred = values + (new_v - values).clamp(-clip, clip)
         else:
             v_pred = new_v
-        # P0‑2: 在 FP32 域计算 value loss（脱离 AMP），提升数值稳定性
         _fp32 = (torch.amp.autocast("cuda", enabled=False) if device.type == "cuda" else nullcontext())
         with _fp32:
-            loss_v = F.mse_loss(v_pred.float(), ret.float(), reduction="mean")
+            err = (v_pred.float() - ret.float())
+            if value_loss_type == "huber":
+                delta = float(value_huber_delta)
+                abs_err = err.abs()
+                v_unred = torch.where(abs_err <= delta, 0.5 * err * err,
+                                      delta * (abs_err - 0.5 * delta))
+            else:
+                v_unred = err * err
+            if value_weights is not None:
+                w = value_weights.to(err.device).float()
+                v_elems = float(w.sum().clamp_min(1.0).item())
+                loss_v = (v_unred * w).sum() / (w.sum().clamp_min(1.0))
+            else:
+                v_elems = float(v_unred.numel())
+                loss_v = v_unred.mean()
 
     loss_ent = -ent_mean
-    loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent
+    if fit_value_only:
+        loss_pg_eff = torch.tensor(0.0, device=device)
+        loss = vf_coef * loss_v + ent_coef * loss_ent
+    else:
+        loss_pg_eff = loss_pg
+        loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent
 
     # ---- 反传 ----
     loss.backward()
@@ -274,7 +305,7 @@ def update_minibatch(
 
     return {
         "loss": float(loss.item()),
-        "loss_policy": float(loss_pg.item()),
+        "loss_policy": float(loss_pg_eff.item()),
         "loss_value": float(loss_v.item()),
         "loss_entropy": float(loss_ent.item()),
         "entropy": float(ent_mean.item()),
@@ -285,6 +316,9 @@ def update_minibatch(
         "grad_norm": float(grad_norm if isinstance(grad_norm, float) else grad_norm.item()),
         "sum_mask": float(N_mask),
         "sum_lens": float(sum(int(x) for x in lens)),
+        "value_elems": float(v_elems),
+        "value_loss_type": value_loss_type,
+        "value_masked_frac": float(v_elems / float(max(1, N_mask))),
         "nan_skip": False,             # ★ 正常返回也带上（假 NaN 占位之外，便于统计）
         "did_step": bool(do_step),     # ★ 是否执行了 step
         "grad_groups": grad_groups or []
