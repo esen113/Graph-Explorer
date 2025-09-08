@@ -78,11 +78,11 @@ def update_minibatch(
     optimizer: torch.optim.Optimizer,
     batch: Dict[str, torch.Tensor],
     old_logp: torch.Tensor,              # [N] 仅 response-token
-    ref_logp: Optional[torch.Tensor] = None,  # [N] 对齐的参考 logp(new-ref 用于 KL loss)
     values: Optional[torch.Tensor],      # [N] 或 None（old values，用于 value clip）
     adv: torch.Tensor,                   # [N] 仅 response-token（已标准化）
     ret: torch.Tensor,                   # [N] 仅 response-token
     lens: List[int],                     # [B] 响应段长度（仅用于统计）
+    ref_logp: Optional[torch.Tensor] = None,  # [N] 对齐的参考 logp(new-ref 用于 KL loss)
     clip: float = 0.2,
     vf_coef: float = 0.5,
     ent_coef: float = 0.0,               # 默认关闭熵正则，先保守跑通
