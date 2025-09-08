@@ -19,17 +19,15 @@ Tokens:
 assistant: {"relations": [["hippocampus","in","Disease"], ["Ibuprofen","alleviates","Disease"]]}
 
 Example 3 >>
-Query: Which pathway is participated by most genes downregulated in disease with Vomiting?
+Query: what is the symptoms of disease Vomiting?
 Tokens:
-- Disease
-- Gene
-- Pathway
+- symptoms
 - Vomiting
-assistant: {"relations": [["Disease","with","Vomiting"], ["Gene","downregulated in","Disease"], ["Gene","participate in","Pathway"]]}
+assistant: {"relations": [["symptoms","of","Vomiting"]]}
 """.strip()
 
 # 关键词抽取 few-shots（可选）
-KEYWORD_FEWSHOTS = 'Q: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "TCTE1", "strand of hair"]'
+KEYWORD_FEWSHOTS = 'Example 1 >>Query: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "TCTE1", "strand of hair"],Example 2 >>Query: "what is the symptoms of disease Vomiting?"\nA: ["symptoms", "Vomiting"]'
 
 # Canonical node types in the biomedical knowledge graph
 NODE_TYPES = [
