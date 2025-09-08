@@ -519,12 +519,26 @@ class GraphAgent:
             return base
 
         if phase == "reflection":
-            return (
+            base = (
                 "[CONTRACT–REFLECTION]\n"
                 "Write exactly TWO lines:\n"
-                "1) Reflection: ≤2 sentences — why the last action failed + ONE minimal fix (or say 'Finish' if answer is already known).\n"
-                "2) ONE corrected Action JSON (smallest delta). If you can answer now, output the exact Finish JSON."
+                "1) Reflection: ≤2 sentences — why the last action failed + ONE minimal fix.\n"
+                "2) ONE corrected Action JSON (smallest delta)."
             )
+            if plan_done:
+                # ★ 新增：Plan 完成时的强约束
+                base += (
+                    "\n\n[FINALIZATION]\n"
+                    "Plan completed — the corrected Action on line 2 MUST be a single Finish JSON.\n"
+                    "Output exactly one JSON object (no code fences):\n"
+                    '{"name":"Finish","args":{"final answer":"<your final answer>"}}'
+                )
+            else:
+                # 维持原有可选 Finish 的说明
+                base += (
+                    "\nIf you can already answer now, you may output the exact Finish JSON instead."
+                )
+            return base
 
         return ""
 
