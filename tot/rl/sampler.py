@@ -363,13 +363,17 @@ class RewardComputer:
         penalty_dup_thought: float = 0.1,
         penalty_tool: float = 0.1,
         penalty_default: float = 0.1,
-        penalty_reflection_mul: float = 0.1,
+        penalty_reflection_mul: float = 0.4,
+        penalty_enter_reflection_base: float = 0.0,
+        only_if_error_for_reflection: bool = False,
         penalty_thought_contam: float = 0.08,
     ):
         self.cursor = cursor
         # 覆盖常见错误；没列到的一律用 penalty_default
         self.penalty_default = float(penalty_default)
         self.penalty_reflection_mul = float(penalty_reflection_mul)
+        self.penalty_enter_reflection_base = float(penalty_enter_reflection_base)
+        self.only_if_error_for_reflection = bool(only_if_error_for_reflection)
         self.penalty_map = {
             # 解析/契约类
             "parse": float(penalty_parse),
@@ -424,14 +428,17 @@ class RewardComputer:
         # 基础惩罚：有明确错误用映射；否则 0
         p = float(self.penalty_map.get(err, self.penalty_default)) if err else 0.0
 
-        # 如果这一“action 步”导致进入反思：即使没有显式错误，也给予一个基础惩罚并乘倍率
+        # 如果这一“action 步”导致进入反思：根据是否存在显式错误施加惩罚
         if entering_reflection:
-            if p == 0.0:
-                p = float(self.penalty_default)
-            p *= float(self.penalty_reflection_mul)
-            # 可选：给个标记便于日志检索
-            if not err:
-                err = "enter_reflection"
+            if err:
+                # 明确错误 → 放大
+                p *= float(self.penalty_reflection_mul)
+            else:
+                # 无显式错误
+                if not self.only_if_error_for_reflection:
+                    # 允许一个很小的基线罚（默认为 0）
+                    p += float(self.penalty_enter_reflection_base)
+            # 不伪造 err_code，避免把正常样本统计成负例
 
         return float(base_reward) - p, p, (str(err) if err else None)
 

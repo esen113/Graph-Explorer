@@ -78,6 +78,7 @@ def update_minibatch(
     optimizer: torch.optim.Optimizer,
     batch: Dict[str, torch.Tensor],
     old_logp: torch.Tensor,              # [N] 仅 response-token
+    ref_logp: Optional[torch.Tensor] = None,  # [N] 对齐的参考 logp(new-ref 用于 KL loss)
     values: Optional[torch.Tensor],      # [N] 或 None（old values，用于 value clip）
     adv: torch.Tensor,                   # [N] 仅 response-token（已标准化）
     ret: torch.Tensor,                   # [N] 仅 response-token
@@ -95,6 +96,7 @@ def update_minibatch(
     value_loss_type: str = "huber",                 # "huber" | "mse"
     value_huber_delta: float = 1.0,
     fit_value_only: bool = False,                   # 仅训练 value head
+    kl_loss_coef: float = 0.0,                      # KL(new,ref) 的 loss 系数
 ) -> Dict[str, float]:
     """
     对一个 mini-batch（已右对齐 pad，带 response_mask）执行一次 PPO 更新。
@@ -202,6 +204,15 @@ def update_minibatch(
         lse        = torch.logsumexp(logits_masked, dim=-1)                             # [N]
         new_logp   = tgt_logits - lse                                                   # [N]
 
+        # ----- KL(new, ref) penalty on log-probs -----
+        if ref_logp is not None and float(kl_loss_coef) > 0.0:
+            ref_logp = _as_1d_float(ref_logp.to(device), "ref_logp")
+            if ref_logp.numel() != new_logp.numel():
+                raise ValueError(f"ref_logp mismatch: {ref_logp.numel()} vs {new_logp.numel()}")
+            kl_new_ref = 0.5 * (new_logp - ref_logp).pow(2).mean()   # L2 on logp ≈ KL
+        else:
+            kl_new_ref = torch.tensor(0.0, device=device)
+
         # 熵正则：仅当 ent_coef>0 再算，并分块控制峰值显存
         if float(ent_coef) > 0.0 and logits_masked.numel() > 0:
             chunk = 1024
@@ -259,10 +270,10 @@ def update_minibatch(
     loss_ent = -ent_mean
     if fit_value_only:
         loss_pg_eff = torch.tensor(0.0, device=device)
-        loss = vf_coef * loss_v + ent_coef * loss_ent
+        loss = vf_coef * loss_v + ent_coef * loss_ent + kl_loss_coef * kl_new_ref
     else:
         loss_pg_eff = loss_pg
-        loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent
+        loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent + kl_loss_coef * kl_new_ref
 
     # ---- 反传 ----
     loss.backward()
@@ -337,6 +348,7 @@ def update_minibatch(
         approx_kl = 0.5 * torch.mean((new_logp - old_logp) ** 2).item()
         clipfrac = torch.mean((torch.abs(ratio - 1.0) > clip).float()).item()
         approx_kl_linear = torch.mean((old_logp - new_logp)).item()
+        kl_new_ref_abs = float((new_logp - ref_logp).abs().mean().item()) if ref_logp is not None else 0.0
 
     return {
         "loss": float(loss.item()),
@@ -346,6 +358,7 @@ def update_minibatch(
         "entropy": float(ent_mean.item()),
         "approx_kl": float(approx_kl),
         "approx_kl_linear": float(approx_kl_linear),
+        "kl_new_ref_abs": kl_new_ref_abs,
         "clipfrac": float(clipfrac),
         "ratio_mean": float(ratio.mean().item()),
         "grad_norm": float(grad_norm if isinstance(grad_norm, float) else grad_norm.item()),

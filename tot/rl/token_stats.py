@@ -98,9 +98,6 @@ def collate_experiences(
             rl = int(e.reflection_mask.numel())
             reflection_mask[i, :rl] = e.reflection_mask.long()
 
-        # Fallback: if no action_mask but response tokens exist, treat response as action
-        if action_mask[i].sum().item() == 0 and response_mask[i].sum().item() > 0:
-            action_mask[i, :L] = response_mask[i, :L]
 
     if device is not None:
         input_ids       = input_ids.to(device)
