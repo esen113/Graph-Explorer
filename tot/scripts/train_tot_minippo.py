@@ -261,8 +261,12 @@ def build_argparser():
     ap.add_argument("--penalty-tool", type=float, default=0.1)
     ap.add_argument("--penalty-default", type=float, default=0.1,
                     help="fallback penalty for any unknown error code")
-    ap.add_argument("--penalty-reflection-mul", type=float, default=1.0,
-                    help="multiplier when the step leads to or is in reflection phase")
+    ap.add_argument("--penalty-reflection-mul", type=float, default=0.4,
+                    help="multiplier when an explicit error leads to reflection")
+    ap.add_argument("--penalty-enter-reflection-base", type=float, default=0.0,
+                    help="base penalty when entering reflection without explicit error (0=off)")
+    ap.add_argument("--penalty-reflection-only-if-error", action="store_true",
+                    help="only apply reflection multiplier if err_code is present")
     ap.add_argument("--penalty-thought-contam", type=float, default=0.08)
 
     # --- Per-step files (one file per step) ---
@@ -406,7 +410,10 @@ def main():
                                       weight_decay=args.weight_decay)
 
     # scheduler (optional, step per optimizer.step)
-    total_opt_steps = args.iters * max(1, math.ceil((args.steps if args.micro_batch==0 else args.micro_batch) / max(1, args.acc_steps))) * args.epochs
+    # 每 iter 的优化步 ≈ ceil( mini-batches / acc_steps ) * epochs
+    mb_per_iter = (1 if args.micro_batch == 0 else max(1, math.ceil(args.steps / float(args.micro_batch))))
+    opt_steps_per_iter = max(1, math.ceil(mb_per_iter / max(1, args.acc_steps))) * max(1, args.epochs)
+    total_opt_steps = int(args.iters * opt_steps_per_iter)
     scheduler = _build_scheduler(optimizer, args.lr_sched, args.warmup_steps, total_opt_steps)
 
     # resume optimizer/scheduler state + kl_coef/global_step
@@ -468,6 +475,8 @@ def main():
                               penalty_tool=args.penalty_tool,
                               penalty_default=args.penalty_default,
                               penalty_reflection_mul=args.penalty_reflection_mul,
+                              penalty_enter_reflection_base=args.penalty_enter_reflection_base,
+                              only_if_error_for_reflection=args.penalty_reflection_only_if_error,
                               penalty_thought_contam=args.penalty_thought_contam)
 
     # logging (train progress)
@@ -728,6 +737,7 @@ def main():
 
         # P1‑1: 为 approx_kl（policy vs old）做长度加权累计
         approx_kl_sum = 0.0
+        kl_newref_sum = 0.0
         tok_sum_ppo   = 0.0
 
         for mb_idx, mb_exps in enumerate(mb_list, 1):
@@ -742,7 +752,8 @@ def main():
 
             # Phase 3: KL shaping with current kl_coef
             final_rewards = [float(e.final_reward) for e in mb_exps]
-            out3 = build_kl_rewards(flat_old, flat_ref, lens, final_rewards, kl_coef=args.kl_coef)
+            # 仅做样本级奖励分配；KL 惩罚改成在 PPO loss（new vs ref）里计算
+            out3 = build_kl_rewards(flat_old, flat_ref, lens, final_rewards, kl_coef=0.0)
             r_t = out3["r_t"]; kl_t = out3["kl_t"]
 
             # Phase 4: GAE with baseline scaling
@@ -754,16 +765,7 @@ def main():
             values_for_adv = baseline_s * values_old
             adv, ret = gae(rewards=r_t.to(values_old.device), values=values_for_adv,
                            lens=lens, gamma=args.gamma, lam=args.lam)
-            # ★ Advantage normalization：收缩去均值 + 归一化（更稳）
-            with torch.no_grad():
-                mu  = adv.mean()
-                std = adv.std(unbiased=False).clamp_min(1e-8)
-            adv = (adv - args.adv_tau * mu) / std
-            # 可选：限制剩余整体偏移，防止整批单边推进过猛
-            with torch.no_grad():
-                m = adv.mean()
-                delta = m.clamp(min=-args.adv_mean_cap, max=args.adv_mean_cap)
-            adv = adv - delta
+            # GAE() 已做全局标准化，这里不再二次处理
 
             # 构造 value 权重（仅在 action token 上回归）
             rmask = batch["response_mask"][:, 1:].to(dev).bool()
@@ -784,7 +786,7 @@ def main():
             if "reflection_mask" in batch:
                 W = W + _get("reflection_mask")[:, 1:].float() * float(w_reflection)
             value_weights_flat = W[rmask].contiguous()
-            values_for_clip = values_for_adv.detach()
+            values_for_clip = values_old.detach()   # clip anchor 必须是未缩放的旧值
 
             # 与 ppo_core 里的 N_mask 保持一致
             N_mask = int(rmask.sum().item())
@@ -801,6 +803,7 @@ def main():
                     optimizer=optimizer,
                     batch=batch,
                     old_logp=flat_old.detach(),
+                    ref_logp=flat_ref.detach(),
                     values=values_for_clip,
                     adv=adv.detach(),
                     ret=ret.detach(),
@@ -814,6 +817,7 @@ def main():
                     value_loss_type=args.value_loss_type,
                     value_huber_delta=args.value_huber_delta,
                     fit_value_only=(stage == "B"),
+                    kl_loss_coef=float(args.kl_coef),
                 )
                 if "pre_zero_grad" in sig_params:
                     kwargs5["pre_zero_grad"] = pre_zero
@@ -844,8 +848,10 @@ def main():
 
             # P1‑1: 累计 approx_kl（policy vs old），做长度加权
             for st in step_logs_ppo:
-                approx_kl_sum += float(st.get("approx_kl", 0.0)) * float(st.get("sum_mask", 1.0))
-                tok_sum_ppo   += float(st.get("sum_mask", 1.0))
+                w = float(st.get("sum_mask", 1.0))
+                approx_kl_sum += float(st.get("approx_kl", 0.0)) * w   # new vs old（诊断）
+                kl_newref_sum += float(st.get("kl_new_ref_abs", 0.0)) * w  # new vs ref（自适应）
+                tok_sum_ppo   += w
 
             # 控制 JSON 体积：不在 micro_batches[*].ppo 内重复写 grad_groups
             ppo_last = dict(step_logs_ppo[-1])
@@ -873,18 +879,19 @@ def main():
         # —— Adaptive KL after this iter ——
         kl_mean_iter   = (kl_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0      # 诊断：policy-ref
         kl_signed_iter = (kl_signed_acc / max(1, kl_tok)) if kl_tok > 0 else 0.0
-        approx_kl_iter = (approx_kl_sum / max(1.0, tok_sum_ppo))               # ★ 核心：policy-old
+        approx_kl_iter = (approx_kl_sum / max(1.0, tok_sum_ppo))               # 诊断：new vs old
+        kl_newref_iter = (kl_newref_sum / max(1.0, tok_sum_ppo))               # 自适应：new vs ref
         adapt_msg = ""
         if args.kl_adapt:
             hi = args.kl_target * 1.2
             lo = args.kl_target * 0.8
             old_coef = args.kl_coef
-            if approx_kl_iter > hi:
+            if kl_newref_iter > hi:
                 args.kl_coef = min(args.kl_coef * args.kl_up_mul, args.kl_max)
-                adapt_msg = f"↑approx_kl ({approx_kl_iter:.4f} > {hi:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
-            elif approx_kl_iter < lo:
+                adapt_msg = f"↑KL(new,ref) ({kl_newref_iter:.4f} > {hi:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
+            elif kl_newref_iter < lo:
                 args.kl_coef = max(args.kl_coef / max(1e-8, args.kl_down_div), args.kl_min)
-                adapt_msg = f"↓approx_kl ({approx_kl_iter:.4f} < {lo:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
+                adapt_msg = f"↓KL(new,ref) ({kl_newref_iter:.4f} < {lo:.4f}) coef {old_coef:.4g}->{args.kl_coef:.4g}"
 
         # —— logging ——
         mem = _cuda_mem_snapshot()
@@ -899,6 +906,7 @@ def main():
             "kl_mean_iter": round(kl_mean_iter, 6),          # 非负
             "kl_signed_iter": round(kl_signed_iter, 6),      # 诊断用
             "approx_kl_iter": round(approx_kl_iter, 6),
+            "kl_newref_iter": round(kl_newref_iter, 6),
             "kl_coef": round(args.kl_coef, 6),
             "lr": cur_lr, "global_step": global_step,
             "gpu_mem": mem,
@@ -917,7 +925,7 @@ def main():
         logf.write(json.dumps(out_line, ensure_ascii=False) + "\n"); logf.flush()
 
         last = mb_logs[-1]["ppo"] if mb_logs else {}
-        print(f"[iter {it}] approx_kl={approx_kl_iter:.6f} (ref_kl={kl_mean_iter:.6f}) coef={args.kl_coef:.4g} "
+        print(f"[iter {it}] approx_kl={approx_kl_iter:.6f} KL(new,ref)={kl_newref_iter:.6f} (ref_kl={kl_mean_iter:.6f}) coef={args.kl_coef:.4g} "
               f"loss={last.get('loss', 0):.4f} lr={cur_lr:.2e} "
               f"mem={mem['alloc_gb']:.2f}/{mem['reserved_gb']:.2f}GB "
               f"phases={phase_counts} errs={err_counts} mirrors={n_mirrors} {adapt_msg}")

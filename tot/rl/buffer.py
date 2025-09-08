@@ -41,6 +41,10 @@ class Experience:
 
     # 额外元信息
     meta: Dict[str, Any]
+    # 可选相位掩码（与 input_ids 对齐；仅 response 段可能为 1）
+    thought_mask: Optional[torch.Tensor] = None
+    action_mask: Optional[torch.Tensor] = None
+    reflection_mask: Optional[torch.Tensor] = None
 
     def to(self, device: torch.device) -> "Experience":
         """移动张量字段到指定 device（不改变 final_reward/meta/qid/phase）。"""
@@ -53,6 +57,9 @@ class Experience:
             resp_len=self.resp_len,
             final_reward=self.final_reward,
             meta=dict(self.meta),
+            thought_mask=(self.thought_mask.to(device) if self.thought_mask is not None else None),
+            action_mask=(self.action_mask.to(device) if self.action_mask is not None else None),
+            reflection_mask=(self.reflection_mask.to(device) if self.reflection_mask is not None else None),
         )
 
 
@@ -90,16 +97,26 @@ def pack_experience(
     # concat(prompt, response)
     input_ids = torch.cat([prompt_ids, resp_ids], dim=0)
 
-    # attention mask：非 pad 位置为 1（这里按“拼接后完全非 pad”的默认假设，
-    # 如果上游 prompt_ids/resp_ids 含 pad（极少见），仍能正确处理）
-    pad_id = _ensure_pad_id(tokenizer)
-    attention_mask = (input_ids != pad_id).long()
+    # 更稳：全 1（拼接后无真实 pad）
+    attention_mask = torch.ones_like(input_ids, dtype=torch.long)
 
     # response mask：只覆盖“新生成”的段
     response_mask = torch.zeros_like(input_ids, dtype=torch.long)
     resp_len = int(resp_ids.size(0))
     if resp_len > 0:
         response_mask[-resp_len:] = 1
+
+    # 三相位掩码：仅在 response 段置 1
+    tmask = torch.zeros_like(input_ids, dtype=torch.long)
+    amask = torch.zeros_like(input_ids, dtype=torch.long)
+    rmask = torch.zeros_like(input_ids, dtype=torch.long)
+    if resp_len > 0:
+        if phase in ("thought", "thought_mirror"):
+            tmask[-resp_len:] = 1
+        elif phase == "action":
+            amask[-resp_len:] = 1
+        elif phase == "reflection":
+            rmask[-resp_len:] = 1
 
     meta = dict(extra_meta or {})
     meta.update({
@@ -117,4 +134,7 @@ def pack_experience(
         resp_len=resp_len,
         final_reward=float(reward),
         meta=meta,
+        thought_mask=tmask,
+        action_mask=amask,
+        reflection_mask=rmask,
     )
