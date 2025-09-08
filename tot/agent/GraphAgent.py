@@ -1711,6 +1711,24 @@ class GraphAgent:
     def _reflection_text_prompt(
         self, node: SearchNode, fail_action: dict, obs: str, attempt: int
     ) -> str:
+        # ---- JSON cheat sheet & examples for parse errors (English-only) ----
+        def _json_cheatsheet_en() -> str:
+            # All examples are strictly one line, one object, double quotes, args is an object.
+            lines = [
+                "JSON Quick Reference (single-line only):",
+                '{"name":"RetrieveNode","args":{"keyword":"<keyword>"}}',
+                '{"name":"Hop","args":{"src":["<id>"],"rel":"<relation>","k":1,"reverse":false}}',
+                '{"name":"NodeFeature","args":{"ids":["<id>"],"attr":"<feature-name>"}}',
+                '{"name":"Finish","args":{"final answer":"<your final answer>"}}',
+                "",
+                "Rules:",
+                "- Output exactly one JSON object on a single line (no code fences, no extra prose).",
+                '- Use double quotes only; "args" must be an object (not a string).',
+                "- Allowed names: RetrieveNode | Hop | NodeFeature | Finish.",
+                "- Make the smallest change needed; do not repeat a previous action signature.",
+            ]
+            return "\n".join(lines)
+
         # ⑵ 取出最近一次合法 Observation（若有）
         last_choices = node.state.get("last_valid_obs", "")
         if last_choices and last_choices not in node.scratchpad:
@@ -1720,7 +1738,15 @@ class GraphAgent:
 
         last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
-        header = (
+
+        # Detect parse error (prefer the state flag; fall back to the observation string).
+        _is_parse_err = (
+            node.state.get("last_err_code") == "parse"
+            or ("parse error" in (obs or "").lower())
+            or ("could not parse your json" in (obs or "").lower())
+        )
+
+        header_core = (
             "You seem stuck.\n\n"
             f"Depth = {node.depth}\u2009Reflection attempt #{attempt}\n"
             f"Last valid Action \u2192 {last_valid}\n"
@@ -1737,6 +1763,12 @@ class GraphAgent:
             "   • INCREMENTAL ONLY: change the smallest possible piece (e.g., toggle `reverse`, change `rel`, pick exactly one id).\n"
             "2) ONE corrected Action JSON (incremental-only, change only what is necessary). If you can answer now, output the exact Finish JSON with `final answer`.\n\n"
         )
+        # Prepend the English JSON cheat sheet when and only when the failure was a parse error.
+        # NOTE: `header` is never formatted downstream; placeholders such as
+        # {retr_clause} remain literal. If future changes need formatting,
+        # apply `.format()` to `header_core` *before* prepending the cheat sheet
+        # to avoid KeyError from the braces in the examples.
+        header = (_json_cheatsheet_en() + "\n" + header_core) if _is_parse_err else header_core
 
         example_block = r"""
 example of refelction of duplicate_thought:
@@ -2023,6 +2055,8 @@ Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, De
             except (json.JSONDecodeError, ValueError) as e:
                 parsing_failed = True
                 ob = "parse error: Could not parse your JSON."
+                # Mark the last error for the reflection phase to detect and show the JSON cheat sheet.
+                current.state["last_err_code"] = "parse"
                 stage = self.stage_mgr.stack[-1]
                 raw_line = str(aline) if "aline" in locals() else "<unavailable>"
                 delta_inc = (
