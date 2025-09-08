@@ -24,7 +24,15 @@ Tokens:
 - symptoms
 - Vomiting
 assistant: {"relations": [["symptoms","of","Vomiting"]]}
+
+Example 4 >>
+Query: Can you count how many compounds are there like Xylotrate?
+Tokens:
+- Compound
+- Xylotrate
+assistant: {"relations": [["Compound","like","Xylotrate"]]}
 """.strip()
+
 
 # 关键词抽取 few-shots（可选）
 KEYWORD_FEWSHOTS = 'Example 1 >>Query: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "TCTE1", "strand of hair"],Example 2 >>Query: "what is the symptoms of disease Vomiting?"\nA: ["symptoms", "Vomiting"]'
