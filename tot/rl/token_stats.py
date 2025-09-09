@@ -162,10 +162,13 @@ def _logp_from_hidden_timechunked_via_forward(
     pc = max(1, int(pos_chunk or int(os.getenv("TOT_LSE_TCHUNK", "512"))))
     outs = []
     ldev = base_clm.lm_head.weight.device  # 量化层所在设备
+    comp_dtype = getattr(getattr(base_clm.lm_head, "weight", None), "dtype", None)
 
     for i0 in range(0, N, pc):
         i1 = min(N, i0 + pc)
         hs = h2[i0:i1].to(ldev, non_blocking=True)
+        if comp_dtype in (torch.float16, torch.bfloat16, torch.float32):
+            hs = hs.to(dtype=comp_dtype)
         logits = base_clm.lm_head(hs)                 # [pc, V]（量化层前向）
         ids = t2[i0:i1].to(logits.device)
         tgt = logits.gather(1, ids.unsqueeze(-1)).squeeze(-1).to(acc_dtype)   # [pc]
@@ -265,7 +268,8 @@ def _logp_from_hidden_chunked(
         s = s * torch.exp(m - m_new) + torch.exp(lc - m_new.unsqueeze(-1)).sum(dim=-1)
         m = m_new
 
-    lse_vec = (m + torch.log(s + 1e-20))       # [N]
+    eps = torch.finfo(acc_dtype).tiny
+    lse_vec = m + torch.log(s + eps)       # [N]
     if reshape_back:
         lse = lse_vec.reshape(B, Lm1)          # [B, L-1]
         return tgt_logits.to(acc_dtype) - lse
@@ -276,29 +280,84 @@ def _logp_from_hidden_chunked(
 
 def _forward_backbone_hidden_only(clm, input_ids, attention_mask):
     """
-    只调用 backbone（.model）拿 last_hidden_state，避免 CausalLM 头部构造 [B,L,V]。
-    若无 .model（极少数模型），回退到 clm(..., output_hidden_states=True) 取 hidden_states[-1]。
+    只调用“骨干”模块拿 last_hidden_state，尽量避免走到顶层 CausalLM 以免构造 [B,L,V] logits。
+    - 逐层下钻常见字段：.pretrained_model -> .model -> .transformer/.base_model/.language_model/... 
+    - 若仍拿不到 last_hidden_state，再做保底回退（顶层 forward + output_hidden_states=True）
     """
-    if hasattr(clm, "model") and callable(getattr(clm.model, "forward", None)):
-        out = clm.model(
+
+    def _descend_to_backbone(m):
+        # 先解开 TRL/PEFT 包装
+        m = getattr(m, "pretrained_model", m)
+        visited = {id(m)}
+        # 常见的“下一层”字段
+        chain_fields = (
+            "model", "transformer", "base_model", "language_model",
+            "backbone", "gpt_neox"
+        )
+        # 连续向下下钻（最多 4 层，避免死循环）
+        for _ in range(4):
+            moved = False
+            for name in chain_fields:
+                child = getattr(m, name, None)
+                if child is not None and callable(getattr(child, "forward", None)) and id(child) not in visited:
+                    visited.add(id(child))
+                    m = child
+                    moved = True
+                    break
+            if not moved:
+                break
+        return m
+
+    bb = _descend_to_backbone(clm)
+    if int(os.getenv("TOT_DEBUG_BACKBONE", "0")) == 1:
+        print(f"[debug] backbone module = {type(bb).__name__}")
+
+    # 优先尝试在“骨干”上只取 hidden（不构造 logits）
+    try:
+        out = bb(
             input_ids=input_ids,
             attention_mask=attention_mask,
             use_cache=False,
             output_hidden_states=False,
             return_dict=True,
         )
-        h = out.last_hidden_state            # [B, L, H]
-    else:
-        # 罕见回退（会构造 logits；但 Llama/大多数模型都有 .model，不会走到这里）
-        out = clm(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        h = out.hidden_states[-1]            # [B, L, H]
-    return h
+    except TypeError:
+        # 一些自定义/老模型的 forward 签名不含这些参数
+        out = bb(input_ids=input_ids, attention_mask=attention_mask)
+
+    # 尝试多种返回形式
+    h = None
+    if hasattr(out, "last_hidden_state") and out.last_hidden_state is not None:
+        h = out.last_hidden_state
+    elif hasattr(out, "hidden_states") and out.hidden_states is not None:
+        h = out.hidden_states[-1]
+    elif isinstance(out, dict) and out.get("last_hidden_state", None) is not None:
+        h = out["last_hidden_state"]
+    elif isinstance(out, (tuple, list)) and len(out) > 0 and isinstance(out[0], torch.Tensor):
+        # 许多 backbone 的第 0 个返回就是 hidden
+        h = out[0]
+
+    if h is not None:
+        return h
+
+    # --- 保底回退：只有拿不到时才调用“顶层”并要求输出 hidden_states（会顺带构造 logits；尽量避免走到这里）---
+    out2 = clm(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        use_cache=False,
+        output_hidden_states=True,
+        return_dict=True,
+    )
+    if hasattr(out2, "hidden_states") and out2.hidden_states is not None:
+        return out2.hidden_states[-1]
+    if hasattr(out2, "last_hidden_state") and out2.last_hidden_state is not None:
+        return out2.last_hidden_state
+    if isinstance(out2, (tuple, list)) and len(out2) >= 3:
+        hs = out2[2]
+        if isinstance(hs, (tuple, list)) and len(hs) > 0 and isinstance(hs[-1], torch.Tensor):
+            return hs[-1]
+
+    raise RuntimeError("无法从模型前向获取 hidden states；请检查模型结构或设置 config.output_hidden_states=True。")
 
 
 @torch.no_grad()
@@ -341,7 +400,7 @@ def compute_old(
 
     # next-token 对齐
     targets = input_ids[:, 1:]               # [B, L-1]
-    mask    = response_mask[:, 1:].bool()    # [B, L-1]
+    mask    = (response_mask[:, 1:] & attention_mask[:, 1:]).bool()    # [B, L-1]
 
     if int(os.getenv("TOT_VERBOSE_LSE", "0")) == 1:
         chunk = max(1, int(os.getenv("TOT_LSE_CHUNK", "16384")))
@@ -350,13 +409,15 @@ def compute_old(
 
     # ---------- policy 分支：backbone -> chunked logp ----------
     policy.eval()
-    base_p = getattr(policy, "pretrained_model", policy)
-    hidden_p_full = _forward_backbone_hidden_only(base_p, input_ids, attention_mask)[:, :-1, :]
+    # hidden 取 policy 本身，确保 LoRA/adapter 生效
+    hidden_p_full = _forward_backbone_hidden_only(policy, input_ids, attention_mask)[:, :-1, :]
+    # lm_head 取底座或自身，二者通常等价
+    head_p = getattr(policy, "pretrained_model", policy)
     mask_p = mask.to(hidden_p_full.device)
     h_mask = hidden_p_full[mask_p]                            # [N, H]
     t_mask_p = targets.to(hidden_p_full.device)[mask_p]       # [N]
     flat_old = _logp_from_hidden_chunked(
-        base_clm=base_p,
+        base_clm=head_p,
         hidden_all=h_mask,
         targets=t_mask_p,
         chunk_size=None,
@@ -366,16 +427,21 @@ def compute_old(
     # value（若有 v_head）
     flat_val = None
     if hasattr(policy, "v_head") and (policy.v_head is not None):
-        # 确保 v_head 与 hidden 在同一设备（多卡 balanced 时必需）
+        # 设备 + dtype 对齐，避免量化层 dtype 报错
         try:
-            vdev = next(policy.v_head.parameters()).device
+            vparam = next(policy.v_head.parameters())
+            vdev = vparam.device
+            vdtype = vparam.dtype
         except Exception:
-            vdev = getattr(policy.v_head, "weight", hidden_p_full).device
+            vdev = hidden_p_full.device
+            vdtype = torch.float32
         if vdev != hidden_p_full.device:
             policy.v_head.to(hidden_p_full.device)
+            vdev = hidden_p_full.device
 
-        v_all = policy.v_head(hidden_p_full).squeeze(-1).float()  # [B, L-1]
-        flat_val = v_all[mask_p].contiguous()                     # [N]
+        h_v = hidden_p_full.to(device=vdev, dtype=vdtype)
+        v_all = policy.v_head(h_v).squeeze(-1).to(torch.float32)  # [B, L-1]
+        flat_val = v_all[mask_p].contiguous()                      # [N]
 
     # 立刻释放 policy 的中间量，缩峰值显存
     del hidden_p_full, h_mask
@@ -383,13 +449,15 @@ def compute_old(
 
     # ---------- ref 分支：同样逻辑 ----------
     ref.eval()
-    base_r = getattr(ref, "pretrained_model", ref)
-    hidden_r_full = _forward_backbone_hidden_only(base_r, input_ids, attention_mask)[:, :-1, :]
+    # hidden 取 ref 本身（若有适配器）
+    hidden_r_full = _forward_backbone_hidden_only(ref, input_ids, attention_mask)[:, :-1, :]
+    # lm_head 取底座或自身
+    head_r = getattr(ref, "pretrained_model", ref)
     mask_r = mask.to(hidden_r_full.device)
     h_mask = hidden_r_full[mask_r]                            # [N, H]
     t_mask_r = targets.to(hidden_r_full.device)[mask_r]
     flat_ref = _logp_from_hidden_chunked(
-        base_clm=base_r,
+        base_clm=head_r,
         hidden_all=h_mask,
         targets=t_mask_r,
         chunk_size=None,
