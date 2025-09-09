@@ -366,6 +366,14 @@ def compute_old(
     # value（若有 v_head）
     flat_val = None
     if hasattr(policy, "v_head") and (policy.v_head is not None):
+        # 确保 v_head 与 hidden 在同一设备（多卡 balanced 时必需）
+        try:
+            vdev = next(policy.v_head.parameters()).device
+        except Exception:
+            vdev = getattr(policy.v_head, "weight", hidden_p_full).device
+        if vdev != hidden_p_full.device:
+            policy.v_head.to(hidden_p_full.device)
+
         v_all = policy.v_head(hidden_p_full).squeeze(-1).float()  # [B, L-1]
         flat_val = v_all[mask_p].contiguous()                     # [N]
 
