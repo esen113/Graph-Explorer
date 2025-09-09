@@ -312,6 +312,15 @@ def _forward_backbone_hidden_only(clm, input_ids, attention_mask):
     if int(os.getenv("TOT_DEBUG_BACKBONE", "0")) == 1:
         print(f"[debug] backbone module = {type(bb).__name__}")
 
+    # 对齐输入到 backbone 起始设备（支持 balanced/sharded）
+    try:
+        start_dev = next(bb.parameters()).device
+    except StopIteration:
+        start_dev = input_ids.device  # 极少数无参模块
+    if input_ids.device != start_dev or attention_mask.device != start_dev:
+        input_ids = input_ids.to(start_dev, non_blocking=True)
+        attention_mask = attention_mask.to(start_dev, non_blocking=True)
+
     # 优先尝试在“骨干”上只取 hidden（不构造 logits）
     try:
         out = bb(
@@ -391,13 +400,6 @@ def compute_old(
     response_mask  = batch["response_mask"].long()
     lens_tensor    = batch.get("lens", response_mask.sum(dim=1).long())
 
-    # 设备对齐到 policy
-    dev = next(policy.parameters()).device
-    input_ids      = input_ids.to(dev)
-    attention_mask = attention_mask.to(dev)
-    response_mask  = response_mask.to(dev)
-    lens_tensor    = lens_tensor.to(dev)
-
     # next-token 对齐
     targets = input_ids[:, 1:]               # [B, L-1]
     mask    = (response_mask[:, 1:] & attention_mask[:, 1:]).bool()    # [B, L-1]
@@ -435,13 +437,10 @@ def compute_old(
         except Exception:
             vdev = hidden_p_full.device
             vdtype = torch.float32
-        if vdev != hidden_p_full.device:
-            policy.v_head.to(hidden_p_full.device)
-            vdev = hidden_p_full.device
-
         h_v = hidden_p_full.to(device=vdev, dtype=vdtype)
         v_all = policy.v_head(h_v).squeeze(-1).to(torch.float32)  # [B, L-1]
-        flat_val = v_all[mask_p].contiguous()                      # [N]
+        mask_v = mask.to(v_all.device)
+        flat_val = v_all[mask_v].contiguous()                      # [N]
 
     # 立刻释放 policy 的中间量，缩峰值显存
     del hidden_p_full, h_mask
