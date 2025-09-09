@@ -132,6 +132,50 @@ def _has_v_head(m) -> bool:
     return hasattr(m, "v_head") and getattr(m, "v_head") is not None
 
 
+def _logp_from_hidden_timechunked_via_forward(
+    base_clm,
+    hidden_all: torch.Tensor,   # [B,L-1,H] 或 [N,H]
+    targets: torch.Tensor,      # [B,L-1]   或 [N]
+    pos_chunk: int | None = None,
+    acc_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    # 整形到 [N,H] / [N]
+    if hidden_all.dim() == 3:
+        B, Lm1, H = hidden_all.shape
+        reshape_back = True
+        h2 = hidden_all.reshape(-1, H)
+        t2 = targets.reshape(-1)
+    else:
+        reshape_back = False
+        h2 = hidden_all
+        t2 = targets.view(-1)
+
+    N = int(h2.size(0))
+    if N == 0:
+        return (
+            torch.zeros((0,), dtype=acc_dtype, device=h2.device)
+            if not reshape_back
+            else torch.zeros((hidden_all.size(0), hidden_all.size(1)), dtype=acc_dtype, device=h2.device)
+        )
+
+    # 每次处理多少“位置”（而不是词表）：默认 TOT_LSE_TCHUNK=512
+    pc = max(1, int(pos_chunk or int(os.getenv("TOT_LSE_TCHUNK", "512"))))
+    outs = []
+    ldev = base_clm.lm_head.weight.device  # 量化层所在设备
+
+    for i0 in range(0, N, pc):
+        i1 = min(N, i0 + pc)
+        hs = h2[i0:i1].to(ldev, non_blocking=True)
+        logits = base_clm.lm_head(hs)                 # [pc, V]（量化层前向）
+        ids = t2[i0:i1].to(logits.device)
+        tgt = logits.gather(1, ids.unsqueeze(-1)).squeeze(-1).to(acc_dtype)   # [pc]
+        lse = torch.logsumexp(logits.to(acc_dtype), dim=-1)                   # [pc]
+        outs.append(tgt - lse)
+
+    logp_vec = torch.cat(outs, dim=0)
+    return logp_vec.reshape(B, Lm1) if reshape_back else logp_vec
+
+
 def _logp_from_hidden_chunked(
     base_clm,                      # CausalLM（可能是 Peft 包装），需暴露 .model 和 .lm_head
     hidden_all: torch.Tensor,      # [B, L-1, H]（已经对齐到 next-token）或 [N, H]
@@ -157,8 +201,9 @@ def _logp_from_hidden_chunked(
     # 2) 拿 lm_head 权重（和可选 bias）
     W: torch.Tensor = base_clm.lm_head.weight   # [V, H]
     if not torch.is_floating_point(W):
-        raise RuntimeError(
-            "lm_head.weight 不是浮点张量（可能被量化）。请确保 lm_head 保持在 fp16/bf16/fp32，或改用模块前向（会回退到全 V logits）。"
+        # 回退：时间维分块 + 直接前向（兼容 4/8bit 量化 lm_head）
+        return _logp_from_hidden_timechunked_via_forward(
+            base_clm, h, targets, pos_chunk=None, acc_dtype=acc_dtype
         )
     b: torch.Tensor | None = getattr(base_clm.lm_head, "bias", None)
     V = int(W.size(0))
@@ -192,7 +237,7 @@ def _logp_from_hidden_chunked(
         return tgt_logits.to(acc_dtype)
 
     # 函数参数优先，环境变量兜底；默认 16384
-    chunk = int(chunk_size or int(os.getenv("TOT_LSE_CHUNK", "16384")))
+    chunk = max(1, int(chunk_size or int(os.getenv("TOT_LSE_CHUNK", "16384"))))
 
     # 在线 LSE 的 (m, s)；用 acc_dtype（建议 float32）更稳
     m = torch.full((N,), float("-inf"), device=dev, dtype=acc_dtype)
@@ -297,17 +342,23 @@ def compute_old(
     # next-token 对齐
     targets = input_ids[:, 1:]               # [B, L-1]
     mask    = response_mask[:, 1:].bool()    # [B, L-1]
-    t_mask  = targets[mask]                  # [N]
+
+    if int(os.getenv("TOT_VERBOSE_LSE", "0")) == 1:
+        chunk = max(1, int(os.getenv("TOT_LSE_CHUNK", "16384")))
+        pc = max(1, int(os.getenv("TOT_LSE_TCHUNK", "512")))
+        print(f"[token_stats] LSE chunk={chunk}, T-chunk={pc}, acc_dtype={torch.float32}")
 
     # ---------- policy 分支：backbone -> chunked logp ----------
     policy.eval()
     base_p = getattr(policy, "pretrained_model", policy)
-    hidden_p_full = _forward_backbone_hidden_only(base_p, input_ids, attention_mask)[:, :-1, :]  # [B, L-1, H]
-    h_mask = hidden_p_full[mask]                              # [N, H]
+    hidden_p_full = _forward_backbone_hidden_only(base_p, input_ids, attention_mask)[:, :-1, :]
+    mask_p = mask.to(hidden_p_full.device)
+    h_mask = hidden_p_full[mask_p]                            # [N, H]
+    t_mask_p = targets.to(hidden_p_full.device)[mask_p]       # [N]
     flat_old = _logp_from_hidden_chunked(
         base_clm=base_p,
         hidden_all=h_mask,
-        targets=t_mask,
+        targets=t_mask_p,
         chunk_size=None,
         acc_dtype=torch.float32,
     ).contiguous()
@@ -316,7 +367,7 @@ def compute_old(
     flat_val = None
     if hasattr(policy, "v_head") and (policy.v_head is not None):
         v_all = policy.v_head(hidden_p_full).squeeze(-1).float()  # [B, L-1]
-        flat_val = v_all[mask].contiguous()                       # [N]
+        flat_val = v_all[mask_p].contiguous()                     # [N]
 
     # 立刻释放 policy 的中间量，缩峰值显存
     del hidden_p_full, h_mask
@@ -325,12 +376,14 @@ def compute_old(
     # ---------- ref 分支：同样逻辑 ----------
     ref.eval()
     base_r = getattr(ref, "pretrained_model", ref)
-    hidden_r_full = _forward_backbone_hidden_only(base_r, input_ids, attention_mask)[:, :-1, :]  # [B, L-1, H]
-    h_mask = hidden_r_full[mask]                              # [N, H]
+    hidden_r_full = _forward_backbone_hidden_only(base_r, input_ids, attention_mask)[:, :-1, :]
+    mask_r = mask.to(hidden_r_full.device)
+    h_mask = hidden_r_full[mask_r]                            # [N, H]
+    t_mask_r = targets.to(hidden_r_full.device)[mask_r]
     flat_ref = _logp_from_hidden_chunked(
         base_clm=base_r,
         hidden_all=h_mask,
-        targets=t_mask,
+        targets=t_mask_r,
         chunk_size=None,
         acc_dtype=torch.float32,
     ).contiguous()
