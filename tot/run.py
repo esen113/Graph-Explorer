@@ -149,6 +149,12 @@ def main():
     # 新增：推理时动态加载 LoRA
     ap.add_argument("--lora_dir", default=None,
                     help="LoRA 适配器目录或 HF Repo ID（仅 hf_local 时可选）")
+    ap.add_argument("--peft_subfolder", default=None,
+                    help="当 lora_dir 为 HF 仓库时的子目录，如 step_000030_upload")
+    ap.add_argument("--peft_revision", default=None,
+                    help="当 lora_dir 为 HF 仓库时的 revision（tag/branch/commit）")
+    ap.add_argument("--lora_step", type=int, default=None,
+                    help="语法糖：如 30 将映射为 step_000030_upload（除非显式指定 --peft_subfolder）")
 
     args = ap.parse_args()
 
@@ -167,11 +173,16 @@ def main():
         os.environ["OPENAI_API_KEY"] = args.openai_api_key
         llm = get_llm("openai", api_key=args.openai_api_key, model=args.llm_version)
     elif args.llm_backend == "hf_local":
+        subfolder = args.peft_subfolder
+        if subfolder is None and args.lora_step is not None:
+            subfolder = f"step_{args.lora_step:06d}_upload"
         llm = get_llm(
             "hf_local",
             model_path=args.model_path,
             load_in_4bit=args.load_in_4bit,
-            lora_dir=args.lora_dir
+            lora_dir=args.lora_dir,
+            peft_subfolder=subfolder,
+            peft_revision=args.peft_revision,
         )
     else:
         llm = get_llm("hf_chat",  model_path=args.model_path, load_in_4bit=args.load_in_4bit)
