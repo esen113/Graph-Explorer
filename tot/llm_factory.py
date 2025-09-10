@@ -4,6 +4,7 @@ from transformers import (
     BitsAndBytesConfig,
     pipeline,
 )
+# 顶层不强依赖 peft；只在需要挂 LoRA 时再导入，避免没装 peft 的环境也报错
 from accelerate import init_empty_weights, infer_auto_device_map
 import torch
 
@@ -86,7 +87,9 @@ class OpenAIWrapper:
 
 
 class HFWrapper:
-    def __init__(self, model_path, fp16=True, max_gpu_mem="24GiB", load_in_4bit=False):
+    def __init__(self, model_path, fp16=True, max_gpu_mem="24GiB",
+                 load_in_4bit=False, lora_dir=None, merge_lora=False,
+                 peft_revision=None, peft_subfolder=None):
         dtype = torch.float16 if fp16 else torch.bfloat16
 
         self.tok = AutoTokenizer.from_pretrained(
@@ -127,6 +130,32 @@ class HFWrapper:
                 device_map=device_map,
                 trust_remote_code=True,
             )
+
+        # ---- 可选：挂载 LoRA 适配器（推理时使用）----
+        if lora_dir is None:
+            # 允许用环境变量不改命令即可切换
+            lora_dir = os.getenv("LORA_ADAPTER") or os.getenv("PEFT_ADAPTER")
+        if lora_dir:
+            try:
+                from peft import PeftModel
+            except Exception as e:
+                raise RuntimeError(
+                    "LoRA requested but `peft` is not installed. "
+                    "Please `pip install peft>=0.11`."
+                ) from e
+            print(f"[HFWrapper] attach LoRA adapter from {lora_dir}")
+            # 直接把 LoRA 加到当前已加载好的基座（4bit 或全精都可）
+            self.model = PeftModel.from_pretrained(
+                self.model, lora_dir,
+                revision=peft_revision, subfolder=peft_subfolder
+            )
+            # 如需导出整模，仅在非 4bit 时尝试 merge；默认不合并，仅推理即可
+            if (not load_in_4bit) and bool(merge_lora):
+                try:
+                    self.model = self.model.merge_and_unload()
+                    print("[HFWrapper] LoRA merged into base weights.")
+                except Exception as e:
+                    print("[HFWrapper][warn] merge failed; keep PEFT:", e)
         # 确保 KV‑cache 打开
         if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
             self.model.config.use_cache = True

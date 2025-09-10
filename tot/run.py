@@ -146,6 +146,9 @@ def main():
     ap.add_argument("--load_in_4bit", action="store_true")
     ap.add_argument("--max_combo", type=int, default=2048)
     ap.add_argument("--max_hops", type=int, default=8)
+    # 新增：推理时动态加载 LoRA
+    ap.add_argument("--lora_dir", default=None,
+                    help="LoRA 适配器目录或 HF Repo ID（仅 hf_local 时可选）")
 
     args = ap.parse_args()
 
@@ -164,7 +167,12 @@ def main():
         os.environ["OPENAI_API_KEY"] = args.openai_api_key
         llm = get_llm("openai", api_key=args.openai_api_key, model=args.llm_version)
     elif args.llm_backend == "hf_local":
-        llm = get_llm("hf_local", model_path=args.model_path, load_in_4bit=args.load_in_4bit)
+        llm = get_llm(
+            "hf_local",
+            model_path=args.model_path,
+            load_in_4bit=args.load_in_4bit,
+            lora_dir=args.lora_dir
+        )
     else:
         llm = get_llm("hf_chat",  model_path=args.model_path, load_in_4bit=args.load_in_4bit)
 
