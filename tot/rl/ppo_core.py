@@ -178,6 +178,7 @@ def update_minibatch(
     value_huber_delta: float = 1.0,
     fit_value_only: bool = False,                   # 仅训练 value head
     kl_loss_coef: float = 0.0,                      # KL(new,ref) 的 loss 系数
+    loss_divisor: float = 1.0,                      # ★ Patch B: 梯度累积下等效大 batch
 ) -> Dict[str, float]:
     """
     对一个 mini-batch（已右对齐 pad，带 response_mask）执行一次 PPO 更新。
@@ -220,8 +221,32 @@ def update_minibatch(
             f"value_weights 长度不匹配：sum(mask)={N_mask}, value_weights={value_weights.numel()}"
         )
 
+    # ★ 若本 micro-batch 没有有效 token，直接早退（不做反向/不 step）
+    if N_mask == 0:
+        return {
+            "loss": 0.0,
+            "loss_policy": 0.0,
+            "loss_value": 0.0,
+            "loss_entropy": 0.0,
+            "entropy": 0.0,
+            "approx_kl": 0.0,
+            "approx_kl_linear": 0.0,
+            # ref_logp 可能非空但形状不匹配；此处直接置 0 最稳
+            "kl_new_ref_abs": 0.0,
+            "clipfrac": 0.0,
+            "ratio_mean": 1.0,
+            "grad_norm": float("nan"),
+            "sum_mask": 0.0,
+            "sum_lens": float(sum(int(x) for x in lens)),
+            "value_elems": 0.0,
+            "value_loss_type": value_loss_type,
+            "value_masked_frac": 0.0,
+            "nan_skip": True,    # 作为“跳过”标记（训练脚本已有统计）
+            "did_step": False,
+            "grad_groups": [],
+        }
+
     # ---- 模式 & autocast ----
-    base = _base_model(model)
     model.train()
 
     use_amp = (device.type == "cuda" and autocast_dtype is not None)
@@ -231,61 +256,75 @@ def update_minibatch(
     if pre_zero_grad:
         optimizer.zero_grad(set_to_none=True)
 
+    compute_v_only = bool(fit_value_only)
     # ---- 前向 ----
     with amp_ctx:
         # 仅取 backbone hidden，避免构造 [B,L-1,V]
         hidden_all = _forward_backbone_hidden_only(model, input_ids, attention_mask)[:, :-1, :]  # [B,L-1,H]
-        mask_dev = m.to(hidden_all.device)
-        h_mask = hidden_all[mask_dev]                            # [N,H]
-        t_mask = targets.to(hidden_all.device)[mask_dev]         # [N]
-
-        base = _base_model(model)
-
-        # 用分块 logsumexp 计算 new_logp
-        new_logp = _logp_from_hidden_chunked(
-            base_clm=base,
-            hidden_all=h_mask,
-            targets=t_mask,
-            chunk_size=_chunk_size_from_env(),
-            acc_dtype=torch.float32,
-        ).contiguous()                                           # [N]
-
-        # --- debug guard：检查 N/V、范围与有限性
-        vocab_size = base.lm_head.weight.size(0)
-        _debug_check_logits_targets(new_logp, t_mask.view(-1), vocab_size)
-
-        # ----- KL(new, ref) penalty on log-probs -----
-        if ref_logp is not None and float(kl_loss_coef) > 0.0:
-            ref_logp = _as_1d_float(ref_logp.to(device), "ref_logp")
-            if ref_logp.numel() != new_logp.numel():
-                raise ValueError(f"ref_logp mismatch: {ref_logp.numel()} vs {new_logp.numel()}")
-            kl_new_ref = 0.5 * (new_logp - ref_logp).pow(2).mean()
-        else:
-            kl_new_ref = torch.tensor(0.0, device=device)
-
-        # 熵正则：仅当 ent_coef>0 再算
-        if float(ent_coef) > 0.0 and h_mask.numel() > 0:
-            ent_mean = _entropy_from_hidden_chunked(
-                base_clm=base, h_mask=h_mask, chunk_size=_chunk_size_from_env(), acc_dtype=torch.float32
-            )
-        else:
-            ent_mean = torch.tensor(0.0, device=device)
-
+        mask_dev = m.to(hidden_all.device, non_blocking=True)
         # value head（若存在）
         new_v = None
         if _has_v_head(model) and (hidden_all is not None):
             if model.v_head.weight.device != hidden_all.device:
                 model.v_head.to(hidden_all.device)
-            v_all = model.v_head(hidden_all).squeeze(-1)       # [B, L-1]
-            new_v = v_all[mask_dev].float()                    # [N]
+            # ★ Patch A: 对齐 v_head 输入 dtype 到权重 dtype，AMP/多卡下更稳
+            _v_dtype = model.v_head.weight.dtype
+            h_v = hidden_all.to(dtype=_v_dtype)
+            v_all = model.v_head(h_v).squeeze(-1)              # [B, L-1]
+            new_v = v_all[mask_dev].to(torch.float32)          # [N]
+
+        # --- policy 分支：仅在非 value-only 时计算 ---
+        base = _base_model(model)
+        if not compute_v_only:
+            h_mask = hidden_all[mask_dev]                            # [N,H]
+            t_mask = targets.to(hidden_all.device)[mask_dev]         # [N]
+
+            # 用分块 logsumexp 计算 new_logp
+            new_logp = _logp_from_hidden_chunked(
+                base_clm=base,
+                hidden_all=h_mask,
+                targets=t_mask,
+                chunk_size=_chunk_size_from_env(),
+                acc_dtype=torch.float32,
+            ).contiguous()                                           # [N]
+
+            # --- debug guard：检查 N/V、范围与有限性
+            vocab_size = base.lm_head.weight.size(0)
+            _debug_check_logits_targets(new_logp, t_mask.view(-1), vocab_size)
+
+            # ----- KL(new, ref) penalty on log-probs -----
+            if ref_logp is not None and float(kl_loss_coef) > 0.0:
+                ref_logp = _as_1d_float(ref_logp.to(device), "ref_logp")
+                if ref_logp.numel() != new_logp.numel():
+                    raise ValueError(f"ref_logp mismatch: {ref_logp.numel()} vs {new_logp.numel()}")
+                kl_new_ref = 0.5 * (new_logp - ref_logp).pow(2).mean()
+            else:
+                kl_new_ref = torch.tensor(0.0, device=device)
+
+            # 熵正则：仅当 ent_coef>0 再算
+            if float(ent_coef) > 0.0 and h_mask.numel() > 0:
+                ent_mean = _entropy_from_hidden_chunked(
+                    base_clm=base, h_mask=h_mask, chunk_size=_chunk_size_from_env(), acc_dtype=torch.float32
+                )
+            else:
+                ent_mean = torch.tensor(0.0, device=device)
+        else:
+            # ★ value-only：不算 policy，避免额外显存/算力
+            new_logp   = old_logp.detach()   # ratio=1，approx_kl=0
+            kl_new_ref = torch.tensor(0.0, device=device)
+            ent_mean   = torch.tensor(0.0, device=device)
 
     # ---- PPO 损失（float32）----
-    # 避免 torch.exp 溢出：先对差值做 clamp 再求指数
-    delta = (new_logp - old_logp).clamp(-20, 20)               # [N]
-    ratio = torch.exp(delta)                                   # [N]
-    surr1 = ratio * adv
-    surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
-    loss_pg = -torch.min(surr1, surr2).mean()
+    if not compute_v_only:
+        # 避免 torch.exp 溢出：先对差值做 clamp 再求指数
+        ratio_delta = (new_logp - old_logp).clamp(-20, 20)         # [N]
+        ratio = torch.exp(ratio_delta)                             # [N]
+        surr1 = ratio * adv
+        surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
+        loss_pg = -torch.min(surr1, surr2).mean()
+    else:
+        ratio = torch.ones_like(old_logp)
+        loss_pg = torch.tensor(0.0, device=device)
 
     if new_v is None:
         loss_v = torch.tensor(0.0, device=device)
@@ -323,6 +362,11 @@ def update_minibatch(
         loss = loss_pg + vf_coef * loss_v + ent_coef * loss_ent + kl_loss_coef * kl_new_ref
 
     # ---- 反传 ----
+    # ★ Patch B: 累积时除以 acc_steps，保持等效学习率不变
+    _ld = float(loss_divisor) if loss_divisor is not None else 1.0
+    if _ld != 1.0:
+        loss = loss / _ld
+
     loss.backward()
 
     # ---- （新增）按 param_group 统计梯度，发生在 clip/step 之前 ----
