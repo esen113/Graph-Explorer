@@ -266,7 +266,8 @@ def update_minibatch(
             hidden_all = hidden_all.detach()
         else:
             hidden_all = _forward_backbone_hidden_only(model, input_ids, attention_mask)[:, :-1, :]  # [B,L-1,H]
-        mask_dev = m.to(hidden_all.device, non_blocking=True)
+        work_dev = hidden_all.device  # ★ 统一工作设备
+        mask_dev = m.to(work_dev, non_blocking=True)
         # value head（若存在）
         new_v = None
         if _has_v_head(model) and (hidden_all is not None):
@@ -299,12 +300,12 @@ def update_minibatch(
 
             # ----- KL(new, ref) penalty on log-probs -----
             if ref_logp is not None and float(kl_loss_coef) > 0.0:
-                ref_logp = _as_1d_float(ref_logp.to(device), "ref_logp")
+                ref_logp = _as_1d_float(ref_logp.to(work_dev), "ref_logp")
                 if ref_logp.numel() != new_logp.numel():
                     raise ValueError(f"ref_logp mismatch: {ref_logp.numel()} vs {new_logp.numel()}")
                 kl_new_ref = 0.5 * (new_logp - ref_logp).pow(2).mean()
             else:
-                kl_new_ref = torch.tensor(0.0, device=device)
+                kl_new_ref = torch.tensor(0.0, device=work_dev)
 
             # 熵正则：仅当 ent_coef>0 再算
             if float(ent_coef) > 0.0 and h_mask.numel() > 0:
@@ -312,18 +313,27 @@ def update_minibatch(
                     base_clm=base, h_mask=h_mask, chunk_size=_chunk_size_from_env(), acc_dtype=torch.float32
                 )
             else:
-                ent_mean = torch.tensor(0.0, device=device)
+                ent_mean = torch.tensor(0.0, device=work_dev)
         else:
             # ★ value-only：不算 policy，避免额外显存/算力；ratio=1，loss_pg=0，ent_mean=0
-            new_logp   = old_logp.detach()   # ratio=1，approx_kl=0
-            kl_new_ref = torch.tensor(0.0, device=device)
-            ent_mean   = torch.tensor(0.0, device=device)
+            new_logp   = old_logp.detach().to(work_dev)   # ratio=1，approx_kl=0
+            kl_new_ref = torch.tensor(0.0, device=work_dev)
+            ent_mean   = torch.tensor(0.0, device=work_dev)
 
     # --- 及时释放中间张量以压峰值显存 ---
     if not compute_v_only:
         del h_mask
     del hidden_all
     # torch.cuda.empty_cache()  # 调试 OOM 时再打开
+
+    # ★★★ 统一所有标量/向量设备到 work_dev
+    old_logp = old_logp.to(work_dev)
+    adv      = adv.to(work_dev)
+    ret      = ret.to(work_dev)
+    if values is not None:
+        values = values.to(work_dev)
+    if value_weights is not None:
+        value_weights = value_weights.to(work_dev)
 
     # ---- PPO 损失（float32）----
     ratio = torch.ones_like(old_logp)
@@ -335,10 +345,10 @@ def update_minibatch(
         surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
         loss_pg = -torch.min(surr1, surr2).mean()
     else:
-        loss_pg = torch.tensor(0.0, device=device)
+        loss_pg = torch.tensor(0.0, device=work_dev)
 
     if new_v is None:
-        loss_v = torch.tensor(0.0, device=device)
+        loss_v = torch.tensor(0.0, device=work_dev)
         v_unred = None
         v_elems = 0.0
     else:
@@ -366,7 +376,7 @@ def update_minibatch(
 
     loss_ent = -ent_mean
     if fit_value_only:
-        loss_pg_eff = torch.tensor(0.0, device=device)
+        loss_pg_eff = torch.tensor(0.0, device=work_dev)
         loss = vf_coef * loss_v + ent_coef * loss_ent + kl_loss_coef * kl_new_ref
     else:
         loss_pg_eff = loss_pg
@@ -451,7 +461,7 @@ def update_minibatch(
         clipfrac = torch.mean((torch.abs(ratio - 1.0) > clip).float()).item()
         approx_kl_linear = torch.mean((old_logp - new_logp)).item()
         if ref_logp is not None and ref_logp.numel() == new_logp.numel():
-            kl_new_ref_abs = float((new_logp - ref_logp).abs().mean().item())
+            kl_new_ref_abs = float((new_logp - ref_logp.to(new_logp.device)).abs().mean().item())
         else:
             kl_new_ref_abs = 0.0
 
