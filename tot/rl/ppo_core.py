@@ -4,7 +4,7 @@ Phase 5: 最小 PPO 单次 mini-batch 更新（ratio-clip），显存友好版�
 
 关键点 & 本版更新
 - 仅在 response tokens 上计算 log p(y|x)：
-    先 log_softmax 再 gather（等价于 cross_entropy，更易调试）
+    只算目标词 + 词表分块 logsumexp（流式 LSE）
   避免对 [B, L-1, V] 全时序/全词表做 log_softmax。
 - 熵正则可选分块计算，默认关闭 (ent_coef=0.0) 以进一步压峰值。
 - 优先走 base.model（backbone）拿 last_hidden_state；拿不到时回退到
@@ -30,7 +30,6 @@ from .token_stats import (
     _has_v_head,
     _forward_backbone_hidden_only,
     _logp_from_hidden_chunked,
-    _logp_from_hidden_timechunked_via_forward,  # 量化 lm_head 的回退
 )
 
 
@@ -260,7 +259,13 @@ def update_minibatch(
     # ---- 前向 ----
     with amp_ctx:
         # 仅取 backbone hidden，避免构造 [B,L-1,V]
-        hidden_all = _forward_backbone_hidden_only(model, input_ids, attention_mask)[:, :-1, :]  # [B,L-1,H]
+        if bool(fit_value_only):
+            # ★ value-only：不需要对 backbone 反向，no_grad + detach 以省显存
+            with torch.no_grad():
+                hidden_all = _forward_backbone_hidden_only(model, input_ids, attention_mask)[:, :-1, :]
+            hidden_all = hidden_all.detach()
+        else:
+            hidden_all = _forward_backbone_hidden_only(model, input_ids, attention_mask)[:, :-1, :]  # [B,L-1,H]
         mask_dev = m.to(hidden_all.device, non_blocking=True)
         # value head（若存在）
         new_v = None
@@ -277,7 +282,7 @@ def update_minibatch(
         base = _base_model(model)
         if not compute_v_only:
             h_mask = hidden_all[mask_dev]                            # [N,H]
-            t_mask = targets.to(hidden_all.device)[mask_dev]         # [N]
+            t_mask = targets.to(hidden_all.device, non_blocking=True)[mask_dev]         # [N]
 
             # 用分块 logsumexp 计算 new_logp
             new_logp = _logp_from_hidden_chunked(
@@ -309,7 +314,7 @@ def update_minibatch(
             else:
                 ent_mean = torch.tensor(0.0, device=device)
         else:
-            # ★ value-only：不算 policy，避免额外显存/算力
+            # ★ value-only：不算 policy，避免额外显存/算力；ratio=1，loss_pg=0，ent_mean=0
             new_logp   = old_logp.detach()   # ratio=1，approx_kl=0
             kl_new_ref = torch.tensor(0.0, device=device)
             ent_mean   = torch.tensor(0.0, device=device)
@@ -439,7 +444,10 @@ def update_minibatch(
         approx_kl = 0.5 * torch.mean((new_logp - old_logp) ** 2).item()
         clipfrac = torch.mean((torch.abs(ratio - 1.0) > clip).float()).item()
         approx_kl_linear = torch.mean((old_logp - new_logp)).item()
-        kl_new_ref_abs = float((new_logp - ref_logp).abs().mean().item()) if ref_logp is not None else 0.0
+        if ref_logp is not None and ref_logp.numel() == new_logp.numel():
+            kl_new_ref_abs = float((new_logp - ref_logp).abs().mean().item())
+        else:
+            kl_new_ref_abs = 0.0
 
     return {
         "loss": float(loss.item()),
