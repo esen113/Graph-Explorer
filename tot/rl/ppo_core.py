@@ -319,7 +319,14 @@ def update_minibatch(
             kl_new_ref = torch.tensor(0.0, device=device)
             ent_mean   = torch.tensor(0.0, device=device)
 
+    # --- 及时释放中间张量以压峰值显存 ---
+    if not compute_v_only:
+        del h_mask
+    del hidden_all
+    # torch.cuda.empty_cache()  # 调试 OOM 时再打开
+
     # ---- PPO 损失（float32）----
+    ratio = torch.ones_like(old_logp)
     if not compute_v_only:
         # 避免 torch.exp 溢出：先对差值做 clamp 再求指数
         ratio_delta = (new_logp - old_logp).clamp(-20, 20)         # [N]
@@ -328,7 +335,6 @@ def update_minibatch(
         surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
         loss_pg = -torch.min(surr1, surr2).mean()
     else:
-        ratio = torch.ones_like(old_logp)
         loss_pg = torch.tensor(0.0, device=device)
 
     if new_v is None:
