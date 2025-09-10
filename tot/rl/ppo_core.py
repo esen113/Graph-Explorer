@@ -23,46 +23,52 @@ import math
 import os
 
 import torch
-import torch.nn.functional as F
+
+# 直接复用 token_stats 里的显存友好实现
+from .token_stats import (
+    _base_model,
+    _has_v_head,
+    _forward_backbone_hidden_only,
+    _logp_from_hidden_chunked,
+    _logp_from_hidden_timechunked_via_forward,  # 量化 lm_head 的回退
+)
 
 
 # ==== DEBUG GUARDS (add once near the top) ====
 def _debug_check_logits_targets(
-    logits_masked: torch.Tensor,
+    something_like_logits: torch.Tensor,
     targets_masked: torch.Tensor,
+    vocab_size: Optional[int] = None,
     where: str = "ppo_core.update_minibatch",
 ):
     """Strong sanity checks. Raise early with helpful context."""
     if int(os.getenv("TOT_DEBUG_ASSERTS", "1")) != 1:
         return  # allow disabling via env
 
-    if targets_masked.numel() == 0:
+    N = int(targets_masked.numel())
+    V = int(vocab_size) if vocab_size is not None else -1
+
+    if N == 0:
         raise RuntimeError(
-            f"[{where}] targets_masked is empty (sum(response_mask[:,1:])==0)"
+            f"[{where}] targets_masked is empty (sum(response_mask[:,1:])==0); N={N}, V={V}"
         )
-
-    V = int(logits_masked.size(-1))
-    tmin = int(targets_masked.min().item())
-    tmax = int(targets_masked.max().item())
-    if not (tmin >= 0 and tmax < V):
-        raise AssertionError(
-            f"[{where}] target id out of range: min={tmin}, max={tmax}, V={V}; "
-            f"N={targets_masked.numel()}, logits_masked.shape={tuple(logits_masked.shape)}"
-        )
-    if not torch.isfinite(logits_masked).all():
+    if something_like_logits.numel() == 0:
         raise RuntimeError(
-            f"[{where}] logits_masked contains non-finite values (NaN/Inf)"
+            f"[{where}] new_logp empty; mask sum=0? N={N}, V={V}"
         )
 
+    if V >= 0:
+        tmin = int(targets_masked.min().item())
+        tmax = int(targets_masked.max().item())
+        if not (tmin >= 0 and tmax < V):
+            raise AssertionError(
+                f"[{where}] target id out of range: min={tmin}, max={tmax}, V={V}, N={N}"
+            )
 
-def _base_model(m):
-    """若是 TRL/PEFT 包装器，取 .pretrained_model；否则用自身。"""
-    return getattr(m, "pretrained_model", m)
-
-
-def _has_v_head(m) -> bool:
-    """尽力检查是否有 TRL 风格的 value head。"""
-    return hasattr(m, "v_head") and getattr(m, "v_head") is not None
+    if not torch.isfinite(something_like_logits).all():
+        raise RuntimeError(
+            f"[{where}] tensor contains non-finite values (NaN/Inf); N={N}, V={V}"
+        )
 
 
 def _as_1d_float(x: torch.Tensor, name: str) -> torch.Tensor:
@@ -71,6 +77,81 @@ def _as_1d_float(x: torch.Tensor, name: str) -> torch.Tensor:
     if x.dim() != 1:
         raise ValueError(f"{name} must be 1D, got shape={tuple(x.shape)}")
     return x.float()
+
+
+def _chunk_size_from_env(default: int = 16384) -> int:
+    try:
+        return max(1, int(os.getenv("TOT_LSE_CHUNK", str(default))))
+    except Exception:
+        return default
+
+
+@torch.enable_grad()
+def _entropy_from_hidden_chunked(
+    base_clm,
+    h_mask: torch.Tensor,            # [N,H]
+    chunk_size: Optional[int] = None,
+    acc_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """
+    分块计算熵 H = logZ - E[logit]，避免构造 [N,V]。
+    返回标量均值（与旧版 ent_mean 语义一致）。
+    """
+    # final norm（若有）
+    if hasattr(base_clm, "model") and hasattr(base_clm.model, "norm"):
+        h = base_clm.model.norm(h_mask)
+    else:
+        h = h_mask
+
+    W: torch.Tensor = base_clm.lm_head.weight  # [V,H]
+    b: torch.Tensor | None = getattr(base_clm.lm_head, "bias", None)
+    if not torch.is_floating_point(W):
+        # 量化 lm_head：回退到时间分块前向，再从 logits 计算熵（按位置拼接，这里直接求平均）
+        pc = int(os.getenv("TOT_LSE_TCHUNK", "512"))
+        N = int(h.size(0))
+        ldev = base_clm.lm_head.weight.device
+        ents = []
+        for i0 in range(0, N, pc):
+            i1 = min(N, i0 + pc)
+            # 先转为 float32 再 softmax，增强数值稳定性
+            logits = base_clm.lm_head(h[i0:i1].to(ldev)).float()
+            lp = torch.log_softmax(logits, dim=-1)
+            p  = lp.exp()
+            ents.append((-(p * lp).sum(dim=-1)))
+        return torch.cat(ents, dim=0).mean()
+
+    # 流式累加：维护 (m, s, t) 对应 logsumexp 与 E[logit]
+    dev = h.device
+    N, H = h.shape
+    V = int(W.size(0))
+    chunk = _chunk_size_from_env(default=16384) if chunk_size is None else int(chunk_size)
+
+    m = torch.full((N,), float("-inf"), device=dev, dtype=acc_dtype)
+    s = torch.zeros((N,), device=dev, dtype=acc_dtype)
+    t = torch.zeros((N,), device=dev, dtype=acc_dtype)
+
+    h2 = h if h.dtype == W.dtype else h.to(W.dtype)
+    for j0 in range(0, V, chunk):
+        j1 = min(V, j0 + chunk)
+        Wc = W[j0:j1]
+        if Wc.device != h2.device:
+            Wc = Wc.to(h2.device)
+        lc = (h2 @ Wc.t().contiguous()).to(acc_dtype)
+        if b is not None:
+            lc = lc + b[j0:j1].to(device=h2.device, dtype=acc_dtype).unsqueeze(0)
+
+        mc = lc.max(dim=-1).values
+        m_new = torch.maximum(m, mc)
+        coeff = torch.exp(m - m_new)
+        s = s * coeff + torch.exp(lc - m_new.unsqueeze(-1)).sum(dim=-1)
+        t = t * coeff + (torch.exp(lc - m_new.unsqueeze(-1)) * lc).sum(dim=-1)
+        m = m_new
+
+    eps = torch.finfo(acc_dtype).tiny
+    logZ = m + torch.log(s + eps)
+    Elogit = t / (s + eps)
+    H = (logZ - Elogit).mean()
+    return H
 
 
 def update_minibatch(
@@ -117,7 +198,7 @@ def update_minibatch(
 
     # next-token 对齐后再应用 response_mask[:, 1:]
     targets = input_ids[:, 1:]                 # [B, L-1]
-    m = response_mask[:, 1:].bool()            # [B, L-1]
+    m = (response_mask[:, 1:] & attention_mask[:, 1:]).bool()  # [B, L-1]
 
     # 展平长度（期望与 old_logp/adv/ret 一致）
     N_mask = int(m.sum().item())
@@ -152,90 +233,56 @@ def update_minibatch(
 
     # ---- 前向 ----
     with amp_ctx:
-        hidden_all = None   # [B, L-1, H]
-        logits_all = None   # [B, L-1, V]
+        # 仅取 backbone hidden，避免构造 [B,L-1,V]
+        hidden_all = _forward_backbone_hidden_only(model, input_ids, attention_mask)[:, :-1, :]  # [B,L-1,H]
+        mask_dev = m.to(hidden_all.device)
+        h_mask = hidden_all[mask_dev]                            # [N,H]
+        t_mask = targets.to(hidden_all.device)[mask_dev]         # [N]
 
-        # ① 首选：backbone 快路径（不少实现会返回 last_hidden_state）
-        try:
-            if hasattr(base, "model") and callable(getattr(base.model, "forward", None)):
-                core = base.model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                    output_hidden_states=False,
-                    return_dict=True,
-                )
-                if hasattr(core, "last_hidden_state"):
-                    hidden_seq = core.last_hidden_state      # [B, L, H]
-                    hidden_all = hidden_seq[:, :-1, :]       # [B, L-1, H]
-                    hidden_for_lm = base.model.norm(hidden_all) if hasattr(base.model, "norm") else hidden_all
-                    if hasattr(base, "lm_head"):
-                        logits_all = base.lm_head(hidden_for_lm)  # [B, L-1, V]
-        except Exception:
-            hidden_all = None
-            logits_all = None
+        base = _base_model(model)
 
-        # ② 回退：完整 CausalLM 前向，显式拿 hidden_states
-        if hidden_all is None or logits_all is None:
-            out = base(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                use_cache=False,
-                output_hidden_states=True,
-                return_dict=True,
-            )
-            logits_all = out.logits[:, :-1, :]                 # [B, L-1, V]
-            if hasattr(out, "hidden_states") and out.hidden_states:
-                hidden_seq = out.hidden_states[-1]
-                hidden_all = hidden_seq[:, :-1, :]
-            elif hasattr(out, "last_hidden_state"):
-                hidden_seq = out.last_hidden_state
-                hidden_all = hidden_seq[:, :-1, :]
+        # 用分块 logsumexp 计算 new_logp
+        new_logp = _logp_from_hidden_chunked(
+            base_clm=base,
+            hidden_all=h_mask,
+            targets=t_mask,
+            chunk_size=_chunk_size_from_env(),
+            acc_dtype=torch.float32,
+        ).contiguous()                                           # [N]
 
-        # ===== 只在 response tokens 上计算 logp/entropy =====
-        logits_masked  = logits_all[m].contiguous()            # [N, V]
-        targets_masked = targets[m].contiguous()               # [N]
-
-        # --- debug guards ---
-        _debug_check_logits_targets(logits_masked, targets_masked)
-
-        # 内存友好的 new_logp：target 对数几率 − logsumexp
-        tgt_logits = logits_masked.gather(-1, targets_masked.view(-1, 1)).squeeze(-1)  # [N]
-        lse        = torch.logsumexp(logits_masked, dim=-1)                             # [N]
-        new_logp   = tgt_logits - lse                                                   # [N]
+        # --- debug guard：检查 N/V、范围与有限性
+        vocab_size = base.lm_head.weight.size(0)
+        _debug_check_logits_targets(new_logp, t_mask.view(-1), vocab_size)
 
         # ----- KL(new, ref) penalty on log-probs -----
         if ref_logp is not None and float(kl_loss_coef) > 0.0:
             ref_logp = _as_1d_float(ref_logp.to(device), "ref_logp")
             if ref_logp.numel() != new_logp.numel():
                 raise ValueError(f"ref_logp mismatch: {ref_logp.numel()} vs {new_logp.numel()}")
-            kl_new_ref = 0.5 * (new_logp - ref_logp).pow(2).mean()   # L2 on logp ≈ KL
+            kl_new_ref = 0.5 * (new_logp - ref_logp).pow(2).mean()
         else:
             kl_new_ref = torch.tensor(0.0, device=device)
 
-        # 熵正则：仅当 ent_coef>0 再算，并分块控制峰值显存
-        if float(ent_coef) > 0.0 and logits_masked.numel() > 0:
-            chunk = 1024
-            ents = []
-            for i in range(0, logits_masked.size(0), chunk):
-                sl = logits_masked[i:i + chunk]
-                lp = F.log_softmax(sl, dim=-1)
-                p = lp.exp()
-                ents.append((-(p * lp).sum(dim=-1)))
-            ent_mean = torch.cat(ents, dim=0).mean()
+        # 熵正则：仅当 ent_coef>0 再算
+        if float(ent_coef) > 0.0 and h_mask.numel() > 0:
+            ent_mean = _entropy_from_hidden_chunked(
+                base_clm=base, h_mask=h_mask, chunk_size=_chunk_size_from_env(), acc_dtype=torch.float32
+            )
         else:
             ent_mean = torch.tensor(0.0, device=device)
 
-        # value head（若存在且拿到了 hidden_all）
+        # value head（若存在）
         new_v = None
         if _has_v_head(model) and (hidden_all is not None):
             if model.v_head.weight.device != hidden_all.device:
                 model.v_head.to(hidden_all.device)
             v_all = model.v_head(hidden_all).squeeze(-1)       # [B, L-1]
-            new_v = v_all[m].float()                           # [N]
+            new_v = v_all[mask_dev].float()                    # [N]
 
     # ---- PPO 损失（float32）----
-    ratio = torch.exp(new_logp - old_logp)                     # [N]
+    # 避免 torch.exp 溢出：先对差值做 clamp 再求指数
+    delta = (new_logp - old_logp).clamp(-20, 20)               # [N]
+    ratio = torch.exp(delta)                                   # [N]
     surr1 = ratio * adv
     surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
     loss_pg = -torch.min(surr1, surr2).mean()
