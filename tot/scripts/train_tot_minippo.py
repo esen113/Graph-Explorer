@@ -823,6 +823,9 @@ def main():
                     kwargs5["pre_zero_grad"] = pre_zero
                 if "do_step" in sig_params:
                     kwargs5["do_step"] = do_step
+                # ★ Patch B: 梯度累积保持等效 LR
+                if "loss_divisor" in sig_params:
+                    kwargs5["loss_divisor"] = float(args.acc_steps) if args.acc_steps > 1 else 1.0
 
                 stats5 = update_minibatch(**kwargs5)
                 step_logs_ppo.append(stats5)
