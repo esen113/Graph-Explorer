@@ -488,4 +488,7 @@ def compute_old(
 __all__ = [
     "collate_experiences",
     "compute_old",
+    "_forward_backbone_hidden_only",
+    "_logp_from_hidden_chunked",
+    "_logp_from_hidden_timechunked_via_forward",
 ]
