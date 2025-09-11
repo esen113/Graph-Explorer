@@ -26,6 +26,12 @@ from torch.optim.lr_scheduler import LambdaLR
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, PeftModel
 
+# Hub 辅助：仅在需要远程恢复 v_head 或 LoRA 时使用
+try:
+    from huggingface_hub import hf_hub_download
+except Exception:
+    hf_hub_download = None
+
 # PPO core
 from tot.rl.ppo_core import update_minibatch
 from tot.rl.optim_utils import build_optimizer
@@ -254,6 +260,10 @@ def build_argparser():
     ap.add_argument("--save-dir", default="ckpts/minippo")
     ap.add_argument("--log-file", default="logs/minippo_train.jsonl")
     ap.add_argument("--resume", default="", help="path to a previous checkpoint dir")
+    # === NEW: 从 Hugging Face 直接恢复 ===
+    ap.add_argument("--resume_hub", default="", help="HF repo id, e.g. org/repo")
+    ap.add_argument("--resume_subfolder", default=None, help="subfolder inside repo, e.g. step_000030_upload")
+    ap.add_argument("--resume_revision", default=None, help="branch/tag/commit, e.g. main")
 
     # Penalties used by RewardComputer
     ap.add_argument("--penalty-parse", type=float, default=0.1)
@@ -335,17 +345,28 @@ def main():
     base = prepare_model_for_kbit_training(base)
 
     from tot.rl.optim_utils import build_optimizer  # ensure import
-    if args.resume:
+    # —— NEW: 恢复优先级：Hub > 本地 > 新建 —— #
+    policy = None
+    if args.resume_hub:
+        if args.resume:
+            print("[resume][note] both --resume_hub and --resume provided; prefer --resume_hub.")
+        try:
+            policy = PeftModel.from_pretrained(
+                base, args.resume_hub,
+                subfolder=args.resume_subfolder,
+                revision=args.resume_revision
+            )
+            sub = f"/{args.resume_subfolder}" if args.resume_subfolder else ""
+            rev = f"@{args.resume_revision}" if args.resume_revision else ""
+            print(f"[resume] LoRA from Hub: {args.resume_hub}{sub}{rev}")
+        except Exception as e:
+            print(f"[resume][warn] failed to load LoRA from Hub: {e}")
+            policy = None
+    if policy is None and args.resume:
         maybe_peft = _load_resume(base, args.resume)
-        policy = maybe_peft if maybe_peft is not None else get_peft_model(
-            base,
-            LoraConfig(
-                r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout, bias="none",
-                target_modules=["q_proj","k_proj","v_proj","o_proj","up_proj","down_proj","gate_proj"],
-                task_type="CAUSAL_LM",
-            ),
-        )
-    else:
+        policy = maybe_peft
+    if policy is None:
+        # 首训：按当前超参新建 LoRA
         policy = get_peft_model(
             base,
             LoraConfig(
@@ -390,12 +411,28 @@ def main():
     _attach_v_head_if_missing(policy)
     # P0‑2: 强制 value head 为 FP32，数值更稳
     policy.v_head.float()
-    if args.resume:
+    # —— NEW: v_head 同步支持 Hub / 本地 —— #
+    if args.resume_hub:
+        if hf_hub_download is None:
+            print("[resume][warn] huggingface_hub not installed; cannot fetch v_head.pt from Hub.")
+        else:
+            try:
+                vhead_path = hf_hub_download(
+                    repo_id=args.resume_hub,
+                    filename="v_head.pt",
+                    subfolder=args.resume_subfolder,
+                    revision=args.resume_revision
+                )
+                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev), strict=False)
+                print("[resume] v_head loaded from Hub.")
+            except Exception as e:
+                print("[resume][warn] failed to load v_head from Hub:", e)
+    elif args.resume:
         vhead_path = os.path.join(args.resume, "v_head.pt")
         if os.path.isfile(vhead_path):
             try:
-                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev))
-                print("[resume] v_head loaded.")
+                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev), strict=False)
+                print("[resume] v_head loaded from local checkpoint.")
             except Exception as e:
                 print("[resume][warn] v_head load failed:", e)
 
@@ -441,6 +478,9 @@ def main():
             print(f"[resume] train_state: kl_coef={args.kl_coef}, global_step={global_step}")
         except Exception as e:
             print("[resume][warn] train_state load failed:", e)
+    elif args.resume_hub:
+        # Hub 恢复通常没有优化器/调度器状态，这里仅做说明并保持“冷启动优化器”
+        print("[resume] using Hub adapter; optimizer/scheduler states are cold-start.")
 
     # Env & helpers
     helper = ChatHFWrapper(model=policy, tokenizer=tok)
