@@ -88,6 +88,37 @@ def _attach_v_head_if_missing(model) -> None:
     for p in model.v_head.parameters():
         p.requires_grad = True
 
+def _optim_state_to_cpu(optimizer):
+    """Return optimizer.state_dict() with all tensor states moved to CPU."""
+    sd = optimizer.state_dict()
+    for st in sd.get("state", {}).values():
+        if not isinstance(st, dict):
+            continue
+        for k, v in list(st.items()):
+            if torch.is_tensor(v):
+                st[k] = v.detach().cpu()
+    return sd
+
+def _align_optim_state_to_params(optimizer) -> int:
+    """
+    Align loaded optimizer state tensors to each param's device & dtype.
+    Keep 'step' on CPU (int64). Return number of tensors realigned.
+    """
+    moved = 0
+    for p, st in optimizer.state.items():
+        if not isinstance(st, dict):
+            continue
+        for k, v in list(st.items()):
+            if torch.is_tensor(v):
+                if k == "step":
+                    new_v = v.to("cpu", dtype=torch.int64)
+                else:
+                    new_v = v.to(device=p.device, dtype=p.dtype, non_blocking=True)
+                if (new_v.device != v.device) or (new_v.dtype != v.dtype):
+                    moved += 1
+                st[k] = new_v
+    return moved
+
 def _save_checkpoint(model, optimizer, scheduler, save_dir: str, step: int, train_state: Dict):
     os.makedirs(save_dir, exist_ok=True)
     # LoRA adapters (peft)
@@ -102,7 +133,8 @@ def _save_checkpoint(model, optimizer, scheduler, save_dir: str, step: int, trai
         print(f"[ckpt][warn] save v_head failed: {e}")
     # optimizer / scheduler
     try:
-        torch.save(optimizer.state_dict(), os.path.join(save_dir, "optim.pt"))
+        opt_sd = _optim_state_to_cpu(optimizer)
+        torch.save(opt_sd, os.path.join(save_dir, "optim.pt"), pickle_protocol=5)
     except Exception as e:
         print(f"[ckpt][warn] save optim failed: {e}")
     try:
@@ -264,6 +296,8 @@ def build_argparser():
     ap.add_argument("--resume_hub", default="", help="HF repo id, e.g. org/repo")
     ap.add_argument("--resume_subfolder", default=None, help="subfolder inside repo, e.g. step_000030_upload")
     ap.add_argument("--resume_revision", default=None, help="branch/tag/commit, e.g. main")
+    ap.add_argument("--resume-optim", choices=["auto", "on", "off"], default="auto",
+                    help="是否恢复优化器/调度器状态。auto=训练脚本默认加载；推理/评测建议传 off。")
 
     # Penalties used by RewardComputer
     ap.add_argument("--penalty-parse", type=float, default=0.1)
@@ -345,8 +379,9 @@ def main():
     base = prepare_model_for_kbit_training(base)
 
     from tot.rl.optim_utils import build_optimizer  # ensure import
-    # —— NEW: 恢复优先级：Hub > 本地 > 新建 —— #
+    # —— NEW: 恢复优先级：记录 LoRA 来源（hub/local/new） —— #
     policy = None
+    lora_src = "new"
     if args.resume_hub:
         if args.resume:
             print("[resume][note] both --resume_hub and --resume provided; prefer --resume_hub.")
@@ -358,12 +393,15 @@ def main():
             )
             sub = f"/{args.resume_subfolder}" if args.resume_subfolder else ""
             rev = f"@{args.resume_revision}" if args.resume_revision else ""
+            lora_src = "hub"
             print(f"[resume] LoRA from Hub: {args.resume_hub}{sub}{rev}")
         except Exception as e:
             print(f"[resume][warn] failed to load LoRA from Hub: {e}")
             policy = None
     if policy is None and args.resume:
         maybe_peft = _load_resume(base, args.resume)
+        if maybe_peft is not None:
+            lora_src = "local"
         policy = maybe_peft
     if policy is None:
         # 首训：按当前超参新建 LoRA
@@ -375,6 +413,7 @@ def main():
                 task_type="CAUSAL_LM",
             ),
         )
+        lora_src = "new"
 
     policy.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(policy, "config"):
@@ -423,7 +462,7 @@ def main():
                     subfolder=args.resume_subfolder,
                     revision=args.resume_revision
                 )
-                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev), strict=False)
+                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev, weights_only=True), strict=False)
                 print("[resume] v_head loaded from Hub.")
             except Exception as e:
                 print("[resume][warn] failed to load v_head from Hub:", e)
@@ -431,7 +470,7 @@ def main():
         vhead_path = os.path.join(args.resume, "v_head.pt")
         if os.path.isfile(vhead_path):
             try:
-                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev), strict=False)
+                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev, weights_only=True), strict=False)
                 print("[resume] v_head loaded from local checkpoint.")
             except Exception as e:
                 print("[resume][warn] v_head load failed:", e)
@@ -453,34 +492,158 @@ def main():
     total_opt_steps = int(args.iters * opt_steps_per_iter)
     scheduler = _build_scheduler(optimizer, args.lr_sched, args.warmup_steps, total_opt_steps)
 
-    # resume optimizer/scheduler state + kl_coef/global_step
+    # ---------------- resume optimizer/scheduler state + kl_coef/global_step --------------
+    def _should_resume_optim(args) -> bool:
+        if args.resume_optim == "on":
+            return True
+        if args.resume_optim == "off":
+            return False
+        # auto: 本脚本是训练脚本，默认加载优化器/调度器
+        return True
+
     global_step = 0
-    if args.resume:
-        try:
-            opt_path = os.path.join(args.resume, "optim.pt")
-            if os.path.isfile(opt_path):
-                optimizer.load_state_dict(torch.load(opt_path, map_location=dev))
-                print("[resume] optimizer state loaded.")
-        except Exception as e:
-            print("[resume][warn] optimizer state load failed:", e)
-        try:
-            sch_path = os.path.join(args.resume, "sched.pt")
-            if scheduler is not None and os.path.isfile(sch_path):
-                scheduler.load_state_dict(torch.load(sch_path, map_location=dev))
-                print("[resume] scheduler state loaded.")
-        except Exception as e:
-            print("[resume][warn] scheduler state load failed:", e)
-        try:
-            with open(os.path.join(args.resume, "train_state.json"), "r", encoding="utf-8") as f:
-                state = json.load(f)
-            args.kl_coef = float(state.get("kl_coef", args.kl_coef))
-            global_step = int(state.get("global_step", global_step))
-            print(f"[resume] train_state: kl_coef={args.kl_coef}, global_step={global_step}")
-        except Exception as e:
-            print("[resume][warn] train_state load failed:", e)
-    elif args.resume_hub:
-        # Hub 恢复通常没有优化器/调度器状态，这里仅做说明并保持“冷启动优化器”
-        print("[resume] using Hub adapter; optimizer/scheduler states are cold-start.")
+    loaded_any_optim = False
+
+    if not _should_resume_optim(args):
+        print("[resume] skip optimizer/scheduler resume due to --resume-optim=off")
+    else:
+        prefer_hub = (lora_src == "hub")
+
+        def _resume_local() -> bool:
+            nonlocal global_step
+            loaded = False
+            if args.resume:
+                try:
+                    opt_path = os.path.join(args.resume, "optim.pt")
+                    if os.path.isfile(opt_path):
+                        state = torch.load(opt_path, map_location="cpu")
+                        optimizer.load_state_dict(state)
+                        moved = _align_optim_state_to_params(optimizer)
+                        print(f"[resume] optimizer state (local) loaded & aligned (moved_tensors={moved}).")
+                        loaded = True
+                except Exception as e:
+                    print("[resume][warn] optimizer state (local) load failed:", e)
+
+                try:
+                    sch_path = os.path.join(args.resume, "sched.pt")
+                    if scheduler is not None and os.path.isfile(sch_path):
+                        sch_state = torch.load(sch_path, map_location="cpu")
+                        scheduler.load_state_dict(sch_state)
+                        print("[resume] scheduler state (local) loaded.")
+                except Exception as e:
+                    print("[resume][warn] scheduler state (local) load failed:", e)
+
+                try:
+                    ts_path = os.path.join(args.resume, "train_state.json")
+                    if os.path.isfile(ts_path):
+                        with open(ts_path, "r", encoding="utf-8") as f:
+                            state = json.load(f)
+                        args.kl_coef = float(state.get("kl_coef", args.kl_coef))
+                        global_step = int(state.get("global_step", global_step))
+                        print(f"[resume] train_state (local): kl_coef={args.kl_coef}, global_step={global_step}")
+                except Exception as e:
+                    print("[resume][warn] train_state (local) load failed:", e)
+            return loaded
+
+        def _resume_hub() -> bool:
+            nonlocal global_step
+            loaded = False
+            if args.resume_hub:
+                if hf_hub_download is None:
+                    print("[resume][warn] huggingface_hub not installed; cannot fetch optim/sched/train_state from Hub.")
+                else:
+                    # optim.pt
+                    try:
+                        opt_repo_path = None
+                        try:
+                            opt_repo_path = hf_hub_download(
+                                repo_id=args.resume_hub,
+                                filename="optim.pt",
+                                subfolder=args.resume_subfolder,
+                                revision=args.resume_revision
+                            )
+                        except Exception:
+                            opt_repo_path = None
+                        if opt_repo_path:
+                            state = torch.load(opt_repo_path, map_location="cpu")
+                            optimizer.load_state_dict(state)
+                            moved = _align_optim_state_to_params(optimizer)
+                            print(f"[resume] optimizer state (hub) loaded & aligned (moved_tensors={moved}).")
+                            loaded = True
+                        else:
+                            print("[resume] optim.pt not found in Hub; optimizer starts cold.")
+                    except Exception as e:
+                        print("[resume][warn] optimizer state (hub) load failed:", e)
+
+                    # sched.pt
+                    try:
+                        if scheduler is not None:
+                            sch_repo_path = None
+                            try:
+                                sch_repo_path = hf_hub_download(
+                                    repo_id=args.resume_hub,
+                                    filename="sched.pt",
+                                    subfolder=args.resume_subfolder,
+                                    revision=args.resume_revision
+                                )
+                            except Exception:
+                                sch_repo_path = None
+                            if sch_repo_path:
+                                sch_state = torch.load(sch_repo_path, map_location="cpu")
+                                scheduler.load_state_dict(sch_state)
+                                print("[resume] scheduler state (hub) loaded.")
+                    except Exception as e:
+                        print("[resume][warn] scheduler state (hub) load failed:", e)
+
+                    # train_state.json
+                    try:
+                        ts_repo_path = None
+                        try:
+                            ts_repo_path = hf_hub_download(
+                                repo_id=args.resume_hub,
+                                filename="train_state.json",
+                                subfolder=args.resume_subfolder,
+                                revision=args.resume_revision
+                            )
+                        except Exception:
+                            ts_repo_path = None
+                        if ts_repo_path:
+                            with open(ts_repo_path, "r", encoding="utf-8") as f:
+                                state = json.load(f)
+                            args.kl_coef = float(state.get("kl_coef", args.kl_coef))
+                            global_step = int(state.get("global_step", global_step))
+                            print(f"[resume] train_state (hub): kl_coef={args.kl_coef}, global_step={global_step}")
+                    except Exception as e:
+                        print("[resume][warn] train_state (hub) load failed:", e)
+            return loaded
+
+        if prefer_hub:
+            loaded_any_optim = _resume_hub()
+            if not loaded_any_optim:
+                loaded_any_optim = _resume_local()
+        else:
+            loaded_any_optim = _resume_local()
+            if not loaded_any_optim:
+                loaded_any_optim = _resume_hub()
+
+    if _should_resume_optim(args) and not loaded_any_optim:
+        print("[resume] no optimizer state found (local/hub); optimizer starts cold.")
+
+    # —— 可选：对齐后健诊断（方便排查）
+    try:
+        bad = 0
+        for p, st in optimizer.state.items():
+            if not isinstance(st, dict):
+                continue
+            for k, v in st.items():
+                if torch.is_tensor(v) and k != "step":
+                    if v.device != p.device or v.dtype != p.dtype:
+                        bad += 1
+        if bad > 0:
+            print(f"[resume][warn] {bad} optimizer state tensors still mismatched after alignment.")
+    except Exception:
+        pass
+    # --------------------------------------------------------------------------------------
 
     # Env & helpers
     helper = ChatHFWrapper(model=policy, tokenizer=tok)
