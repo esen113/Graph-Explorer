@@ -813,29 +813,53 @@ def main():
         exps, stats, step_logs = [], [], []
 
         # Phase 1 rollout 必须在 eval()（防止 dropout）
+        # ★ 仅在生成阶段启用 KV cache，用完立刻还原
+        prev_training = policy.training
+        prev_use_cache = getattr(policy.config, "use_cache", None)
+
         policy.eval()
-        with torch.no_grad():
-            for _ in range(int(args.steps)):
-                item = cursor.next_prompt()  # 只取 1 条（不推进 env）
-                (resp_ids, resp_text) = generate_for_batch(
-                    actor_pretrained=policy,
-                    tokenizer=tok,
-                    device=dev,
-                    prompts=[item],
-                    max_new_thought=args.max_new_thought,
-                    max_new_action=args.max_new_action,
-                    max_new_reflection=args.max_new_reflection,
-                    temperature=args.temperature,
-                    top_p=0.95,
-                )[0]
-                e, s, sl = rewarder.score_and_advance(
-                    [item], [(resp_ids, resp_text)],
-                    want_logs=want_logs,
-                    prompt_max_chars=(0 if args.dump_prompts_full else args.prompt_max_chars),
-                )
-                # 过滤空响应（resp_len==0）的样本（训练不收）
-                e = [x for x in e if int(x.resp_len) > 0]
-                exps.extend(e); stats.extend(s); step_logs.extend(sl)
+        policy.config.use_cache = True
+        if hasattr(policy, "generation_config"):
+            # 兼容部分版本在 generate() 读取 generation_config.use_cache
+            try:
+                policy.generation_config.use_cache = True
+            except Exception:
+                pass
+
+        try:
+            # inference_mode 比 no_grad 更省事（还禁用版本/grad相关元数据）
+            with torch.inference_mode():
+                for _ in range(int(args.steps)):
+                    item = cursor.next_prompt()  # 只取 1 条（不推进 env）
+                    (resp_ids, resp_text) = generate_for_batch(
+                        actor_pretrained=policy,
+                        tokenizer=tok,
+                        device=dev,
+                        prompts=[item],
+                        max_new_thought=args.max_new_thought,
+                        max_new_action=args.max_new_action,
+                        max_new_reflection=args.max_new_reflection,
+                        temperature=args.temperature,
+                        top_p=0.95,
+                        # 如果你的 generate_for_batch 支持 use_cache 参数，也可以显式传：use_cache=True
+                    )[0]
+                    e, s, sl = rewarder.score_and_advance(
+                        [item], [(resp_ids, resp_text)],
+                        want_logs=want_logs,
+                        prompt_max_chars=(0 if args.dump_prompts_full else args.prompt_max_chars),
+                    )
+                    e = [x for x in e if int(x.resp_len) > 0]
+                    exps.extend(e); stats.extend(s); step_logs.extend(sl)
+        finally:
+            # 训练阶段需与 gradient checkpointing 共存 => 还原 use_cache
+            policy.config.use_cache = False if prev_use_cache is None else prev_use_cache
+            if hasattr(policy, "generation_config"):
+                try:
+                    policy.generation_config.use_cache = policy.config.use_cache
+                except Exception:
+                    pass
+            if prev_training:
+                policy.train()
 
         if not exps:
             print(f"[iter {it}] no valid responses; skip update.")
