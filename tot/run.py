@@ -6,7 +6,7 @@ import time  # ← TIMER
 # 仅当外部未设置时，给个稳妥默认；别强行覆盖
 os.environ.setdefault(
     "PYTORCH_CUDA_ALLOC_CONF",
-    "expandable_segments:True,max_split_size_mb:256,garbage_collection_threshold:0.8",
+    "max_split_size_mb:256,garbage_collection_threshold:0.8",
 )
 
 # === 默认开启：题目级自适应清理 ===
