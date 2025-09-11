@@ -96,6 +96,10 @@ class ChatHFWrapper:
         max_new_tokens: int = 256,
         load_in_4bit: bool = False,
         trust_remote_code: bool = True,
+        lora_dir: Optional[str] = None,
+        peft_subfolder: Optional[str] = None,
+        peft_revision: Optional[str] = None,
+        merge_lora: bool = False,
     ):
         # ---------- tokenizer ----------
         if tokenizer is not None:
@@ -154,7 +158,29 @@ class ChatHFWrapper:
                         attn_implementation="sdpa", **common_kwargs
                     )
 
-        # ★ 统一“底座 LM”
+        # ---- LoRA（可选）----
+        if lora_dir:
+            try:
+                from peft import PeftModel
+            except Exception as e:
+                raise RuntimeError("需要加载 LoRA，请 `pip install peft>=0.11`.") from e
+            logger.warning(
+                f"[ChatHFWrapper] attach LoRA: {lora_dir}" + (f"/{peft_subfolder}" if peft_subfolder else "")
+            )
+            self.model = PeftModel.from_pretrained(
+                self.model, lora_dir, revision=peft_revision, subfolder=peft_subfolder
+            )
+            if merge_lora:
+                if load_in_4bit:
+                    logger.warning("[ChatHFWrapper] 忽略 merge_lora：4bit 下不能合并，请用全精度再合并。")
+                else:
+                    try:
+                        self.model = self.model.merge_and_unload()
+                        logger.warning("[ChatHFWrapper] LoRA merged into base weights.")
+                    except Exception as e:
+                        logger.warning(f"[ChatHFWrapper] merge_lora 失败，保持 PEFT 形态：{e}")
+
+        # ★ 统一“底座 LM”（LoRA/合并后重新取）
         self.base = _get_base_lm(self.model)
 
         # 只在 reflection 阶段用 eager（可选；需要有 model_path）
