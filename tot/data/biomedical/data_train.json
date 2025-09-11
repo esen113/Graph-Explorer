@@ -13,3 +13,18 @@
 {"qid": "65", "question": "What anatomical parts can the SERPINI2 gene upregulate?", "answer": "heart, brain, spinal cord"}
 {"qid": "141", "question": "What is the number of compounds similar to Prazepam?", "answer": "32"}
 {"qid": "144", "question": "Can you count how many compounds are there like Nitroglycerin?", "answer": "1"}
+{"qid": "70", "question": "Can you tell me about a compound that can tackle both peripheral nervous system neoplasm and brain cancer?", "answer": "Etoposide"}
+{"qid": "74", "question": "What compound can treat both hypertension and nephrolithiasis?", "answer": "Hydrochlorothiazide"}
+{"qid": "79", "question": "What compound can treat both type 2 diabetes mellitus and polycystic ovary syndrome?", "answer": "Metformin"}
+{"qid": "80", "question": "What illness in midbrain can be alleviated by Nicotine?", "answer": "nicotine dependence"}
+{"qid": "83", "question": "Which sickness in pleura can Fentanyl help alleviate?", "answer": "lung cancer"}
+{"qid": "96", "question": "What illness situated in brain can be treated by Verapamil?", "answer": "migraine"}
+{"qid": "99", "question": "What illness situated in ear can be treated by Fluocinolone Acetonide?", "answer": "atopic dermatitis"}
+{"qid": "100", "question": "What illness located in central retinal artery is downregulated by KCNH1?", "answer": "type 1 diabetes mellitus"}
+{"qid": "101", "question": "What is the disease found in forelimb that is downregulated by NEIL2?", "answer": "amyotrophic lateral sclerosis"}
+{"qid": "104", "question": "What illness located in cranial nerve II is downregulated by FAM19A4?", "answer": "glaucoma"}
+{"qid": "105", "question": "What disease is downregulated by MYC and located in fallopian tube?", "answer": "breast cancer"}
+{"qid": "108", "question": "In terms of the disease that MLST8 downregulates and is found in telencephalon, what is it?", "answer": "schizophrenia"}
+{"qid": "109", "question": "What illness located in masseter muscle is downregulated by PLEKHM3?", "answer": "periodontitis"}
+{"qid": "131", "question": "Is there a correlation between PPP1CB and D003371? Please answer True or False", "answer": "True"}
+{"qid": "138", "question": "Does a correlation exist between PLA2G4C and D053158? Kindly respond with True or False", "answer": "False"}
