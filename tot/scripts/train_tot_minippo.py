@@ -128,6 +128,48 @@ def _align_optim_state_to_params(optimizer) -> int:
                 st[k] = new_v
     return moved
 
+# ---------------- helpers: optimizer device-split ---------------- #
+def _optimizer_has_mixed_devices(optimizer) -> bool:
+    for g in optimizer.param_groups:
+        devs = {str(p.device) for p in g.get("params", []) if p is not None}
+        if len(devs) > 1:
+            return True
+    return False
+
+def _build_adamw_by_device(policy, lora_lr: float, vhead_lr: float, weight_decay: float):
+    """将 lora / v_head 按设备各自分桶，重建 AdamW；确保每组只含同一设备的张量。"""
+    buckets = {"lora": {}, "v_head": {}}
+    for n, p in policy.named_parameters():
+        if not p.requires_grad:
+            continue
+        lname = n.lower()
+        key = "v_head" if ("v_head" in n) else ("lora" if (("lora" in lname) or ("adapter" in lname)) else None)
+        if key is None:
+            continue
+        buckets[key].setdefault(str(p.device), []).append(p)
+
+    groups = []
+    for dev, params in buckets["lora"].items():
+        groups.append({
+            "params": params, "lr": float(lora_lr), "weight_decay": float(weight_decay),
+            "kind": "lora", "tag": f"lora@{dev}"
+        })
+    for dev, params in buckets["v_head"].items():
+        groups.append({
+            "params": params, "lr": float(vhead_lr), "weight_decay": float(weight_decay),
+            "kind": "v_head", "tag": f"v_head@{dev}"
+        })
+
+    # 关键：禁用 foreach，以免将来 PyTorch 又把跨设备 list 打包（更保险）
+    try:
+        opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8,
+                                weight_decay=weight_decay, foreach=False)
+    except TypeError:
+        # 旧版 torch 没有 foreach 参数
+        opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8,
+                                weight_decay=weight_decay)
+    return opt
+
 def _save_checkpoint(model, optimizer, scheduler, save_dir: str, step: int, train_state: Dict):
     os.makedirs(save_dir, exist_ok=True)
     # LoRA adapters (peft)
@@ -495,15 +537,17 @@ def main():
     except Exception as e:
         print(f"[optim][warn] build_optimizer failed: {e}. Fallback to v_head only.")
         params = [p for n, p in policy.named_parameters() if "v_head" in n and p.requires_grad]
-        optimizer = torch.optim.AdamW(params, lr=args.vhead_lr, betas=(0.9, 0.95), eps=1e-8,
-                                      weight_decay=args.weight_decay)
+        try:
+            optimizer = torch.optim.AdamW(params, lr=args.vhead_lr, betas=(0.9, 0.95), eps=1e-8,
+                                          weight_decay=args.weight_decay, foreach=False)
+        except TypeError:
+            optimizer = torch.optim.AdamW(params, lr=args.vhead_lr, betas=(0.9, 0.95), eps=1e-8,
+                                          weight_decay=args.weight_decay)
 
-    # scheduler (optional, step per optimizer.step)
-    # 每 iter 的优化步 ≈ ceil( mini-batches / acc_steps ) * epochs
-    mb_per_iter = (1 if args.micro_batch == 0 else max(1, math.ceil(args.steps / float(args.micro_batch))))
-    opt_steps_per_iter = max(1, math.ceil(mb_per_iter / max(1, args.acc_steps))) * max(1, args.epochs)
-    total_opt_steps = int(args.iters * opt_steps_per_iter)
-    scheduler = _build_scheduler(optimizer, args.lr_sched, args.warmup_steps, total_opt_steps)
+    # ★ NEW: 如检测到某个 group 混入多个设备，按设备重建优化器（并禁用 foreach）
+    if _optimizer_has_mixed_devices(optimizer):
+        print("[optim][fix] mixed-device param groups detected; rebuilding AdamW by device (foreach=False).")
+        optimizer = _build_adamw_by_device(policy, args.lora_lr, args.vhead_lr, args.weight_decay)
 
     # ---------------- resume optimizer/scheduler state + kl_coef/global_step --------------
     def _should_resume_optim(args) -> bool:
@@ -516,6 +560,8 @@ def main():
 
     global_step = 0
     loaded_any_optim = False
+    scheduler_state = None
+    scheduler = None
 
     if not _should_resume_optim(args):
         print("[resume] skip optimizer/scheduler resume due to --resume-optim=off")
@@ -523,7 +569,7 @@ def main():
         prefer_hub = (lora_src == "hub")
 
         def _resume_local() -> bool:
-            nonlocal global_step
+            nonlocal global_step, scheduler_state
             loaded = False
             if args.resume:
                 try:
@@ -539,9 +585,8 @@ def main():
 
                 try:
                     sch_path = os.path.join(args.resume, "sched.pt")
-                    if scheduler is not None and os.path.isfile(sch_path):
-                        sch_state = torch.load(sch_path, map_location="cpu")
-                        scheduler.load_state_dict(sch_state)
+                    if os.path.isfile(sch_path):
+                        scheduler_state = torch.load(sch_path, map_location="cpu")
                         print("[resume] scheduler state (local) loaded.")
                 except Exception as e:
                     print("[resume][warn] scheduler state (local) load failed:", e)
@@ -559,7 +604,7 @@ def main():
             return loaded
 
         def _resume_hub() -> bool:
-            nonlocal global_step
+            nonlocal global_step, scheduler_state
             loaded = False
             if args.resume_hub:
                 if hf_hub_download is None:
@@ -590,21 +635,19 @@ def main():
 
                     # sched.pt
                     try:
-                        if scheduler is not None:
+                        sch_repo_path = None
+                        try:
+                            sch_repo_path = hf_hub_download(
+                                repo_id=args.resume_hub,
+                                filename="sched.pt",
+                                subfolder=args.resume_subfolder,
+                                revision=args.resume_revision
+                            )
+                        except Exception:
                             sch_repo_path = None
-                            try:
-                                sch_repo_path = hf_hub_download(
-                                    repo_id=args.resume_hub,
-                                    filename="sched.pt",
-                                    subfolder=args.resume_subfolder,
-                                    revision=args.resume_revision
-                                )
-                            except Exception:
-                                sch_repo_path = None
-                            if sch_repo_path:
-                                sch_state = torch.load(sch_repo_path, map_location="cpu")
-                                scheduler.load_state_dict(sch_state)
-                                print("[resume] scheduler state (hub) loaded.")
+                        if sch_repo_path:
+                            scheduler_state = torch.load(sch_repo_path, map_location="cpu")
+                            print("[resume] scheduler state (hub) loaded.")
                     except Exception as e:
                         print("[resume][warn] scheduler state (hub) load failed:", e)
 
@@ -641,6 +684,24 @@ def main():
 
     if _should_resume_optim(args) and not loaded_any_optim:
         print("[resume] no optimizer state found (local/hub); optimizer starts cold.")
+
+    # —— resume 之后兜底：如被 ckpt 覆盖回“混设备”分组，重建优化器（会丢失已加载的动量，但避免崩溃）
+    if _optimizer_has_mixed_devices(optimizer):
+        print("[resume][fix] mixed-device param groups after resume; rebuilding AdamW by device (dropping loaded optim state).")
+        optimizer = _build_adamw_by_device(policy, args.lora_lr, args.vhead_lr, args.weight_decay)
+        scheduler_state = None
+
+    # 现在 optimizer 已最终确定，再构建/重建 scheduler
+    mb_per_iter = (1 if args.micro_batch == 0 else max(1, math.ceil(args.steps / float(args.micro_batch))))
+    opt_steps_per_iter = max(1, math.ceil(mb_per_iter / max(1, args.acc_steps))) * max(1, args.epochs)
+    total_opt_steps = int(args.iters * opt_steps_per_iter)
+    scheduler = _build_scheduler(optimizer, args.lr_sched, args.warmup_steps, total_opt_steps)
+    if scheduler_state is not None:
+        try:
+            scheduler.load_state_dict(scheduler_state)
+            print("[resume] scheduler state loaded.")
+        except Exception as e:
+            print("[resume][warn] scheduler state load failed:", e)
 
     # —— 可选：对齐后健诊断（方便排查）
     try:
