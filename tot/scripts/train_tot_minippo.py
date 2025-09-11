@@ -378,12 +378,14 @@ def main():
         bnb_4bit_quant_type="nf4",
         bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
     )
-    max_memory = _guess_max_memory(args.reserve_gib)
+    max_memory_gpu_only = {
+        i: v for i, v in _guess_max_memory(args.reserve_gib).items() if isinstance(i, int)
+    }
 
     # build policy (train)
     base = AutoModelForCausalLM.from_pretrained(
         args.model_id, quantization_config=bnb_cfg,
-        device_map="balanced", max_memory=max_memory, trust_remote_code=True
+        device_map="balanced", max_memory=max_memory_gpu_only, trust_remote_code=True
     )
     base = prepare_model_for_kbit_training(base)
 
