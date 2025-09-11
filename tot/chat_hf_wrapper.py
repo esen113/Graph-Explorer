@@ -8,6 +8,11 @@ from typing import Optional, Union, List, Dict
 
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+# 按需导入 peft；只有传了 lora_dir 才用到
+try:
+    from peft import PeftModel
+except Exception:
+    PeftModel = None
 
 logger = logging.getLogger("tot.hf")
 
@@ -100,6 +105,7 @@ class ChatHFWrapper:
         peft_subfolder: Optional[str] = None,
         peft_revision: Optional[str] = None,
         merge_lora: bool = False,
+        save_merged_to: Optional[str] = None,
     ):
         # ---------- tokenizer ----------
         if tokenizer is not None:
@@ -120,6 +126,10 @@ class ChatHFWrapper:
         self.attn_impl = _auto_pick_attn_impl()
         torch_dtype = _pick_dtype(dtype)
         common_kwargs = dict(trust_remote_code=trust_remote_code, device_map=device_map)
+
+        # 只在 reflection 阶段用 eager（可选；需要有 model_path）
+        self._eager_model = None
+        self._eager_base = None
 
         # ---------- model / base ----------
         if model is not None:
@@ -158,34 +168,6 @@ class ChatHFWrapper:
                         attn_implementation="sdpa", **common_kwargs
                     )
 
-        # ---- LoRA（可选）----
-        if lora_dir:
-            try:
-                from peft import PeftModel
-            except Exception as e:
-                raise RuntimeError("需要加载 LoRA，请 `pip install peft>=0.11`.") from e
-            logger.warning(
-                f"[ChatHFWrapper] attach LoRA: {lora_dir}" + (f"/{peft_subfolder}" if peft_subfolder else "")
-            )
-            self.model = PeftModel.from_pretrained(
-                self.model, lora_dir, revision=peft_revision, subfolder=peft_subfolder
-            )
-            if merge_lora:
-                if load_in_4bit:
-                    logger.warning("[ChatHFWrapper] 忽略 merge_lora：4bit 下不能合并，请用全精度再合并。")
-                else:
-                    try:
-                        self.model = self.model.merge_and_unload()
-                        logger.warning("[ChatHFWrapper] LoRA merged into base weights.")
-                    except Exception as e:
-                        logger.warning(f"[ChatHFWrapper] merge_lora 失败，保持 PEFT 形态：{e}")
-
-        # ★ 统一“底座 LM”（LoRA/合并后重新取）
-        self.base = _get_base_lm(self.model)
-
-        # 只在 reflection 阶段用 eager（可选；需要有 model_path）
-        self._eager_model = None
-        self._eager_base = None
         if os.getenv("TOT_EAGER_REFLECTION", "0") == "1":
             if model_path:
                 eager_kwargs = dict(**common_kwargs)
@@ -203,6 +185,43 @@ class ChatHFWrapper:
                     logger.warning("TOT_EAGER_REFLECTION eager model load failed: %s", e)
             else:
                 logger.warning("TOT_EAGER_REFLECTION is on but `model_path` is None; skip eager model.")
+
+        # ---- 新增：可选挂载 LoRA，并在非 4bit 下尝试合并 ----
+        merged_ok = False
+        if lora_dir:
+            if PeftModel is None:
+                raise RuntimeError("需要 LoRA，但未安装 peft；请 `pip install peft>=0.11`。")
+            logger.warning(f"[hf_chat] attach LoRA: {lora_dir}" + (f"/{peft_subfolder}" if peft_subfolder else ""))
+            self.model = PeftModel.from_pretrained(
+                self.model, lora_dir,
+                revision=peft_revision, subfolder=peft_subfolder
+            )
+            # TOT_EAGER_REFLECTION 打开且未合并时，也把 LoRA 挂到 eager 模型上，避免行为不一致
+            if os.getenv("TOT_EAGER_REFLECTION", "0") == "1" and self._eager_model is not None:
+                try:
+                    self._eager_model = PeftModel.from_pretrained(
+                        self._eager_model, lora_dir,
+                        revision=peft_revision, subfolder=peft_subfolder
+                    )
+                    self._eager_base = _get_base_lm(self._eager_model)
+                except Exception as e:
+                    logger.warning("[hf_chat] attach LoRA to eager model failed: %s", e)
+            if merge_lora:
+                if load_in_4bit:
+                    logger.warning("[hf_chat] 忽略 merge_lora：4bit 下无法合并。")
+                else:
+                    try:
+                        self.model = self.model.merge_and_unload()
+                        logger.warning("[hf_chat] LoRA merged into base weights.")
+                        merged_ok = True
+                        # 合并后 eager 备份没有必要，释放掉
+                        self._eager_model = None
+                        self._eager_base = None
+                    except Exception as e:
+                        logger.warning("[hf_chat] merge_lora 失败，保留 PEFT 形态：%s", e)
+
+        # ★ 统一“底座 LM”（放在 LoRA/merge 之后）
+        self.base = _get_base_lm(self.model)
 
         # KV cache / pad id 规范化
         try:
@@ -226,6 +245,20 @@ class ChatHFWrapper:
             pass
 
         self.max_new_tokens = max_new_tokens
+
+        # 可选：把合并后的整模落盘（只有在成功 merge 时才执行）
+        if save_merged_to and merged_ok:
+            try:
+                import pathlib
+                pathlib.Path(save_merged_to).mkdir(parents=True, exist_ok=True)
+                self.base.save_pretrained(save_merged_to)
+                try:
+                    (tokenizer or self.tok).save_pretrained(save_merged_to)
+                except Exception:
+                    pass
+                logger.warning("[hf_chat] merged model saved to: %s", save_merged_to)
+            except Exception as e:
+                logger.warning("[hf_chat] save_merged_to 失败：%s", e)
 
         attn_impl = getattr(getattr(self.base, "config", None), "_attn_implementation", None)
         torch_version = getattr(torch, "__version__", "0")
