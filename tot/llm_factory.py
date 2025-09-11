@@ -89,7 +89,8 @@ class OpenAIWrapper:
 class HFWrapper:
     def __init__(self, model_path, fp16=True, max_gpu_mem="24GiB",
                  load_in_4bit=False, lora_dir=None, merge_lora=False,
-                 peft_revision=None, peft_subfolder=None):
+                 peft_revision=None, peft_subfolder=None,
+                 save_merged_to=None):
         dtype = torch.float16 if fp16 else torch.bfloat16
 
         self.tok = AutoTokenizer.from_pretrained(
@@ -154,6 +155,14 @@ class HFWrapper:
                 try:
                     self.model = self.model.merge_and_unload()
                     print("[HFWrapper] LoRA merged into base weights.")
+                    if save_merged_to:
+                        try:
+                            os.makedirs(save_merged_to, exist_ok=True)
+                            self.model.save_pretrained(save_merged_to)
+                            self.tok.save_pretrained(save_merged_to)
+                            print(f"[HFWrapper] merged model saved to: {save_merged_to}")
+                        except Exception as e:
+                            print(f"[HFWrapper][warn] save_merged_to failed: {e}")
                 except Exception as e:
                     print("[HFWrapper][warn] merge failed; keep PEFT:", e)
         # 确保 KV‑cache 打开

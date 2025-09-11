@@ -155,6 +155,12 @@ def main():
                     help="当 lora_dir 为 HF 仓库时的 revision（tag/branch/commit）")
     ap.add_argument("--lora_step", type=int, default=None,
                     help="语法糖：如 30 将映射为 step_000030_upload（除非显式指定 --peft_subfolder）")
+    ap.add_argument("--merge_lora", action="store_true",
+                    help="将 LoRA 合并进基座（仅在未 --load_in_4bit 时生效）")
+    ap.add_argument("--save_merged_to", default=None,
+                    help="把合并后的整模保存到该目录（可配 --exit_after_merge）")
+    ap.add_argument("--exit_after_merge", action="store_true",
+                    help="保存合并整模后直接退出")
 
     args = ap.parse_args()
 
@@ -183,9 +189,29 @@ def main():
             lora_dir=args.lora_dir,
             peft_subfolder=subfolder,
             peft_revision=args.peft_revision,
+            merge_lora=args.merge_lora,
+            save_merged_to=args.save_merged_to,
         )
     else:
-        llm = get_llm("hf_chat",  model_path=args.model_path, load_in_4bit=args.load_in_4bit)
+        subfolder = args.peft_subfolder
+        if subfolder is None and args.lora_step is not None:
+            subfolder = f"step_{args.lora_step:06d}_upload"
+        llm = get_llm(
+            "hf_chat",
+            model_path=args.model_path,
+            load_in_4bit=args.load_in_4bit,
+            lora_dir=args.lora_dir,
+            peft_subfolder=subfolder,
+            peft_revision=args.peft_revision,
+            merge_lora=args.merge_lora,
+            save_merged_to=args.save_merged_to,
+        )
+        if args.merge_lora and args.load_in_4bit:
+            raise ValueError("--merge_lora 不能与 --load_in_4bit 同时使用（4bit 无法合并）。")
+
+    if args.exit_after_merge and args.save_merged_to:
+        logging.info("Merged model saved to %s; exit as requested.", args.save_merged_to)
+        return
 
     # 数据文件
     graph_file = os.path.join(args.path, "graph.json")
