@@ -78,6 +78,13 @@ def _cuda_mem_snapshot() -> Dict[str, float]:
         "reserved_gb": float(torch.cuda.memory_reserved() / (1024**3)),
     }
 
+def _safe_load_weights(path, map_location):
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except TypeError:
+        # 旧版 PyTorch 不支持 weights_only
+        return torch.load(path, map_location=map_location)
+
 def _attach_v_head_if_missing(model) -> None:
     if getattr(model, "v_head", None) is not None:
         return
@@ -110,6 +117,8 @@ def _align_optim_state_to_params(optimizer) -> int:
             continue
         for k, v in list(st.items()):
             if torch.is_tensor(v):
+                # 注：大多数优化器的 'step' 是 Python int，无需搬设备；
+                # 仅当它是张量时，强制到 CPU int64，避免潜在 pickling/设备错误。
                 if k == "step":
                     new_v = v.to("cpu", dtype=torch.int64)
                 else:
@@ -462,7 +471,8 @@ def main():
                     subfolder=args.resume_subfolder,
                     revision=args.resume_revision
                 )
-                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev, weights_only=True), strict=False)
+                sd = _safe_load_weights(vhead_path, map_location=dev)
+                policy.v_head.load_state_dict(sd, strict=False)
                 print("[resume] v_head loaded from Hub.")
             except Exception as e:
                 print("[resume][warn] failed to load v_head from Hub:", e)
@@ -470,7 +480,8 @@ def main():
         vhead_path = os.path.join(args.resume, "v_head.pt")
         if os.path.isfile(vhead_path):
             try:
-                policy.v_head.load_state_dict(torch.load(vhead_path, map_location=dev, weights_only=True), strict=False)
+                sd = _safe_load_weights(vhead_path, map_location=dev)
+                policy.v_head.load_state_dict(sd, strict=False)
                 print("[resume] v_head loaded from local checkpoint.")
             except Exception as e:
                 print("[resume][warn] v_head load failed:", e)
