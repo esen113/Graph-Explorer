@@ -163,6 +163,8 @@ def main():
                     help="保存合并整模后直接退出")
 
     args = ap.parse_args()
+    if args.merge_lora and not args.lora_dir:
+        logging.warning("--merge_lora 已指定，但未提供 --lora_dir；将忽略合并。")
 
     # ===== TIMER: 启动计时 =====
     t0 = time.time()

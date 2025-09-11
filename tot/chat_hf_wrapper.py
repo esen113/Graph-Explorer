@@ -130,6 +130,8 @@ class ChatHFWrapper:
         # 只在 reflection 阶段用 eager（可选；需要有 model_path）
         self._eager_model = None
         self._eager_base = None
+        if os.getenv("TOT_EAGER_REFLECTION", "0") == "1" and load_in_4bit:
+            logger.warning("[hf_chat] TOT_EAGER_REFLECTION 在 4bit 下会额外占用显存，谨慎开启。")
 
         # ---------- model / base ----------
         if model is not None:
@@ -259,6 +261,8 @@ class ChatHFWrapper:
                 logger.warning("[hf_chat] merged model saved to: %s", save_merged_to)
             except Exception as e:
                 logger.warning("[hf_chat] save_merged_to 失败：%s", e)
+        logger.warning("[hf_chat] merge_lora=%s, merged_ok=%s, load_in_4bit=%s",
+                       bool(merge_lora), bool(merged_ok), bool(load_in_4bit))
 
         attn_impl = getattr(getattr(self.base, "config", None), "_attn_implementation", None)
         torch_version = getattr(torch, "__version__", "0")
