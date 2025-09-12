@@ -60,7 +60,7 @@ def _guess_max_memory(reserve_gib: int = 4) -> Dict:
         for i in range(torch.cuda.device_count()):
             cap_gib = int(torch.cuda.get_device_properties(i).total_memory / (1024**3))
             mm[i] = f"{max(1, cap_gib - reserve_gib)}GiB"
-    mm["cpu"] = "64GiB"
+    # 不返回 CPU 键，避免任何形式的 CPU offload
     return mm
 
 def _chunks(xs: List, n: int):
@@ -85,6 +85,13 @@ def _safe_load_weights(path, map_location):
         # 旧版 PyTorch 不支持 weights_only
         return torch.load(path, map_location=map_location)
 
+# --- 加载兜底：优先放到 CUDA，失败再回退到 CPU ---
+def _load_any(path: str):
+    try:
+        return torch.load(path, map_location="cuda")
+    except Exception:
+        return torch.load(path, map_location="cpu")
+
 def _attach_v_head_if_missing(model) -> None:
     if getattr(model, "v_head", None) is not None:
         return
@@ -100,9 +107,14 @@ def _attach_v_head_if_missing(model) -> None:
     for p in model.v_head.parameters():
         p.requires_grad = True
 
+# 纯 GPU 保存优化器；提供开关以便需要时转存 CPU 版
+SAVE_OPTIM_ON_CPU = False  # 可由 CLI: --save-optim-on-cpu 覆盖
 def _optim_state_to_cpu(optimizer):
-    """Return optimizer.state_dict() with all tensor states moved to CPU."""
+    """返回 optimizer.state_dict()；默认不把张量搬到 CPU。
+       如果 SAVE_OPTIM_ON_CPU=True，则把状态张量转到 CPU，便于跨机器/单卡恢复。"""
     sd = optimizer.state_dict()
+    if not SAVE_OPTIM_ON_CPU:
+        return sd
     for st in sd.get("state", {}).values():
         if not isinstance(st, dict):
             continue
@@ -125,9 +137,10 @@ def _align_optim_state_to_params(optimizer) -> int:
                 # 注：大多数优化器的 'step' 是 Python int，无需搬设备；
                 # 仅当它是张量时，强制到 CPU int64，避免潜在 pickling/设备错误。
                 if k == "step":
-                    new_v = v.to("cpu", dtype=torch.int64)
-                else:
-                    new_v = v.to(device=p.device, dtype=p.dtype, non_blocking=True)
+                    # 用 Python int，避免产生任何 CPU/CUDA 张量
+                    st[k] = int(v.item() if torch.is_tensor(v) else int(v))
+                    continue
+                new_v = v.to(device=p.device, dtype=p.dtype, non_blocking=True)
                 if (new_v.device != v.device) or (new_v.dtype != v.dtype):
                     moved += 1
                 st[k] = new_v
@@ -218,7 +231,7 @@ def _save_checkpoint(model, optimizer, scheduler, save_dir: str, step: int, trai
         print(f"[ckpt][warn] save v_head failed: {e}")
     # optimizer / scheduler
     try:
-        opt_sd = _optim_state_to_cpu(optimizer)
+        opt_sd = _optim_state_to_cpu(optimizer)  # 受 SAVE_OPTIM_ON_CPU 控制
         torch.save(opt_sd, os.path.join(save_dir, "optim.pt"), pickle_protocol=5)
     except Exception as e:
         print(f"[ckpt][warn] save optim failed: {e}")
@@ -426,6 +439,9 @@ def build_argparser():
     # Sampling
     ap.add_argument("--sample-mode", choices=["epoch","sequence","random"], default="epoch",
                     help="Episode sampling: epoch=无放回且每轮打乱；sequence=固定顺序轮转；random=有放回随机。")
+    # --- 新增：一键可移植开关（保存优化器状态为 CPU 张量） ---
+    ap.add_argument("--save-optim-on-cpu", action="store_true",
+                    help="把优化器状态保存为 CPU 张量，便于跨机器/单卡恢复（默认关闭，纯 GPU 保存）")
 
     return ap
 
@@ -434,6 +450,9 @@ def build_argparser():
 
 def main():
     args = build_argparser().parse_args()
+    # 允许通过 CLI 控制是否把 optim 状态保存为 CPU
+    global SAVE_OPTIM_ON_CPU
+    SAVE_OPTIM_ON_CPU = bool(args.save_optim_on_cpu)
     torch.manual_seed(args.seed)
     random.seed(args.seed)
 
@@ -471,8 +490,12 @@ def main():
 
     # build policy (train)
     base = AutoModelForCausalLM.from_pretrained(
-        args.model_id, quantization_config=bnb_cfg,
-        device_map="balanced", max_memory=max_memory_gpu_only, trust_remote_code=True
+        args.model_id,
+        quantization_config=bnb_cfg,
+        device_map="balanced",
+        max_memory=max_memory_gpu_only,
+        low_cpu_mem_usage=True,
+        trust_remote_code=True,
     )
     base = prepare_model_for_kbit_training(base)
 
@@ -540,7 +563,8 @@ def main():
                 bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
             ),
             device_map="balanced",
-            max_memory=max_memory_gpu_only,  # 禁止 CPU offload，加速 compute_old
+            max_memory=max_memory_gpu_only,  # 禁止 CPU offload
+            low_cpu_mem_usage=True,
             trust_remote_code=True
         )
 
@@ -657,7 +681,7 @@ def main():
                 try:
                     opt_path = os.path.join(args.resume, "optim.pt")
                     if os.path.isfile(opt_path):
-                        state = torch.load(opt_path, map_location="cpu")
+                        state = _load_any(opt_path)  # 优先 CUDA，失败回退 CPU
                         optimizer.load_state_dict(state)
                         moved = _align_optim_state_to_params(optimizer)
                         optimizer = _ensure_kind_tags_or_rebuild(policy, optimizer, args)
@@ -670,7 +694,7 @@ def main():
                 try:
                     sch_path = os.path.join(args.resume, "sched.pt")
                     if os.path.isfile(sch_path):
-                        scheduler_state = torch.load(sch_path, map_location="cpu")
+                        scheduler_state = _load_any(sch_path)
                         print("[resume] scheduler state (local) loaded.")
                 except Exception as e:
                     print("[resume][warn] scheduler state (local) load failed:", e)
@@ -707,7 +731,7 @@ def main():
                         except Exception:
                             opt_repo_path = None
                         if opt_repo_path:
-                            state = torch.load(opt_repo_path, map_location="cpu")
+                            state = _load_any(opt_repo_path)
                             optimizer.load_state_dict(state)
                             moved = _align_optim_state_to_params(optimizer)
                             optimizer = _ensure_kind_tags_or_rebuild(policy, optimizer, args)
@@ -732,7 +756,7 @@ def main():
                         except Exception:
                             sch_repo_path = None
                         if sch_repo_path:
-                            scheduler_state = torch.load(sch_repo_path, map_location="cpu")
+                            scheduler_state = _load_any(sch_repo_path)
                             print("[resume] scheduler state (hub) loaded.")
                     except Exception as e:
                         print("[resume][warn] scheduler state (hub) load failed:", e)
