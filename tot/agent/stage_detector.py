@@ -443,10 +443,15 @@ class StageDetectorSteps:
             out = f"{i}. Hop: {tc or '?'}  from {frm}  →  {st.get('produces')}"
         elif k == "postprocess":
             pp = st.get("postprocess", {}) or {}
-            op = pp.get("operation") or "POST"
+            # Use natural language + lowercase to avoid looking like a callable action name
+            op = (pp.get("operation") or "combine").lower()
             sets = ", ".join(pp.get("sets", []) or [])
-            bind = pp.get("bind_to") or st.get("produces") or ""
-            out = f"{i}. {op}({sets})  →  {bind}"
+            bind = st.get("produces") or ""
+            # Make it explicit that this is internal / no Action is required or allowed
+            out = (
+                f"{i}. [postprocess] {op} of ({sets}) ⇒ {bind}  "
+                "# internal step; no Action required/allowed"
+            )
         else:
             out = f"{i}. {k or 'step'} → {st.get('produces')}"
         if uid:
@@ -486,6 +491,18 @@ class StageDetectorSteps:
             kw_disp = self._display_kw(nxt)
             if kw_disp:
                 now_line += f" | keyword: {kw_disp}"
+        if kind == "postprocess":
+            pp = nxt.get("postprocess", {}) or {}
+            op = (pp.get("operation") or "combine").lower()
+            # requires / produces were already computed above
+            now_line += (
+                "\n[Instruction] This is an **internal postprocess** step handled automatically. "
+                "Do **not** output any new Action (in particular, do not invent action names like "
+                "`INTERSECT` / `UNION` / `JOIN`). "
+                f"The system will apply **{op}** over {requires} and record the result as `{produces}`. "
+                "Your **next Action must be `Finish`**: in your Thought, state that the merge is complete "
+                "and you can give the final answer, then output **one and only one** Finish JSON."
+            )
         return "\n".join(plan_lines + ["", now_line])
 
     # ---------- 自用辅助 ----------

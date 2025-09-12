@@ -39,6 +39,7 @@ def test_hint_progression():
     hint = det.hint()
     assert "[Plan]" in hint
     assert "0. 检索 foo  →  ret:foo" in hint
+    assert "2. [postprocess] union of (set_tb) ⇒ final" in hint
     assert "你现在处于第0步：Next **retrieve**" in hint
 
     det.feed_types("c0_ret_0")
@@ -48,6 +49,8 @@ def test_hint_progression():
     det.feed_types("c0_s0")
     hint = det.hint()
     assert "你现在处于第2步：Next **postprocess**" in hint
+    assert "[Instruction] This is an **internal postprocess** step" in hint
+    assert "Your **next Action must be `Finish`**" in hint
 
     det.feed_types("c0_post_0")
     hint = det.hint()
