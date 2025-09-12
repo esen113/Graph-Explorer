@@ -647,7 +647,7 @@ def main():
         prefer_hub = (lora_src == "hub")
 
         def _resume_local() -> bool:
-            nonlocal global_step, scheduler_state
+            nonlocal global_step, scheduler_state, optimizer
             loaded = False
             if args.resume:
                 try:
@@ -656,6 +656,7 @@ def main():
                         state = torch.load(opt_path, map_location="cpu")
                         optimizer.load_state_dict(state)
                         moved = _align_optim_state_to_params(optimizer)
+                        optimizer = _ensure_kind_tags_or_rebuild(policy, optimizer, args)
                         _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
                         print(f"[resume] optimizer state (local) loaded & aligned (moved_tensors={moved}).")
                         loaded = True
@@ -683,7 +684,7 @@ def main():
             return loaded
 
         def _resume_hub() -> bool:
-            nonlocal global_step, scheduler_state
+            nonlocal global_step, scheduler_state, optimizer
             loaded = False
             if args.resume_hub:
                 if hf_hub_download is None:
@@ -705,6 +706,7 @@ def main():
                             state = torch.load(opt_repo_path, map_location="cpu")
                             optimizer.load_state_dict(state)
                             moved = _align_optim_state_to_params(optimizer)
+                            optimizer = _ensure_kind_tags_or_rebuild(policy, optimizer, args)
                             _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
                             print(f"[resume] optimizer state (hub) loaded & aligned (moved_tensors={moved}).")
                             loaded = True
