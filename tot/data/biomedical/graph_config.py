@@ -34,8 +34,7 @@ assistant: {"relations": [["Compound","like","Xylotrate"]]}
 """.strip()
 
 
-# 关键词抽取 few-shots（可选）
-KEYWORD_FEWSHOTS = 'Example 1 >>Query: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "TCTE1", "strand of hair"],Example 2 >>Query: "what is the symptoms of disease Vomiting?"\nA: ["symptoms", "Vomiting"]'
+KEYWORD_FEWSHOTS = 'Example 1 >>Query: "What is the disease related to TCTE1 and located in the strand of hair?"\nA: ["disease", "gene TCTE1", "hair shaft"],Example 2 >>Query: "what is the symptoms of disease Vomiting?"\nA: ["symptoms", "Vomiting"],Example 3 >>Query: "Can you tell me about a compound that can tackle both peripheral nerve tumor and brain neoplasm?"\nA: ["compound", "peripheral nerve tumor", "brain neoplasm"],Example 4 >>Query: "Can you tell me what the symptoms of ureteral carcinoma are?"\nA: ["symptoms", "ureteral carcinoma"],Example 5 >>Query: "What are the biological processes of gene REZY1C?"\nA: ["biological processes", "REZY1C"]'
 
 # Canonical node types in the biomedical knowledge graph
 NODE_TYPES = [
