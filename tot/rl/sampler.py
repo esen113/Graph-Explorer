@@ -228,15 +228,17 @@ class EnvCursor:
         *,
         chat_mode: str = "auto",
         device: Optional[torch.device] = None,
+        sample_mode: str = "epoch",   # NEW: "epoch" | "sequence" | "random"
     ):
         self.env = env
         self.tok = tokenizer
         self.chat_helper = chat_helper
         self.chat_mode = chat_mode
+        self.sample_mode = str(sample_mode)
         self.device = device or (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
 
         # 初始化一个 episode
-        self.obs, _, self.done, self.info = self.env.reset(sample="sequence")
+        self.obs, _, self.done, self.info = self.env.reset(sample=self.sample_mode)
         self.qid_counter = 0
 
         # thought → action 镜像奖励队列：[(qid, prompt_ids, resp_ids)]
@@ -270,7 +272,7 @@ class EnvCursor:
     def on_episode_end_if_any(self):
         """若已终局，自动 reset 并清空镜像奖励队列。"""
         if self.done:
-            self.obs, _, self.done, self.info = self.env.reset(sample="sequence")
+            self.obs, _, self.done, self.info = self.env.reset(sample=self.sample_mode)
             self.prev_thought_queue.clear()
 
 

@@ -30,6 +30,7 @@ import os
 import json
 import copy
 import importlib.util
+import random
 from typing import Any, Dict, Optional, Tuple, List, Union
 
 # === Import ToT modules (do NOT re-implement logic) ===
@@ -181,6 +182,10 @@ class TotEnv:
         # 复用 GraphAgent 模块内 _norm
         self._norm = GA_NORM
 
+        # ---- sampling cursor (for sequence/epoch) ----
+        self._seq_seen: int = 0     # 当前 epoch 已发出的样本数
+        self._epoch_idx: int = 0    # 已完成的 epoch 次数
+
     # ---------------- 外部接口 ----------------
 
     def reset(
@@ -194,10 +199,19 @@ class TotEnv:
         if question is None or answer is None:
             if not self.dataset:
                 raise RuntimeError("No QA available. Provide question/answer or prepare dataset.")
-            if sample == "sequence":
+            if sample == "epoch":
+                n = len(self.dataset)
+                if n > 1 and (self._seq_seen % n == 0):
+                    # 每个 epoch 开始处打乱一次（首次 _seq_seen=0 也会打乱）
+                    random.shuffle(self.dataset)
+                    self._epoch_idx += 1
                 qa = self.dataset.pop(0); self.dataset.append(qa)
+                self._seq_seen += 1
+            elif sample == "sequence":
+                qa = self.dataset.pop(0); self.dataset.append(qa)
+                self._seq_seen += 1
             else:
-                import random; qa = random.choice(self.dataset)
+                qa = random.choice(self.dataset)
             question, answer = qa.get("question", ""), qa.get("answer", "")
 
         self.cur_question, self.cur_answer = question, answer
