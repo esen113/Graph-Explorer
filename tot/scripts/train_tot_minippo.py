@@ -91,7 +91,12 @@ def _attach_v_head_if_missing(model) -> None:
     hid = getattr(model.config, "hidden_size", None) \
           or getattr(model.config, "n_embd", None) \
           or model.get_input_embeddings().embedding_dim
-    model.v_head = nn.Linear(int(hid), 1, bias=False).to(next(model.parameters()).device)
+    # v_head should follow the device of the output embeddings to avoid cross-device copies
+    try:
+        dev_out = model.get_output_embeddings().weight.device
+    except Exception:
+        dev_out = getattr(getattr(model, "lm_head", None), "weight", next(model.parameters())).device
+    model.v_head = nn.Linear(int(hid), 1, bias=False).to(dev_out)
     for p in model.v_head.parameters():
         p.requires_grad = True
 
@@ -171,16 +176,28 @@ def _build_adamw_by_device(policy,
     return opt
 
 
+def _ensure_kind_tags_or_rebuild(policy, optimizer, args):
+    kinds = [str(g.get("kind", "")) for g in optimizer.param_groups]
+    if not any(k in ("lora", "v_head") for k in kinds):
+        print("[optim][fix] missing 'kind' tags; rebuilding AdamW by device with explicit kinds.")
+        return _build_adamw_by_device(
+            policy,
+            args.lora_lr, args.vhead_lr,
+            args.lora_weight_decay, args.vhead_weight_decay,
+        )
+    return optimizer
+
+
 def _apply_wd_by_kind(optimizer, lora_wd: float, vhead_wd: float):
     """强制把各 param_group 的 weight_decay 改成我们期望的值（按 kind）。"""
     changed = 0
     for g in optimizer.param_groups:
-        kind = str(g.get("kind", ""))
-        if kind == "lora":
+        label = str(g.get("kind", "") or g.get("tag", ""))
+        if "lora" in label:
             if float(g.get("weight_decay", 0.0)) != float(lora_wd):
                 g["weight_decay"] = float(lora_wd)
                 changed += 1
-        elif kind == "v_head":
+        elif "v_head" in label:
             if float(g.get("weight_decay", 0.0)) != float(vhead_wd):
                 g["weight_decay"] = float(vhead_wd)
                 changed += 1
@@ -598,7 +615,8 @@ def main():
             optimizer = torch.optim.AdamW(params, lr=args.vhead_lr, betas=(0.9, 0.95), eps=1e-8,
                                           weight_decay=args.vhead_weight_decay)
 
-    # after construction, ensure weight decay matches per-kind settings
+    # ensure param groups have proper kind tags, then enforce weight decay by kind
+    optimizer = _ensure_kind_tags_or_rebuild(policy, optimizer, args)
     _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
 
     # ★ NEW: 如检测到某个 group 混入多个设备，按设备重建优化器（并禁用 foreach）
