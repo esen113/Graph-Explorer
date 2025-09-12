@@ -136,7 +136,9 @@ def _optimizer_has_mixed_devices(optimizer) -> bool:
             return True
     return False
 
-def _build_adamw_by_device(policy, lora_lr: float, vhead_lr: float, weight_decay: float):
+def _build_adamw_by_device(policy,
+                           lora_lr: float, vhead_lr: float,
+                           lora_wd: float, vhead_wd: float):
     """将 lora / v_head 按设备各自分桶，重建 AdamW；确保每组只含同一设备的张量。"""
     buckets = {"lora": {}, "v_head": {}}
     for n, p in policy.named_parameters():
@@ -151,24 +153,39 @@ def _build_adamw_by_device(policy, lora_lr: float, vhead_lr: float, weight_decay
     groups = []
     for dev, params in buckets["lora"].items():
         groups.append({
-            "params": params, "lr": float(lora_lr), "weight_decay": float(weight_decay),
+            "params": params, "lr": float(lora_lr), "weight_decay": float(lora_wd),
             "kind": "lora", "tag": f"lora@{dev}"
         })
     for dev, params in buckets["v_head"].items():
         groups.append({
-            "params": params, "lr": float(vhead_lr), "weight_decay": float(weight_decay),
+            "params": params, "lr": float(vhead_lr), "weight_decay": float(vhead_wd),
             "kind": "v_head", "tag": f"v_head@{dev}"
         })
 
     # 关键：禁用 foreach，以免将来 PyTorch 又把跨设备 list 打包（更保险）
     try:
-        opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8,
-                                weight_decay=weight_decay, foreach=False)
+        opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8, foreach=False)
     except TypeError:
         # 旧版 torch 没有 foreach 参数
-        opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8,
-                                weight_decay=weight_decay)
+        opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8)
     return opt
+
+
+def _apply_wd_by_kind(optimizer, lora_wd: float, vhead_wd: float):
+    """强制把各 param_group 的 weight_decay 改成我们期望的值（按 kind）。"""
+    changed = 0
+    for g in optimizer.param_groups:
+        kind = str(g.get("kind", ""))
+        if kind == "lora":
+            if float(g.get("weight_decay", 0.0)) != float(lora_wd):
+                g["weight_decay"] = float(lora_wd)
+                changed += 1
+        elif kind == "v_head":
+            if float(g.get("weight_decay", 0.0)) != float(vhead_wd):
+                g["weight_decay"] = float(vhead_wd)
+                changed += 1
+    if changed:
+        print(f"[optim] override weight_decay by kind (changed_groups={changed})")
 
 def _save_checkpoint(model, optimizer, scheduler, save_dir: str, step: int, train_state: Dict):
     os.makedirs(save_dir, exist_ok=True)
@@ -335,6 +352,10 @@ def build_argparser():
     ap.add_argument("--lora-lr", type=float, default=1e-4)
     ap.add_argument("--vhead-lr", type=float, default=5e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--lora-weight-decay", type=float, default=0.0,
+                    help="Weight decay for LoRA parameters (A/B). Recommended 0.0~1e-4.")
+    ap.add_argument("--vhead-weight-decay", type=float, default=0.01,
+                    help="Weight decay for value head. Recommended ~1e-2.")
 
     # Scheduler
     ap.add_argument("--lr-sched", choices=["none", "linear", "cosine"], default="none")
@@ -572,15 +593,21 @@ def main():
         params = [p for n, p in policy.named_parameters() if "v_head" in n and p.requires_grad]
         try:
             optimizer = torch.optim.AdamW(params, lr=args.vhead_lr, betas=(0.9, 0.95), eps=1e-8,
-                                          weight_decay=args.weight_decay, foreach=False)
+                                          weight_decay=args.vhead_weight_decay, foreach=False)
         except TypeError:
             optimizer = torch.optim.AdamW(params, lr=args.vhead_lr, betas=(0.9, 0.95), eps=1e-8,
-                                          weight_decay=args.weight_decay)
+                                          weight_decay=args.vhead_weight_decay)
+
+    # after construction, ensure weight decay matches per-kind settings
+    _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
 
     # ★ NEW: 如检测到某个 group 混入多个设备，按设备重建优化器（并禁用 foreach）
     if _optimizer_has_mixed_devices(optimizer):
         print("[optim][fix] mixed-device param groups detected; rebuilding AdamW by device (foreach=False).")
-        optimizer = _build_adamw_by_device(policy, args.lora_lr, args.vhead_lr, args.weight_decay)
+        optimizer = _build_adamw_by_device(policy,
+                                           args.lora_lr, args.vhead_lr,
+                                           args.lora_weight_decay, args.vhead_weight_decay)
+        _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
 
     # ---------------- resume optimizer/scheduler state + kl_coef/global_step --------------
     def _should_resume_optim(args) -> bool:
@@ -611,6 +638,7 @@ def main():
                         state = torch.load(opt_path, map_location="cpu")
                         optimizer.load_state_dict(state)
                         moved = _align_optim_state_to_params(optimizer)
+                        _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
                         print(f"[resume] optimizer state (local) loaded & aligned (moved_tensors={moved}).")
                         loaded = True
                 except Exception as e:
@@ -659,6 +687,7 @@ def main():
                             state = torch.load(opt_repo_path, map_location="cpu")
                             optimizer.load_state_dict(state)
                             moved = _align_optim_state_to_params(optimizer)
+                            _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
                             print(f"[resume] optimizer state (hub) loaded & aligned (moved_tensors={moved}).")
                             loaded = True
                         else:
@@ -721,7 +750,10 @@ def main():
     # —— resume 之后兜底：如被 ckpt 覆盖回“混设备”分组，重建优化器（会丢失已加载的动量，但避免崩溃）
     if _optimizer_has_mixed_devices(optimizer):
         print("[resume][fix] mixed-device param groups after resume; rebuilding AdamW by device (dropping loaded optim state).")
-        optimizer = _build_adamw_by_device(policy, args.lora_lr, args.vhead_lr, args.weight_decay)
+        optimizer = _build_adamw_by_device(policy,
+                                           args.lora_lr, args.vhead_lr,
+                                           args.lora_weight_decay, args.vhead_weight_decay)
+        _apply_wd_by_kind(optimizer, args.lora_weight_decay, args.vhead_weight_decay)
         scheduler_state = None
 
     # 现在 optimizer 已最终确定，再构建/重建 scheduler
