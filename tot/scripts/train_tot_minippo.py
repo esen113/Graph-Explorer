@@ -498,7 +498,7 @@ def main():
                 bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
             ),
             device_map="balanced",
-            max_memory=_guess_max_memory(args.reserve_gib),
+            max_memory=max_memory_gpu_only,  # 禁止 CPU offload，加速 compute_old
             trust_remote_code=True
         )
 
