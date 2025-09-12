@@ -349,13 +349,15 @@ def _sanitize_thought_only(text: str):
 
 class RewardComputer:
     """
-    奖励计算与推进（Phase 1）：
-      - 只要“本步出现了错误码(last_err_code)”就扣分；未知错误也按默认值扣
-      - 若当前步 phase == "action"：把同一份 final_reward 镜像给“上一条 thought”
+    奖励计算与推进（Phase 1，镜像优先/以镜为准）：
+      - Thought 步：不立刻写入样本，先暂存为 pending（保存已整形后的 final_reward 与完整张量）
+      - Action 步：把同一份 final_reward 镜像给“上一条 thought”，写入 thought_mirror 并丢弃对应 pending；
+                   同时照常写入本步 action 样本
+      - Reflection 步或 Episode 结束：若有 pending 尚未被配对，补写原始 thought 样本（避免漏样本）
     结果：
-      - experiences: List[Experience]   （含 action → thought_mirror 的补票）
-      - stats_list : List[dict]         （便于 JSONL 记录）
-      - step_logs  : List[dict]         （每步的可读日志 + 结构化字段；★ 含完整 prompt/output/reward）
+      - experiences: List[Experience]   （以镜为主，只有在无镜可配时才回退为原始 thought）
+      - stats_list : List[dict]
+      - step_logs  : List[dict]         （含完整 prompt/output/reward 等）
     """
     def __init__(
         self,
@@ -371,7 +373,7 @@ class RewardComputer:
         penalty_thought_contam: float = 0.08,
     ):
         self.cursor = cursor
-        # 覆盖常见错误；没列到的一律用 penalty_default
+        # 基础惩罚表
         self.penalty_default = float(penalty_default)
         self.penalty_reflection_mul = float(penalty_reflection_mul)
         self.penalty_enter_reflection_base = float(penalty_enter_reflection_base)
@@ -409,82 +411,100 @@ class RewardComputer:
         self.penalty_map.update({
             "thought_contamination": float(penalty_thought_contam),
         })
-        # 记录单个 episode 内的 step 序号，便于 pretty 的 "t="
+        # 步序号（仅用于 pretty）
         self._t_counter = 0
+        # === NEW: pending thoughts（qid -> Experience），未被 action 镜像前不写入 exps ===
+        self._pending: Dict[int, Experience] = {}
+
+    # ---------------- 内部工具 ----------------
 
     def _apply_error_shaping(
         self, base_reward: float, info: Dict[str, Any]
     ) -> Tuple[float, float, Optional[str]]:
-        """
-        仅在【造成进入反思】的那一步加乘 penalty_reflection_mul；
-        真正的 reflection 步不额外惩罚（除非它自己也报错）。
-        返回：(final_reward, penalty_value, err_code or None)
-        """
+        """只罚当前步错误；若该步导致进入 reflection，可按规则放大/基线罚。"""
         phase_now  = str(info.get("phase") or "")
         phase_next = str(info.get("phase_after") or "")
         entering_reflection = (phase_now != "reflection" and phase_next == "reflection")
 
-        # 真实错误优先；兼容某些路径用 err_code 字段
         err = (info.get("last_err_code") or info.get("err_code") or None)
-
-        # 基础惩罚：有明确错误用映射；否则 0
         p = float(self.penalty_map.get(err, self.penalty_default)) if err else 0.0
 
-        # 如果这一“action 步”导致进入反思：根据是否存在显式错误施加惩罚
         if entering_reflection:
             if err:
-                # 明确错误 → 放大
                 p *= float(self.penalty_reflection_mul)
             else:
-                # 无显式错误
                 if not self.only_if_error_for_reflection:
-                    # 允许一个很小的基线罚（默认为 0）
                     p += float(self.penalty_enter_reflection_base)
-            # 不伪造 err_code，避免把正常样本统计成负例
-
         return float(base_reward) - p, p, (str(err) if err else None)
+
+    def _flush_all_pending(self, exps_out: List[Experience], *, also_prune_queue: bool = False) -> int:
+        """
+        把尚未被 action 配对的 pending-thought 全部写出为“原始 thought”样本。
+        如 also_prune_queue=True，则同时从 EnvCursor.prev_thought_queue 中移除这些 qid，
+        避免后续 Action 仍然对同一 thought 再次镜像，造成重复样本。
+        """
+        if not self._pending:
+            return 0
+        # 先确定要刷新的 qid 集
+        qids = list(self._pending.keys())
+        for qid in qids:
+            exps_out.append(self._pending.pop(qid))
+        if also_prune_queue and getattr(self.cursor, "prev_thought_queue", None):
+            qset = set(qids)
+            self.cursor.prev_thought_queue = [
+                (qid, p_ids, r_ids)
+                for (qid, p_ids, r_ids) in self.cursor.prev_thought_queue
+                if qid not in qset
+            ]
+        return len(qids)
+
+    # ---------------- 主流程 ----------------
 
     def score_and_advance(
         self,
         prompts: List[PromptItem],
-        responses: List[Tuple[torch.Tensor, str]],   # [(resp_ids_1D, resp_text)] 与 prompts 对齐
+        responses: List[Tuple[torch.Tensor, str]],
         *,
-        want_logs: bool = False,                     # ★ 是否生成步级日志
-        prompt_max_chars: int = 2000,                # ★ 可读日志里 STATE(PROMPT) 最大字符数（0=不截断）
+        want_logs: bool = False,
+        prompt_max_chars: int = 2000,
     ) -> Tuple[List[Experience], List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """
-        把 responses 逐条回灌 env.step，并产出 Experience（含镜像 thought 补票）。
-        现在额外返回 step_logs：每步一条，记录完整 prompt/response/reward（可读 + 结构化）。
-        """
         exps: List[Experience] = []
         stats_list: List[Dict[str, Any]] = []
-        step_logs: List[Dict[str, Any]] = []   # ★ 新增
+        step_logs: List[Dict[str, Any]] = []
 
-        tok = self.cursor.tok  # tokenizer for pack_experience
+        tok = self.cursor.tok
 
         for item, (resp_ids, resp_text) in zip(prompts, responses):
-            # --- 记录 chat 后端与是否使用了 chat 模板（用于日志/排错） ---
+            # --- 记录 chat 后端与是否使用 chat 模板（用于日志/排错） ---
             chat_backend = (
                 "helper" if (self.cursor.chat_helper is not None and hasattr(self.cursor.chat_helper, "build_query_ids"))
                 else ("tokenizer" if hasattr(self.cursor.tok, "apply_chat_template") else "none")
             )
             used_chat = (self.cursor.chat_mode in ("on", "auto")) and (chat_backend in ("helper", "tokenizer"))
-            # ----------------------------------------------------------
 
-            # 0) 记录 step 前的关键信息（★ 相位以环境为准）
+            # 0) 步前信息（以环境相位为准）
             info_before = dict(self.cursor.info) if isinstance(self.cursor.info, dict) else {}
             stage_before = info_before.get("stage_index")
             phase_before = info_before.get("phase", item.phase)
+
+            # ★ 若本步是 reflection，说明上一个 thought 尚未被 action 配对；
+            #   在进入本步逻辑前，把所有 pending-thought 作为“原始 thought”补写出来。
+            if phase_before == "reflection" and self._pending:
+                n_flushed = self._flush_all_pending(exps, also_prune_queue=True)
+                if n_flushed > 0:
+                    # 控制台可读日志里不必专门打印；写在 JSONL 里更好（此处只注释）
+                    pass
+
             try:
                 prompt_text_full = tok.decode(item.prompt_ids, skip_special_tokens=True)
             except Exception:
                 prompt_text_full = tok.decode(item.prompt_ids, skip_special_tokens=False)
-            prompt_view = _maybe_trunc(prompt_text_full, prompt_max_chars)
-            # 额外：不跳过特殊 token 的“生肉”解码，便于确认 chat 模板特征标记
+            prompt_view = prompt_text_full if (not prompt_max_chars or len(prompt_text_full) <= prompt_max_chars) \
+                          else (prompt_text_full[:prompt_max_chars] + " …[truncated]")
             prompt_text_raw = tok.decode(item.prompt_ids, skip_special_tokens=False)
             pre_chat_step = _looks_pre_templated_chat(prompt_text_raw)
 
-            # 1) 推进环境（★ Thought 先强清洗，阻断“顺手生成的 Action/JSON”）
+            # 1) 推进环境（Thought 先清洗，阻断“顺手生成的 Action/JSON”）
             resp_text_raw = resp_text
             thought_sanitized = False
             kept_len = raw_len = 0
@@ -494,20 +514,20 @@ class RewardComputer:
                 resp_text_clean = resp_text
             next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text_clean)
 
-            # ★ 在调用 _apply_error_shaping 之前注入一个“软错误”
+            # 对 Thought 污染做软错误，进入 shaping
             if phase_before == "thought" and thought_sanitized and kept_len < raw_len:
                 info_after = dict(info_after)
                 info_after.setdefault("last_err_code", "thought_contamination")
 
-            # 2) 奖励整形（只罚当前步错误）
+            # 2) 奖励整形
             final_r, penalty, err_code = self._apply_error_shaping(base_r, info_after)
 
-            # --- 仅用于日志展示的镜像标记 ---
+            # --- 日志标记（默认未镜像；在 action 分支里再改成 True） ---
             mirror_applied = False
             mirror_qid: Optional[int] = None
             mirror_reward = 0.0
 
-            # 3) 打包当前步 Experience（★ phase 用 phase_before）
+            # 3) 打包“当前步样本”（phase 以 phase_before 为准；注意：Thought 步只构造，不立刻写）
             exp_main = pack_experience(
                 qid=item.qid,
                 phase=phase_before,
@@ -522,12 +542,18 @@ class RewardComputer:
                     "done_after": bool(done),
                 },
             )
-            exps.append(exp_main)
 
-            # 4) 镜像奖励：action -> 上一条 thought（★ 以环境相位判断）
+            # 4) 镜像/入队/写出逻辑（以镜为准）
             if phase_before == "thought":
+                # 4.1 Thought 步：只“入 pending”，不立即写入 exps
+                #      同时把 (qid, prompt_ids, resp_ids) 放到 EnvCursor 队列，供下一个 action 镜像
+                self._pending[item.qid] = exp_main
                 self.cursor.prev_thought_queue.append((item.qid, item.prompt_ids, resp_ids))
+
             elif phase_before == "action":
+                # 4.2 Action 步：先写 action 样本
+                exps.append(exp_main)
+                # 再镜像上一条 thought（若有），并丢弃对应 pending
                 if self.cursor.prev_thought_queue:
                     tqid, t_prompt, t_resp = self.cursor.prev_thought_queue.pop(0)
                     exp_mirror = pack_experience(
@@ -536,7 +562,7 @@ class RewardComputer:
                         prompt_ids=t_prompt,
                         resp_ids=t_resp,
                         tokenizer=tok,
-                        reward=final_r,  # 与当前 action 同一份最终奖励
+                        reward=final_r,   # 与本步 action 同一份最终奖励
                         extra_meta={
                             "mirrored_from": item.qid,
                             "stage": info_after.get("stage_index"),
@@ -544,17 +570,19 @@ class RewardComputer:
                         },
                     )
                     exps.append(exp_mirror)
-                    # —— 日志专用的镜像标记 —— #
                     mirror_applied = True
                     mirror_qid = tqid
                     mirror_reward = float(final_r)
-                    # 兼容旧日志字段：用于 pretty/外部分析脚本的平滑过渡
-                    info_after["last_action_reward"] = float(final_r)
-                    info_after["mirrored_reward_for_last_thought"] = float(final_r)
-            # reflection：不镜像
+                    # 同步丢弃 pending-thought（以镜为准）
+                    if tqid in self._pending:
+                        del self._pending[tqid]
+
+            else:
+                # 4.3 Reflection 步：当前步样本照常写入（reflection 也有自己的 reward/err）
+                exps.append(exp_main)
 
             # 5) 记录统计
-            stats = dict(
+            stats_list.append(dict(
                 qid=item.qid,
                 phase_before=phase_before,
                 phase_after=info_after.get("phase"),
@@ -564,20 +592,16 @@ class RewardComputer:
                 err_code=err_code,
                 stage=info_after.get("stage_index"),
                 done=bool(done),
-            )
-            stats_list.append(stats)
+            ))
 
-            # 6) ★ 步级可读日志
+            # 6) 步级可读日志（与原版一致；仅 mirror 标记在 action 成功时为 True）
             if want_logs:
                 self._t_counter = (self._t_counter + 1) if self._t_counter >= 0 else 1
                 tno = int(self._t_counter)
                 phase_after = info_after.get("phase")
                 stage_after = info_after.get("stage_index")
-
-                # token 数（直接用张量长度）
                 prompt_tok = int(item.prompt_ids.numel())
                 resp_tok = int(resp_ids.numel())
-
                 hdr = (
                     f"### t={tno} | reward={float(final_r):.6f} "
                     f"| done={bool(done)} "
@@ -620,9 +644,8 @@ class RewardComputer:
                     "prompt_in": prompt_view,
                     "prompt_in_len": len(prompt_text_full),
                     "prompt_tokens": prompt_tok,
-                    # ★ Chat 使用记录 + 原始解码（包含特殊 token）
                     "chat_mode": str(self.cursor.chat_mode),
-                    "chat_backend": chat_backend,      # "helper" | "tokenizer" | "none"
+                    "chat_backend": chat_backend,
                     "chat_used": bool(used_chat),
                     "chat_pre_templated": bool(pre_chat_step),
                     "chat_decision": chat_decision,
@@ -636,27 +659,26 @@ class RewardComputer:
                     "r_final": float(final_r),
                     "err_code": err_code,
                     "done": bool(done),
-                    # —— 新字段（推荐使用）——
                     "mirror_applied": bool(mirror_applied),
                     "mirror_qid": (int(mirror_qid) if mirror_qid is not None else None),
                     "mirror_reward": float(mirror_reward),
                     "thought_sanitized": bool(thought_sanitized) if phase_before == "thought" else False,
                     "thought_sanitized_raw_len": (int(raw_len) if phase_before == "thought" else None),
                     "thought_sanitized_kept_len": (int(kept_len) if phase_before == "thought" else None),
-                    # —— 旧字段（向后兼容；与新字段等值）——
+                    # 兼容旧字段
                     "last_action_reward": float(info_after.get("last_action_reward", mirror_reward if mirror_applied else 0.0)),
                     "mirrored_reward_for_last_thought": float(info_after.get("mirrored_reward_for_last_thought", mirror_reward if mirror_applied else 0.0)),
                     "pretty": pretty,
                 })
 
-            # 7) 终局 → 自动 reset
+            # 7) 终局：reset 前，把所有未被 action 配对的 pending-thought 补写出来并清理队列
             if done:
+                if self._pending:
+                    self._flush_all_pending(exps, also_prune_queue=True)
                 self.cursor.on_episode_end_if_any()
                 self._t_counter = 0
 
         return exps, stats_list, step_logs
-
-
 __all__ = [
     "PromptItem",
     "ResponseItem",
