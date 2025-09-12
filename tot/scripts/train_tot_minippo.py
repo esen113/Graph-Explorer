@@ -423,6 +423,10 @@ def build_argparser():
     ap.add_argument("--require-chat", action="store_true",
                     help="assert chat templating is used; abort if not")
 
+    # Sampling
+    ap.add_argument("--sample-mode", choices=["epoch","sequence","random"], default="epoch",
+                    help="Episode sampling: epoch=无放回且每轮打乱；sequence=固定顺序轮转；random=有放回随机。")
+
     return ap
 
 
@@ -815,7 +819,7 @@ def main():
         stage_reward=float(args.stage_reward),
         eval_mode="exact",
     )
-    cursor = EnvCursor(env, tok, helper, chat_mode="auto", device=dev)
+    cursor = EnvCursor(env, tok, helper, chat_mode="auto", device=dev, sample_mode=args.sample_mode)
 
     # === 强校验：要求 chat 模板可用（chat_mode=auto 前提下） ===
     try:
