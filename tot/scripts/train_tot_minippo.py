@@ -249,6 +249,9 @@ def build_argparser():
     # Models
     ap.add_argument("--model-id", default=os.environ.get("MODEL_ID", "meta-llama/Llama-3.1-8B-Instruct"))
     ap.add_argument("--ref-model-id", default=os.environ.get("REF_MODEL_ID", None))
+    ap.add_argument("--ref-policy-init", action="store_true",
+                    help="Use initial policy (base + loaded LoRA) as the frozen reference model. "
+                         "Recommended when resuming from a LoRA checkpoint (e.g., step_000050).")
 
     # Data / env
     ap.add_argument("--dataset", default=os.environ.get("TOT_DATASET", "biomedical"))
@@ -483,18 +486,48 @@ def main():
     except Exception: pass
 
     # --------- ★ ref 常驻（4-bit）---------
-    ref = AutoModelForCausalLM.from_pretrained(
-        ref_id,
-        quantization_config=BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
-        ),
-        device_map="balanced",
-        max_memory=_guess_max_memory(args.reserve_gib),
-        trust_remote_code=True
-    )
+    # 当 --ref-policy-init 打开时：让 ref = policy 初始化时的快照（base + LoRA@step50 等）
+    # 否则仍然用纯 base 作为 ref。
+    def _build_ref_base():
+        return AutoModelForCausalLM.from_pretrained(
+            ref_id,
+            quantization_config=BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=(torch.bfloat16 if _bf16_ok() else torch.float16),
+            ),
+            device_map="balanced",
+            max_memory=_guess_max_memory(args.reserve_gib),
+            trust_remote_code=True
+        )
+
+    if getattr(args, "ref_policy_init", False):
+        # 用“与 policy 同源”的 LoRA 构建 ref
+        ref_base = _build_ref_base()
+        try:
+            if lora_src == "hub" and args.resume_hub:
+                ref = PeftModel.from_pretrained(
+                    ref_base,
+                    args.resume_hub,
+                    subfolder=args.resume_subfolder,
+                    revision=args.resume_revision
+                )
+                print("[ref] built from Hub LoRA to mirror policy init.")
+            elif lora_src == "local" and args.resume:
+                ref = PeftModel.from_pretrained(ref_base, args.resume)
+                print("[ref] built from local LoRA to mirror policy init.")
+            else:
+                # policy 是“新建 LoRA”的情况：通常 LoRA 为零起点，不影响基线 KL；
+                # 直接回退为纯 base 也能获得 KL≈0 的起点。
+                ref = ref_base
+                print("[ref][note] policy LoRA is new; using base-only ref (zero-init LoRA -> KL≈0 at init).")
+        except Exception as e:
+            print(f"[ref][warn] failed to build ref from policy init: {e}; fallback to base-only ref.")
+            ref = ref_base
+    else:
+        ref = _build_ref_base()
+
     ref.eval()
     for p in ref.parameters():
         p.requires_grad_(False)
