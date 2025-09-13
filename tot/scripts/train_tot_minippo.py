@@ -853,7 +853,6 @@ def main():
         use_planner=True,
         stage_reward=float(args.stage_reward),
         eval_mode="exact",
-        args=args,
     )
     cursor = EnvCursor(env, tok, helper, chat_mode="auto", device=dev, sample_mode=args.sample_mode)
 
