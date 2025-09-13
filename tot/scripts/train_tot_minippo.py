@@ -309,7 +309,7 @@ def build_argparser():
         "--refl-char-budget",
         type=int,
         default=None,
-        help="若为空，用 reason_max + json_max + 40",
+        help="若为空，用 reason_max + json_max",
     )
 
     # Rollout
@@ -460,7 +460,7 @@ def build_argparser():
 def main():
     args = build_argparser().parse_args()
     if args.refl_char_budget is None:
-        args.refl_char_budget = args.reason_max + args.json_max + 40
+        args.refl_char_budget = args.reason_max + args.json_max
     # 允许通过 CLI 控制是否把 optim 状态保存为 CPU
     global SAVE_OPTIM_ON_CPU
     SAVE_OPTIM_ON_CPU = bool(args.save_optim_on_cpu)
