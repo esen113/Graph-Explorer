@@ -1759,14 +1759,14 @@ class GraphAgent:
             f"Failed Action     \u2192 {failed_act}\n"
             f"Error message     \u2192 {obs}\n\n"
             f"Write **two lines only** (TOTAL \u2264 {self.REFL_CHAR_BUDGET} chars):\n"
-            f"1) Reflection (\u2264 {self.REASON_MAX} chars): summarize what you did + why the last action failed + ONE minimal next step (Hop | NodeFeature | RetrieveNode-once-after-Hop | Finish). No JSON here.\n"
+            f"1) Reflection (\u2264 {self.REASON_MAX} chars): summarize what you did + why the last action failed. No JSON here.\n"
             f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} chars), minified, single line, no code fences. Use exactly one of:\n"
             "   [What you CAN do next]\n"
             "   • Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
             "   • Hop: k=1; prefer relations with count>0.\n"
             "   • NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
             "   • Do NOT repeat any past action signature.\n"
-            "   • INCREMENTAL ONLY: change the smallest possible piece (e.g., toggle `reverse`, change `rel`, pick exactly one id).\n"
+            "   • if you can call finish, call finish\n"
             "\n"
         )
         # Prepend the English JSON cheat sheet when and only when the failure was a parse error.
