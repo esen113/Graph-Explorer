@@ -248,6 +248,9 @@ class GraphAgent:
         self.REFL_CHAR_BUDGET = getattr(
             args, "refl_char_budget", self.REASON_MAX + self.JSON_MAX
         )  # 头/换行余量
+        self.split_reflection = bool(int(os.getenv("TOT_SPLIT_REFLECTION", "0")))
+        self.REFL_THOUGHT_TOK_MAX = getattr(args, "refl_thought_max", self.REASON_MAX)
+        self.REFL_JSON_TOK_MAX = getattr(args, "refl_json_max", self.JSON_MAX)
 
         # --- 新增：模板清理与尾巴占位符控制 ---
         # strip_deprecated_phase_blocks 为灰度/回滚开关，用于临时清理旧模板中的
@@ -525,23 +528,66 @@ class GraphAgent:
             return base
 
         if phase == "reflection":
-            # === 改：加入预算与“不得有额外输出”的强提示 ===
+            # 兼容：未开启拆分 → 仍用“两行合同”
+            if not getattr(self, "split_reflection", False):
+                base = (
+                    "[CONTRACT–REFLECTION]\n"
+                    f"Write exactly TWO lines (TOTAL ≤ {self.REFL_CHAR_BUDGET} chars):\n"
+                    f"1) Reflection (≤ {self.REASON_MAX} tokens): summarize what you did + why the last action failed + what to do next. No JSON here.\n"
+                    f"2) ONE corrected Action JSON (≤ {self.JSON_MAX} tokens), minified, single line, no code fences; smallest delta.\n"
+                    "After the closing brace of line 2, output NOTHING else (no extra text/lines/blank lines). Stop immediately."
+                )
+                if plan_done:
+                    base += (
+                        "\n\n[FINALIZATION]\n"
+                        "Plan completed — line 2 MUST be exactly one Finish JSON and NOTHING after it.\n"
+                        'Output exactly: {"name":"Finish","args":{"final answer":"<your final answer>"}}'
+                    )
+                else:
+                    base += (
+                        "\nIf you can already answer now, you may output the exact Finish JSON instead (and nothing after it)."
+                    )
+                return base
+            # 开启拆分：若外层仍调用 'reflection'，降级为 thought-only（安全）
+            return (
+                "System: Respond with 'Thought: <your reflection>' only.\n"
+                "[CONTRACT–REFLECTION–THOUGHT]\n"
+                "Output exactly ONE line: ^Thought: [^\\n]+$\n"
+                "- Summarize what failed and the smallest next correction.\n"
+                "- No JSON/Action/Observation/Code fences.\n"
+                + ("\nPlan completed — your single Thought must state you will call `Finish` next." if plan_done else "")
+                + "\n\nThought: "
+            )
+
+        if phase == "reflection_thought":
             base = (
-                "[CONTRACT–REFLECTION]\n"
-                f"Write exactly TWO lines (TOTAL ≤ {self.REFL_CHAR_BUDGET} chars):\n"
-                f"1) Reflection (≤ {self.REASON_MAX} tokens): summarize what you did + why the last action failed + what to do next. No JSON here.\n"
-                f"2) ONE corrected Action JSON (≤ {self.JSON_MAX} tokens), minified, single line, no code fences; smallest delta.\n"
-                "After the closing brace of line 2, output NOTHING else (no extra text/lines/blank lines). Stop immediately."
+                "System: Respond with 'Thought: <your reflection>' only.\n"
+                "[CONTRACT–REFLECTION–THOUGHT]\n"
+                f"Output exactly ONE line (≤ {self.REFL_THOUGHT_TOK_MAX} tokens): ^Thought: [^\\n]+$\n"
+                "- Summarize what failed and the smallest next correction.\n"
+                "- No JSON/Action/Observation/Code fences."
             )
             if plan_done:
                 base += (
-                    "\n\n[FINALIZATION]\n"
-                    "Plan completed — line 2 MUST be exactly one Finish JSON and NOTHING after it.\n"
-                    'Output exactly: {"name":"Finish","args":{"final answer":"<your final answer>"}}'
+                    "\n[FINALIZATION]\n"
+                    "Plan completed — your Thought must state you will call `Finish` in the next action."
                 )
-            else:
+            return base + "\n\nThought: "
+
+        if phase == "reflection_action":
+            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
+            base = (
+                "System: Output exactly ONE corrected Action JSON on a single line.\n"
+                "[CONTRACT–REFLECTION–ACTION]\n"
+                f"- Allowed names: {allowed}\n"
+                f"- Minified (≤ {self.REFL_JSON_TOK_MAX} tokens); use double quotes; "
+                "no code fences; no extra text.\n"
+                "- Smallest delta from the failed action; do NOT repeat any past action signature."
+            )
+            if plan_done:
                 base += (
-                    "\nIf you can already answer now, you may output the exact Finish JSON instead (and nothing after it)."
+                    "\n[FINALIZATION]\n"
+                    "Plan completed — output exactly ONE Finish JSON now and NOTHING after it."
                 )
             return base
 
@@ -971,14 +1017,16 @@ class GraphAgent:
 
         # ---------- (B) \u771f\u6b63\u8c03\u7528 LLM ----------
         resp = self.llm.invoke(
-            prompt, temperature=self.temperature, expect_json=(phase == "action")
+            prompt,
+            temperature=self.temperature,
+            expect_json=(phase in {"action", "reflection_action"}),
         ).strip()
 
         # ★ 在 thought 阶段启用“只留一行 Thought”的硬清洗
-        if phase == "thought":
+        if phase in {"thought", "reflection_thought"}:
             resp = self._sanitize_thought_output(resp)
 
-        if phase == "action":
+        if phase in {"action", "reflection_action"}:
             # dict ⇒ 直接返回（logging 里序列化）
             if isinstance(resp, dict):
                 self._log(phase, json.dumps(resp, ensure_ascii=False))
@@ -1713,9 +1761,82 @@ class GraphAgent:
     def _stuck_detector(self, *_, **__):
         pass
 
+    def _reflection_thought_prompt(self, node: SearchNode, fail_action: dict, obs: str, attempt: int) -> str:
+        """反思（上半步）：只要 Thought 一行。主体信息沿用旧版。"""
+        last_choices = node.state.get("last_valid_obs", "")
+        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
+        last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
+        failed_act = json.dumps(fail_action, ensure_ascii=False)
+
+        header = (
+            "You seem stuck.\n\n"
+            f"Depth = {node.depth}\u2009Reflection attempt #{attempt}\n"
+            f"Last valid Action \u2192 {last_valid}\n"
+            f"Failed Action     \u2192 {failed_act}\n"
+            f"Error message     \u2192 {obs}\n\n"
+            "[Reflection]\n"
+            "Write ONE line Thought only (no JSON): the minimal fix you will try next."
+        )
+
+        big_scratch = (
+            node.scratchpad
+            + f"\nLatest-Observation:\n{obs}"
+            + last_choices_block
+            + "\n"
+            + header
+            + "\n"
+        )
+        return self._prompt(big_scratch, "reflection_thought", append_sys_hint=False)
+
+    def _reflection_action_prompt(
+        self,
+        node: SearchNode,
+        fail_action: dict,
+        obs: str,
+        attempt: int,
+        prev_reflection_thought: str,
+    ) -> str:
+        """反思（下半步）：只要 JSON，一行。把上一条反思 Thought 拼进上下文。"""
+        last_choices = node.state.get("last_valid_obs", "")
+        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
+        last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
+        failed_act = json.dumps(fail_action, ensure_ascii=False)
+
+        json_cheatsheet = (
+            "JSON Quick Reference (single-line only):\n"
+            '{"name":"RetrieveNode","args":{"keyword":"<keyword>"}}\n'
+            '{"name":"Hop","args":{"src":["<id>"],"rel":"<relation>","k":1,"reverse":false}}\n'
+            '{"name":"NodeFeature","args":{"ids":["<id>"],"attr":"<feature-name>"}}\n'
+            '{"name":"Finish","args":{"final answer":"<your final answer>"}}\n'
+        )
+
+        header = (
+            f"Depth = {node.depth}\u2009Reflection attempt #{attempt}\n"
+            f"Last valid Action \u2192 {last_valid}\n"
+            f"Failed Action     \u2192 {failed_act}\n"
+            f"Error message     \u2192 {obs}\n\n"
+            "[Reflection]\n"
+            f"{prev_reflection_thought.strip()}\n\n"
+            + json_cheatsheet +
+            "Now output exactly ONE corrected Action JSON (single line)."
+        )
+
+        big_scratch = (
+            node.scratchpad
+            + f"\nLatest-Observation:\n{obs}"
+            + last_choices_block
+            + "\n"
+            + header
+            + "\n"
+        )
+        return self._prompt(big_scratch, "reflection_action", append_sys_hint=False)
+
     def _reflection_text_prompt(
         self, node: SearchNode, fail_action: dict, obs: str, attempt: int
     ) -> str:
+        # 开启拆分时，这个旧接口退化为“只发 Thought”的上半步（安全降级）
+        if getattr(self, "split_reflection", False):
+            return self._reflection_thought_prompt(node, fail_action, obs, attempt)
         def _json_cheatsheet_en() -> str:
             lines = [
                 "JSON Quick Reference (single-line only):",
@@ -1784,52 +1905,72 @@ class GraphAgent:
         failed_child: Optional[SearchNode] = None,
     ) -> "SearchNode":
         for i in range(max_ref):
-            # ---------- 先扣一次阶段预算 ----------
+            # 1) 扣一次阶段预算（与旧版一致）
             ret = self.stage_mgr.tick()
             if ret <= 0:
-                # 预算耗尽（==0）或已超支（<0）：立即交给 StageManager 处理
                 self._log("reflect", "budget exhausted, invoke recover()")
-                return self.stage_mgr.recover()  # 可能返回 None 或一个新的 SearchNode
-            # ---------------------------------------
+                return self.stage_mgr.recover()
 
-            rprompt = self._reflection_text_prompt(node, fail_action, fail_obs, i + 1)
-            self._log("reflect", f"attempt#{i+1} prompt→")
-            resp = self._call_llm(rprompt, "reflection")
+            # 2) 分流：拆/不拆
+            if getattr(self, "split_reflection", False):
+                # === 上半步：Thought only ===
+                th_prompt = self._reflection_thought_prompt(node, fail_action, fail_obs, i + 1)
+                th_raw = self._call_llm(th_prompt, "reflection_thought")
+                # 统一一行 Thought（避免多行/夹杂标签）
+                th = self._sanitize_thought_output(th_raw)
 
-            # === 直接從回應中擷取第一段合法 JSON ===
-            lines = [l for l in resp.splitlines() if l.strip()]
-            json_line = _extract_json_block(resp)
+                # === 下半步：Action JSON ===
+                act_prompt = self._reflection_action_prompt(node, fail_action, fail_obs, i + 1, th)
+                # 方式A：让 _call_llm 识别 reflection_action 为 expect_json=True（见第 6 步）
+                aline = self._call_llm(act_prompt, "reflection_action")
+            else:
+                # === 旧两行合同 ===
+                rprompt = self._reflection_text_prompt(node, fail_action, fail_obs, i + 1)
+                aline = self._call_llm(rprompt, "reflection")
 
-            # === 若沒找到，再回退舊邏輯（支援 'Action: {...}' 等前綴） ===
-            if not json_line:
-                json_line = next(
-                    (
-                        l.strip().split("Action:", 1)[-1].strip()
-                        for l in lines
-                        if "{" in l and "}" in l
-                    ),
-                    None,
-                )
-            if not json_line:
-                # 找不到合法 JSON，繼續下一輪 reflection
-                continue
+            # 3) 解析新的 Action
+            #    - 若模型直接返回 dict（expect_json=True 场景），直接用；
+            #    - 否则按老规矩提取/修复第一段平衡 JSON。
+            new_a = None
+            if isinstance(aline, dict):
+                new_a = aline
+                action_json_line = json.dumps(aline, ensure_ascii=False, separators=(",", ":"))
+            else:
+                # 拆分/不拆分两路都可能返回字符串，按旧逻辑兜底提取
+                resp_text = str(aline)
+                json_line = _extract_json_block(resp_text)
+                if not json_line:
+                    lines = [l.strip() for l in resp_text.splitlines() if l.strip()]
+                    json_line = next((l.split("Action:",1)[-1].strip() for l in lines if "{" in l and "}" in l), None)
+                if not json_line:
+                    # 本轮没拿到可解析的 JSON，继续下一次反思
+                    continue
+                try:
+                    new_a = self._parse_action(json_line)
+                    action_json_line = json_line
+                except Exception:
+                    continue
 
-            reason_line = next((l for l in lines if l.lower().startswith("reason")), "")
-            self._log(
-                "reflect",
-                f"attempt#{i+1} {reason_line or (lines[0] if lines else '')[:40]}",
-            )
-
-            try:
-                new_a = self._parse_action(json_line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-
+            # 4) 执行新 Action
             new_st = copy.deepcopy(node.state)
             ob2, dn2, an2, _, progress, _ = self._exec_single(new_a, new_st)
-            delta_inc = f"[Reflection] {reason_line}\nAction: {json_line}\nObservation: {ob2}"
+
+            # 5) 记录到 scratchpad（尽量与主链三行格式保持一致）
             stage = self.stage_mgr.stack[-1]
             parent_for_reflection = failed_child or node
+
+            if getattr(self, "split_reflection", False):
+                # 拆分：把 Thought 明确写进 delta，便于审计
+                thought_line = th if 'th' in locals() else ""
+                delta_inc = f"{thought_line}\nAction: {action_json_line}\nObservation: {ob2}"
+            else:
+                # 旧版：保留你原来的 [Reflection] 一行
+                reason_line = ""
+                if isinstance(aline, str):
+                    lines = [l for l in aline.splitlines() if l.strip()]
+                    reason_line = next((l for l in lines if l.lower().startswith("reason")), "")
+                delta_inc = f"[Reflection] {reason_line}\nAction: {action_json_line}\nObservation: {ob2}"
+
             child = SearchNode(
                 new_st,
                 delta_inc,
@@ -1841,7 +1982,6 @@ class GraphAgent:
             child.finished = dn2
             child.answer = an2
 
-            # Attach to the actual failing node to preserve context
             parent_for_reflection.children.append(child)
 
             if not child.state.get("last_err_code"):
@@ -1849,6 +1989,7 @@ class GraphAgent:
                 return child
             else:
                 child.failed = True
+
         return None
 
     # ---------------- TOT 主循环 ----------------
