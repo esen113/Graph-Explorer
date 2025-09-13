@@ -243,8 +243,8 @@ class GraphAgent:
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None
 
-        self.REASON_MAX = getattr(args, "reason_max", 220)
-        self.JSON_MAX = getattr(args, "json_max", 220)
+        self.REASON_MAX = getattr(args, "reason_max", 60)
+        self.JSON_MAX = getattr(args, "json_max", 60)
         self.REFL_CHAR_BUDGET = getattr(
             args, "refl_char_budget", self.REASON_MAX + self.JSON_MAX + 40
         )  # 头/换行余量
@@ -1759,8 +1759,8 @@ class GraphAgent:
             f"Failed Action     \u2192 {failed_act}\n"
             f"Error message     \u2192 {obs}\n\n"
             f"Write **two lines only** (TOTAL \u2264 {self.REFL_CHAR_BUDGET} chars):\n"
-            f"1) Reflection (\u2264 {self.REASON_MAX} chars): summarize what you did + why the last action failed. No JSON here.\n"
-            f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} chars), minified, single line, no code fences. Use exactly one of:\n"
+            f"1) Reflection (\u2264 {self.REASON_MAX} tokens): summarize what you did + why the last action failed. No JSON here.\n"
+            f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} tokens), minified, single line, no code fences. Use exactly one of:\n"
             "   [What you CAN do next]\n"
             "   • Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
             "   • Hop: k=1; prefer relations with count>0.\n"
