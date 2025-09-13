@@ -1759,7 +1759,7 @@ class GraphAgent:
             f"Failed Action     \u2192 {failed_act}\n"
             f"Error message     \u2192 {obs}\n\n"
             f"Write **two lines only** (TOTAL \u2264 {self.REFL_CHAR_BUDGET} chars):\n"
-            f"1) Reflection (\u2264 {self.REASON_MAX} tokens): summarize what you did + why the last action failed. No JSON here.\n"
+            f"1) Reflection (\u2264 {self.REASON_MAX} tokens): summarize what you did + why the last action failed + what to do next. No JSON here.\n"
             f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} tokens), minified, single line, no code fences. Use exactly one of:\n"
             "   [What you CAN do next]\n"
             "   • Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
