@@ -243,6 +243,12 @@ class GraphAgent:
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None
 
+        self.REASON_MAX = getattr(args, "reason_max", 220)
+        self.JSON_MAX = getattr(args, "json_max", 220)
+        self.REFL_CHAR_BUDGET = getattr(
+            args, "refl_char_budget", self.REASON_MAX + self.JSON_MAX + 40
+        )  # 头/换行余量
+
         # --- 新增：模板清理与尾巴占位符控制 ---
         # strip_deprecated_phase_blocks 为灰度/回滚开关，用于临时清理旧模板中的
         # [PHASE‑CONTRACT – ...] 块；默认开启，可通过修改该属性或环境变量控制。
@@ -1752,16 +1758,16 @@ class GraphAgent:
             f"Last valid Action \u2192 {last_valid}\n"
             f"Failed Action     \u2192 {failed_act}\n"
             f"Error message     \u2192 {obs}\n\n"
-            "Write **two lines only**:\n"
-            "1) Reflection: \u22642 sentences—summarize what has been done, why the last action failed, and the ONE minimal fix.\n"
-            "   If the information you already have is enough to answer the question, explicitly say so and choose `Finish` next.\n"
+            f"Write **two lines only** (TOTAL \u2264 {self.REFL_CHAR_BUDGET} chars):\n"
+            f"1) Reflection (\u2264 {self.REASON_MAX} chars): summarize what you did + why the last action failed + ONE minimal next step (Hop | NodeFeature | RetrieveNode-once-after-Hop | Finish). No JSON here.\n"
+            f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} chars), minified, single line, no code fences. Use exactly one of:\n"
             "   [What you CAN do next]\n"
             "   • Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
             "   • Hop: k=1; prefer relations with count>0.\n"
             "   • NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
             "   • Do NOT repeat any past action signature.\n"
             "   • INCREMENTAL ONLY: change the smallest possible piece (e.g., toggle `reverse`, change `rel`, pick exactly one id).\n"
-            "2) ONE corrected Action JSON (incremental-only, change only what is necessary). If you can answer now, output the exact Finish JSON with `final answer`.\n\n"
+            "\n"
         )
         # Prepend the English JSON cheat sheet when and only when the failure was a parse error.
         # NOTE: `header` is never formatted downstream; placeholders such as
