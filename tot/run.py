@@ -123,6 +123,9 @@ def main():
     ap.add_argument("--llm_version", default="gpt-3.5-turbo")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max_steps", type=int, default=10)
+    ap.add_argument("--reason-max", type=int, default=220)
+    ap.add_argument("--json-max", type=int, default=220)
+    ap.add_argument("--refl-char-budget", type=int, default=None)
     # 修复 action 写法，允许通过环境变量控制默认值
     ap.add_argument("--zero_shot", action="store_true",
                     default=(os.getenv("TOT_ZERO_SHOT", "0") == "1"))
