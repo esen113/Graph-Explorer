@@ -248,7 +248,7 @@ class GraphAgent:
         self.REFL_CHAR_BUDGET = getattr(
             args, "refl_char_budget", self.REASON_MAX + self.JSON_MAX
         )  # 头/换行余量
-        self.split_reflection = bool(int(os.getenv("TOT_SPLIT_REFLECTION", "0")))
+        self.split_reflection = bool(int(os.getenv("TOT_SPLIT_REFLECTION", "1")))
         self.REFL_THOUGHT_TOK_MAX = getattr(args, "refl_thought_max", self.REASON_MAX)
         self.REFL_JSON_TOK_MAX = getattr(args, "refl_json_max", self.JSON_MAX)
 
