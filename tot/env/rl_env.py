@@ -169,7 +169,7 @@ class TotEnv:
         # 相位控制
         self.external_reflection = bool(external_reflection)
         self.external_thought = bool(external_thought)
-        self.phase = "action"       # "thought" | "action" | "reflection" （reset 时会重置）
+        self.phase = "action"       # "thought" | "action" | "reflection_thought" | "reflection_action" （reset 时会重置）
         self._ref_ctx = None        # {"node", "fail_action", "fail_obs", "attach_to"}
         self._ref_attempt = 0
 
@@ -365,48 +365,56 @@ class TotEnv:
             obs, done, _ = self._consume_external_thought(str(action_or_text))
             return ("" if done else obs), total_reward, done, self._info()
 
-        # ====== ② 反思相位（外部化） ======
-        if self.external_reflection and self.phase == "reflection":
+        # ====== ② 反思相位（分为 thought 与 action 两步） ======
+        # === reflection_thought ===
+        if self.external_reflection and self.phase == "reflection_thought":
+            th = self.agent._sanitize_thought_output(str(action_or_text))
+            if not self._ref_ctx:
+                self._ref_ctx = {}
+            self._ref_ctx["prev_reflection_thought"] = th
+            node = (self._ref_ctx or {}).get("node", self.current_node)
+            fail_action = (self._ref_ctx or {}).get("fail_action", {})
+            fail_obs = (self._ref_ctx or {}).get("fail_obs", "")
+            obs_act = self.agent._reflection_action_prompt(node, fail_action, fail_obs, self._ref_attempt, th)
+            self.phase = "reflection_action"
+            return obs_act, 0.0, False, self._info()
+
+        # === reflection_action ===
+        if self.external_reflection and self.phase == "reflection_action":
             ctx = self._ref_ctx or {}
             node = ctx.get("node", self.current_node)
             parent_ref = ctx.get("attach_to") or node
 
-            # a) 从 policy 的回复里拿 JSON（两行/只 JSON 都可），交给原解析器
             if isinstance(action_or_text, dict):
                 raw_json_text = json.dumps(action_or_text, ensure_ascii=False)
             else:
                 raw_json_text = str(action_or_text)
             try:
-                new_a = agent._parse_action(raw_json_text)
+                new_a = self.agent._parse_action(raw_json_text)
             except Exception:
-                # 解析失败 ⇒ 继续外部反思，并把错误码在本步抛出一次
                 err_obs = "parse error: Could not parse your JSON."
                 node.state["last_err_code"] = "parse"
                 self._transient_err_code = "parse"
                 obs_ref, done_ref, inner_r = self._enter_reflection(
-                    node,
-                    {"_raw_aline": raw_json_text, "_error": "parse_in_reflection"},
-                    err_obs,
+                    node, {"_raw_aline": raw_json_text, "_error": "parse_in_reflection"}, err_obs,
                     attach_to=ctx.get("attach_to"),
                 )
-                total_reward = float(inner_r or 0.0)
-                total_reward += self._stage_reward_delta(prev_stage_idx)
+                total_reward = float(inner_r or 0.0) + self._stage_reward_delta(prev_stage_idx)
                 self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
 
-            # b) 执行纠正 JSON（完全复用 _exec_single）
             new_state = copy.deepcopy(node.state)
-            ob2, dn2, an2, _, progress, _ = agent._exec_single(new_a, new_state)
-            agent._log("observation", str(ob2))
+            ob2, dn2, an2, _, progress, _ = self.agent._exec_single(new_a, new_state)
+            self.agent._log("observation", str(ob2))
 
-            stage = agent.stage_mgr.stack[-1]
+            stage = self.agent.stage_mgr.stack[-1]
+            th_line = (ctx.get("prev_reflection_thought") or "").strip()
             json_line = self._extract_json_block(raw_json_text) or json.dumps(new_a, ensure_ascii=False)
-            child_delta = f"[Reflection] {str(raw_json_text).splitlines()[0][:200]}\nAction: {json_line}\nObservation: {ob2}"
             child = SearchNode(
                 new_state,
-                child_delta,
-                parent_ref.depth + 1,
-                parent_ref,
+                delta=f"{th_line}\nAction: {json_line}\nObservation: {ob2}",
+                depth=parent_ref.depth + 1,
+                parent=parent_ref,
                 backbone_log=stage.static_backbone + stage.dynamic_log,
             )
             child.last_action = new_a
@@ -417,36 +425,34 @@ class TotEnv:
             if not child.failed:
                 self._swap_to(child)
 
-            # c) 终局
             if dn2:
-                agent.finished = True
-                agent.answer = an2 or ""
-                agent.best_path = child.scratchpad
-                agent.score = self._final_reward(agent.answer)
+                self.agent.finished = True
+                self.agent.answer = an2 or ""
+                self.agent.best_path = child.scratchpad
+                self.agent.score = self._final_reward(self.agent.answer)
                 self._sync_finish_backbone(child)
-                total_reward = agent.score
-                total_reward += self._stage_reward_delta(prev_stage_idx)
+                total_reward = self.agent.score + self._stage_reward_delta(prev_stage_idx)
                 self._last_action_reward_for_info = total_reward
+                # 清理反思上下文
+                self._ref_ctx = None
                 return "", total_reward, True, self._info()
 
-            # d) 未终局：可能继续反思或进入下一轮
             if child.failed:
                 if new_state.get("last_err_code"):
                     node.state["last_err_code"] = new_state.get("last_err_code")
                     self._transient_err_code = new_state.get("last_err_code")
-                obs_ref, done_ref, inner_r = self._enter_reflection(
-                    node, new_a, ob2, attach_to=child
-                )
-                total_reward = float(inner_r or 0.0)
-                total_reward += self._stage_reward_delta(prev_stage_idx)
+                obs_ref, done_ref, inner_r = self._enter_reflection(node, new_a, ob2, attach_to=child)
+                total_reward = float(inner_r or 0.0) + self._stage_reward_delta(prev_stage_idx)
                 self._last_action_reward_for_info = total_reward
                 return ("" if done_ref else obs_ref), total_reward, done_ref, self._info()
 
-            # e) 修正成功未终局 ⇒ 切回 thought 或继续内部 thought（取决于 external_thought）
             obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
-            total_reward = float(inner_r or 0.0)
-            total_reward += self._stage_reward_delta(prev_stage_idx)
+            total_reward = float(inner_r or 0.0) + self._stage_reward_delta(prev_stage_idx)
             self._last_action_reward_for_info = total_reward
+            # 反思修正成功且未终局：归位相位，并清理上下文
+            if not self.external_thought:
+                self.phase = "action"
+            self._ref_ctx = None
             return ("" if inner_done else obs), total_reward, inner_done, self._info()
 
         # ====== ③ Action 相位 ======
@@ -908,10 +914,7 @@ class TotEnv:
         fail_obs: str,
         attach_to: Optional[SearchNode] = None,
     ) -> Tuple[str, bool, float]:
-        """
-        外部化反思入口：严格复用 GraphAgent 的预算/提示/执行流程。
-        仅把“反思两行”提示交给 policy，环境不改动既有语义。
-        """
+        # 扣阶段预算，与旧逻辑一致
         ret = self.agent.stage_mgr.tick()
         if ret <= 0:
             nxt = self.agent.stage_mgr.recover()
@@ -924,7 +927,8 @@ class TotEnv:
             obs, inner_done, inner_r = self._next_prompt_after_internal_ops()
             return ("" if inner_done else obs), inner_done, float(inner_r or 0.0)
 
-        self.phase = "reflection"
+        # 拆分反思——先发 Thought-only 提示
+        self.phase = "reflection_thought"
         self._ref_ctx = {
             "node": node,
             "fail_action": fail_action,
@@ -933,8 +937,8 @@ class TotEnv:
         }
         self._ref_attempt += 1
 
-        rprompt = self.agent._reflection_text_prompt(node, fail_action, fail_obs, self._ref_attempt)
-        return rprompt, False, 0.0
+        rprompt_th = self.agent._reflection_thought_prompt(node, fail_action, fail_obs, self._ref_attempt)
+        return rprompt_th, False, 0.0
 
     def _sync_finish_backbone(self, node: SearchNode) -> None:
         """把最后一步 delta 追入 static_backbone 并裁剪，避免和 run() 语义漂移。"""
