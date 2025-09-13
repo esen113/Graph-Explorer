@@ -525,24 +525,23 @@ class GraphAgent:
             return base
 
         if phase == "reflection":
+            # === 改：加入预算与“不得有额外输出”的强提示 ===
             base = (
                 "[CONTRACT–REFLECTION]\n"
-                "Write exactly TWO lines:\n"
-                "1) Reflection: ≤2 sentences — why the last action failed + ONE minimal fix.\n"
-                "2) ONE corrected Action JSON (smallest delta)."
+                f"Write exactly TWO lines (TOTAL ≤ {self.REFL_CHAR_BUDGET} chars):\n"
+                f"1) Reflection (≤ {self.REASON_MAX} tokens): summarize what you did + why the last action failed + what to do next. No JSON here.\n"
+                f"2) ONE corrected Action JSON (≤ {self.JSON_MAX} tokens), minified, single line, no code fences; smallest delta.\n"
+                "After the closing brace of line 2, output NOTHING else (no extra text/lines/blank lines). Stop immediately."
             )
             if plan_done:
-                # ★ 新增：Plan 完成时的强约束
                 base += (
                     "\n\n[FINALIZATION]\n"
-                    "Plan completed — the corrected Action on line 2 MUST be a single Finish JSON.\n"
-                    "Output exactly one JSON object (no code fences):\n"
-                    '{"name":"Finish","args":{"final answer":"<your final answer>"}}'
+                    "Plan completed — line 2 MUST be exactly one Finish JSON and NOTHING after it.\n"
+                    'Output exactly: {"name":"Finish","args":{"final answer":"<your final answer>"}}'
                 )
             else:
-                # 维持原有可选 Finish 的说明
                 base += (
-                    "\nIf you can already answer now, you may output the exact Finish JSON instead."
+                    "\nIf you can already answer now, you may output the exact Finish JSON instead (and nothing after it)."
                 )
             return base
 
@@ -1717,9 +1716,7 @@ class GraphAgent:
     def _reflection_text_prompt(
         self, node: SearchNode, fail_action: dict, obs: str, attempt: int
     ) -> str:
-        # ---- JSON cheat sheet & examples for parse errors (English-only) ----
         def _json_cheatsheet_en() -> str:
-            # All examples are strictly one line, one object, double quotes, args is an object.
             lines = [
                 "JSON Quick Reference (single-line only):",
                 '{"name":"RetrieveNode","args":{"keyword":"<keyword>"}}',
@@ -1729,23 +1726,17 @@ class GraphAgent:
                 "",
                 "Rules:",
                 "- Output exactly one JSON object on a single line (no code fences, no extra prose).",
-                '- Use double quotes only; "args" must be an object (not a string).',
+                '- Use double quotes only; "args" must be an object.',
                 "- Allowed names: RetrieveNode | Hop | NodeFeature | Finish.",
                 "- Make the smallest change needed; do not repeat a previous action signature.",
             ]
             return "\n".join(lines)
 
-        # ⑵ 取出最近一次合法 Observation（若有）
         last_choices = node.state.get("last_valid_obs", "")
-        if last_choices and last_choices not in node.scratchpad:
-            last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}"
-        else:
-            last_choices_block = ""
-
+        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
         last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
 
-        # Detect parse error (prefer the state flag; fall back to the observation string).
         _is_parse_err = (
             node.state.get("last_err_code") == "parse"
             or ("parse error" in (obs or "").lower())
@@ -1768,65 +1759,20 @@ class GraphAgent:
             "   • Do NOT repeat any past action signature.\n"
             "   • if you can call finish, call finish\n"
             "\n"
+            "After the JSON on line 2, output NOTHING else (no extra text/lines). Stop immediately.\n"
         )
-        # Prepend the English JSON cheat sheet when and only when the failure was a parse error.
-        # NOTE: `header` is never formatted downstream; placeholders such as
-        # {retr_clause} remain literal. If future changes need formatting,
-        # apply `.format()` to `header_core` *before* prepending the cheat sheet
-        # to avoid KeyError from the braces in the examples.
         header = (_json_cheatsheet_en() + "\n" + header_core) if _is_parse_err else header_core
 
-        example_block = r"""
-example of refelction of duplicate_thought:
-Question: What side effect does Aspirin cause?
+        # === 改：删除 few-shot 示例块（不再附加 example_block）===
+        prompt = header
 
-Thought: Retrieve Aspirin.
-Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
-
-Observation: Candidates:
-[DB00945] relations=[Compound-causes-Side Effect]
-            features=[name:"Aspirin", node_type:"Compound"]
-
-Thought:I have Retrieve Aspirin and DB00945 has relation Compound-causes-Side Effect. I should Hop from Aspirin to find the side effect it causes.
-Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
-
-Hop results via rel=Compound-causes-Side Effect (reverse=False):
-✔ from DB00945 → 3 hit ['C0021641', 'C0020550', 'C0030054']
-Union:
-[C0021641] relations=[Compound-causes-Side Effect]
-         features=[name:"Gastrointestinal hemorrhage", node_type:"Side_Effect"]
-[C0020550] relations=[Compound-causes-Side Effect]
-         features=[name:"Dermatitis", node_type:"Side_Effect"]
-[C0030054] relations=[Compound-causes-Side Effect]
-         features=[name:"Bronchospasm", node_type:"Side_Effect"]
-
-
-Thought: I have Retrieve Aspirin and DB00945 has relation Compound-causes-Side Effect. I should Hop from Aspirin to find the side effect it causes..
-
-Observation:
-ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.
-
-Write **two lines only**:
-1. Summarize what you’ve done so far and explain why the last action failed. Then think about one action that would move the problem‑solving process forward.
-If the information you already have is enough to answer the question, call Finish and give the answer in
-2. ONE corrected Action JSON (change only what is necessary).
-
-
-Thought: I have retrieved Aspirin and its relations, and I have already hopped from it to find the side effects it causes. so now I have find all the side effects of Aspirin, I can call finish
-Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, Dermatitis ,Bronchospasm"}}
-"""
-
-        prompt = header + example_block
-
-        # \u628a\u672c\u6b21 Observation \u4e00\u5e76\u653e\u9032\u4e0a\u4e0b\u6587\uff0c\u65b9\u4fbf LLM \u53cd\u601d
         big_scratch = (
-            node.scratchpad  # \u4e4b\u524d\u7684\u5168\u90e8\u8ecc\u8de1
-            + f"\nLatest-Observation:\n{obs}"  # \u5931\u6557\u7684 O
-            + last_choices_block  # ⑶ 追加最近合法 Union/Candidates
+            node.scratchpad
+            + f"\nLatest-Observation:\n{obs}"
+            + last_choices_block
             + "\n[Reflection]\n"
-            + prompt  # \u5169\u884c\u6307\u5c0e\u6a21\u677f
+            + prompt
         )
-        # 关闭系统 JSON 指令；显式使用 reflection phase 以附加 Phase‑Contract(REFLECTION)
         return self._prompt(big_scratch, "reflection", append_sys_hint=False)
 
     def _reflection_and_retry(
