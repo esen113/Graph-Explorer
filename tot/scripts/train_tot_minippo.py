@@ -303,6 +303,15 @@ def build_argparser():
     # Data / env
     ap.add_argument("--dataset", default=os.environ.get("TOT_DATASET", "biomedical"))
 
+    ap.add_argument("--reason-max", type=int, default=50)
+    ap.add_argument("--json-max", type=int, default=70)
+    ap.add_argument(
+        "--refl-char-budget",
+        type=int,
+        default=None,
+        help="若为空，用 reason_max + json_max + 40",
+    )
+
     # Rollout
     ap.add_argument("--steps", type=int, default=8, help="rollouts per iter (sequential)")
     ap.add_argument("--temperature", type=float, default=0.3)
@@ -450,6 +459,8 @@ def build_argparser():
 
 def main():
     args = build_argparser().parse_args()
+    if args.refl_char_budget is None:
+        args.refl_char_budget = args.reason_max + args.json_max + 40
     # 允许通过 CLI 控制是否把 optim 状态保存为 CPU
     global SAVE_OPTIM_ON_CPU
     SAVE_OPTIM_ON_CPU = bool(args.save_optim_on_cpu)
@@ -842,6 +853,7 @@ def main():
         use_planner=True,
         stage_reward=float(args.stage_reward),
         eval_mode="exact",
+        args=args,
     )
     cursor = EnvCursor(env, tok, helper, chat_mode="auto", device=dev, sample_mode=args.sample_mode)
 
