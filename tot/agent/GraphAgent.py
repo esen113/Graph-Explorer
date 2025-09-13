@@ -243,10 +243,10 @@ class GraphAgent:
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None
 
-        self.REASON_MAX = getattr(args, "reason_max", 60)
-        self.JSON_MAX = getattr(args, "json_max", 60)
+        self.REASON_MAX = getattr(args, "reason_max", 70)
+        self.JSON_MAX = getattr(args, "json_max", 80)
         self.REFL_CHAR_BUDGET = getattr(
-            args, "refl_char_budget", self.REASON_MAX + self.JSON_MAX + 40
+            args, "refl_char_budget", self.REASON_MAX + self.JSON_MAX
         )  # 头/换行余量
 
         # --- 新增：模板清理与尾巴占位符控制 ---
