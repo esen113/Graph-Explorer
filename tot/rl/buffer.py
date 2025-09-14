@@ -45,6 +45,9 @@ class Experience:
     thought_mask: Optional[torch.Tensor] = None
     action_mask: Optional[torch.Tensor] = None
     reflection_mask: Optional[torch.Tensor] = None
+    # NEW: split reflection masks
+    reflection_thought_mask: Optional[torch.Tensor] = None
+    reflection_action_mask: Optional[torch.Tensor] = None
 
     def to(self, device: torch.device) -> "Experience":
         """移动张量字段到指定 device（不改变 final_reward/meta/qid/phase）。"""
@@ -60,6 +63,16 @@ class Experience:
             thought_mask=(self.thought_mask.to(device) if self.thought_mask is not None else None),
             action_mask=(self.action_mask.to(device) if self.action_mask is not None else None),
             reflection_mask=(self.reflection_mask.to(device) if self.reflection_mask is not None else None),
+            reflection_thought_mask=(
+                self.reflection_thought_mask.to(device)
+                if self.reflection_thought_mask is not None
+                else None
+            ),
+            reflection_action_mask=(
+                self.reflection_action_mask.to(device)
+                if self.reflection_action_mask is not None
+                else None
+            ),
         )
 
 
@@ -106,17 +119,22 @@ def pack_experience(
     if resp_len > 0:
         response_mask[-resp_len:] = 1
 
-    # 三相位掩码：仅在 response 段置 1
-    tmask = torch.zeros_like(input_ids, dtype=torch.long)
-    amask = torch.zeros_like(input_ids, dtype=torch.long)
-    rmask = torch.zeros_like(input_ids, dtype=torch.long)
+    # Phase masks：仅在 response 段置 1
+    thought_mask = torch.zeros_like(input_ids, dtype=torch.long)
+    action_mask = torch.zeros_like(input_ids, dtype=torch.long)
+    reflection_thought_mask = torch.zeros_like(input_ids, dtype=torch.long)
+    reflection_action_mask = torch.zeros_like(input_ids, dtype=torch.long)
     if resp_len > 0:
         if phase in ("thought", "thought_mirror"):
-            tmask[-resp_len:] = 1
+            thought_mask[-resp_len:] = 1
         elif phase == "action":
-            amask[-resp_len:] = 1
-        elif phase == "reflection":
-            rmask[-resp_len:] = 1
+            action_mask[-resp_len:] = 1
+        elif phase in ("reflection_thought", "reflection_thought_mirror"):
+            reflection_thought_mask[-resp_len:] = 1
+        elif phase == "reflection_action":
+            reflection_action_mask[-resp_len:] = 1
+    # 兼容旧字段：reflection_mask = rt | ra
+    reflection_mask = (reflection_thought_mask | reflection_action_mask).long()
 
     meta = dict(extra_meta or {})
     meta.update({
@@ -134,7 +152,9 @@ def pack_experience(
         resp_len=resp_len,
         final_reward=float(reward),
         meta=meta,
-        thought_mask=tmask,
-        action_mask=amask,
-        reflection_mask=rmask,
+        thought_mask=thought_mask,
+        action_mask=action_mask,
+        reflection_mask=reflection_mask,
+        reflection_thought_mask=reflection_thought_mask,
+        reflection_action_mask=reflection_action_mask,
     )

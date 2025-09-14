@@ -168,9 +168,11 @@ def generate_for_batch(
     def _phase_len(ph: str) -> int:
         if ph == "thought":
             return max_new_thought
-        if ph == "reflection":
+        if ph == "reflection_thought":
             return max_new_reflection
-        return max_new_action
+        if ph == "reflection_action":
+            return max_new_action
+        return max_new_action  # 默认视作 action
 
     eos_ids = _collect_eos_ids(tokenizer)
     try:
@@ -243,6 +245,8 @@ class EnvCursor:
 
         # thought → action 镜像奖励队列：[(qid, prompt_ids, resp_ids)]
         self.prev_thought_queue: List[Tuple[int, torch.Tensor, torch.Tensor]] = []
+        # NEW: reflection_thought → reflection_action 镜像队列
+        self.prev_reflection_queue: List[Tuple[int, torch.Tensor, torch.Tensor]] = []
 
     # ---- internal helpers ----
     def _encode_current_obs(self) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -274,6 +278,7 @@ class EnvCursor:
         if self.done:
             self.obs, _, self.done, self.info = self.env.reset(sample=self.sample_mode)
             self.prev_thought_queue.clear()
+            self.prev_reflection_queue.clear()
 
 
 class PromptProvider:
@@ -353,7 +358,9 @@ class RewardComputer:
       - Thought 步：不立刻写入样本，先暂存为 pending（保存已整形后的 final_reward 与完整张量）
       - Action 步：把同一份 final_reward 镜像给“上一条 thought”，写入 thought_mirror 并丢弃对应 pending；
                    同时照常写入本步 action 样本
-      - Reflection 步或 Episode 结束：若有 pending 尚未被配对，补写原始 thought 样本（避免漏样本）
+      - Reflection_thought 步：暂存 pending_reflection，等待后续 reflection_action 镜像
+      - Reflection_action 步：写入本步 action，并镜像上一条 reflection_thought
+      - Episode 结束：若有 pending 尚未被配对，补写原始 thought/reflection_thought 样本（避免漏样本）
     结果：
       - experiences: List[Experience]   （以镜为主，只有在无镜可配时才回退为原始 thought）
       - stats_list : List[dict]
@@ -413,8 +420,9 @@ class RewardComputer:
         })
         # 步序号（仅用于 pretty）
         self._t_counter = 0
-        # === NEW: pending thoughts（qid -> Experience），未被 action 镜像前不写入 exps ===
+        # === NEW: pending thoughts/reflections（qid -> Experience），未被镜像前不写入 exps ===
         self._pending: Dict[int, Experience] = {}
+        self._pending_reflection: Dict[int, Experience] = {}
 
     # ---------------- 内部工具 ----------------
 
@@ -424,7 +432,8 @@ class RewardComputer:
         """只罚当前步错误；若该步导致进入 reflection，可按规则放大/基线罚。"""
         phase_now  = str(info.get("phase") or "")
         phase_next = str(info.get("phase_after") or "")
-        entering_reflection = (phase_now != "reflection" and phase_next == "reflection")
+        def _is_refl(ph: str) -> bool: return str(ph or "").startswith("reflection")
+        entering_reflection = (not _is_refl(phase_now)) and _is_refl(phase_next)
 
         err = (info.get("last_err_code") or info.get("err_code") or None)
         p = float(self.penalty_map.get(err, self.penalty_default)) if err else 0.0
@@ -486,10 +495,13 @@ class RewardComputer:
             info_before = dict(self.cursor.info) if isinstance(self.cursor.info, dict) else {}
             stage_before = info_before.get("stage_index")
             phase_before = info_before.get("phase", item.phase)
+            # 兼容老环境：若仍用 "reflection"，把它视作 "reflection_thought"
+            if phase_before == "reflection":
+                phase_before = "reflection_thought"
 
-            # ★ 若本步是 reflection，说明上一个 thought 尚未被 action 配对；
+            # ★ 若进入 reflection_thought，说明可能仍有普通 thought 未被 action 配对；
             #   在进入本步逻辑前，把所有 pending-thought 作为“原始 thought”补写出来。
-            if phase_before == "reflection" and self._pending:
+            if phase_before == "reflection_thought" and self._pending:
                 n_flushed = self._flush_all_pending(exps, also_prune_queue=True)
                 if n_flushed > 0:
                     # 控制台可读日志里不必专门打印；写在 JSONL 里更好（此处只注释）
@@ -508,19 +520,22 @@ class RewardComputer:
             resp_text_raw = resp_text
             thought_sanitized = False
             kept_len = raw_len = 0
-            if phase_before == "thought":
+            if phase_before in ("thought", "reflection_thought"):
                 resp_text_clean, thought_sanitized, raw_len, kept_len = _sanitize_thought_only(resp_text)
             else:
                 resp_text_clean = resp_text
             next_obs, base_r, done, info_after = self.cursor.step_with_response_text(resp_text_clean)
 
             # 对 Thought 污染做软错误，进入 shaping
-            if phase_before == "thought" and thought_sanitized and kept_len < raw_len:
+            if (phase_before in ("thought", "reflection_thought")) and thought_sanitized and kept_len < raw_len:
                 info_after = dict(info_after)
                 info_after.setdefault("last_err_code", "thought_contamination")
 
             # 2) 奖励整形
-            final_r, penalty, err_code = self._apply_error_shaping(base_r, info_after)
+            info4shape = dict(info_after)
+            info4shape["phase"] = phase_before
+            info4shape["phase_after"] = info_after.get("phase")
+            final_r, penalty, err_code = self._apply_error_shaping(base_r, info4shape)
 
             # --- 日志标记（默认未镜像；在 action 分支里再改成 True） ---
             mirror_applied = False
@@ -545,15 +560,13 @@ class RewardComputer:
 
             # 4) 镜像/入队/写出逻辑（以镜为准）
             if phase_before == "thought":
-                # 4.1 Thought 步：只“入 pending”，不立即写入 exps
-                #      同时把 (qid, prompt_ids, resp_ids) 放到 EnvCursor 队列，供下一个 action 镜像
+                # 4.1 Thought 步：只 pending + 入 thought 队列
                 self._pending[item.qid] = exp_main
                 self.cursor.prev_thought_queue.append((item.qid, item.prompt_ids, resp_ids))
 
             elif phase_before == "action":
-                # 4.2 Action 步：先写 action 样本
+                # 4.2 Action 步：先写 action，再镜像上一条 thought
                 exps.append(exp_main)
-                # 再镜像上一条 thought（若有），并丢弃对应 pending
                 if self.cursor.prev_thought_queue:
                     tqid, t_prompt, t_resp = self.cursor.prev_thought_queue.pop(0)
                     exp_mirror = pack_experience(
@@ -562,7 +575,7 @@ class RewardComputer:
                         prompt_ids=t_prompt,
                         resp_ids=t_resp,
                         tokenizer=tok,
-                        reward=final_r,   # 与本步 action 同一份最终奖励
+                        reward=final_r,
                         extra_meta={
                             "mirrored_from": item.qid,
                             "stage": info_after.get("stage_index"),
@@ -573,12 +586,41 @@ class RewardComputer:
                     mirror_applied = True
                     mirror_qid = tqid
                     mirror_reward = float(final_r)
-                    # 同步丢弃 pending-thought（以镜为准）
                     if tqid in self._pending:
                         del self._pending[tqid]
 
+            elif phase_before == "reflection_thought":
+                # 4.3 反思 Thought：只 pending + 入 reflection 队列
+                self._pending_reflection[item.qid] = exp_main
+                self.cursor.prev_reflection_queue.append((item.qid, item.prompt_ids, resp_ids))
+
+            elif phase_before == "reflection_action":
+                # 4.4 反思 Action：先写 action，再镜像上一条 reflection_thought
+                exps.append(exp_main)
+                if self.cursor.prev_reflection_queue:
+                    tqid, t_prompt, t_resp = self.cursor.prev_reflection_queue.pop(0)
+                    exp_mirror = pack_experience(
+                        qid=tqid,
+                        phase="reflection_thought_mirror",
+                        prompt_ids=t_prompt,
+                        resp_ids=t_resp,
+                        tokenizer=tok,
+                        reward=final_r,
+                        extra_meta={
+                            "mirrored_from": item.qid,
+                            "stage": info_after.get("stage_index"),
+                            "done_after": bool(done),
+                        },
+                    )
+                    exps.append(exp_mirror)
+                    mirror_applied = True
+                    mirror_qid = tqid
+                    mirror_reward = float(final_r)
+                    if tqid in self._pending_reflection:
+                        del self._pending_reflection[tqid]
+
             else:
-                # 4.3 Reflection 步：当前步样本照常写入（reflection 也有自己的 reward/err）
+                # 未知相位：保底写出，避免丢样本
                 exps.append(exp_main)
 
             # 5) 记录统计
@@ -617,7 +659,7 @@ class RewardComputer:
                     "ACTION_KIND: " + _one_line(phase_before or ""),
                     "ACTION: " + _one_line(resp_text_clean or ""),
                     *( ["THOUGHT_SANITIZE: applied=True raw_len=%d kept_len=%d" % (raw_len, kept_len)]
-                       if (phase_before == "thought" and thought_sanitized) else [] ),
+                       if (phase_before in ("thought", "reflection_thought") and thought_sanitized) else [] ),
                     "NEXT_STATE: " + _one_line(next_obs or ""),
                     "REWARD: raw=" + f"{float(base_r):.6f}"
                     + " penalty=" + f"{float(penalty):.6f}"
@@ -662,19 +704,23 @@ class RewardComputer:
                     "mirror_applied": bool(mirror_applied),
                     "mirror_qid": (int(mirror_qid) if mirror_qid is not None else None),
                     "mirror_reward": float(mirror_reward),
-                    "thought_sanitized": bool(thought_sanitized) if phase_before == "thought" else False,
-                    "thought_sanitized_raw_len": (int(raw_len) if phase_before == "thought" else None),
-                    "thought_sanitized_kept_len": (int(kept_len) if phase_before == "thought" else None),
+                    "thought_sanitized": bool(thought_sanitized) if phase_before in ("thought", "reflection_thought") else False,
+                    "thought_sanitized_raw_len": (int(raw_len) if phase_before in ("thought", "reflection_thought") else None),
+                    "thought_sanitized_kept_len": (int(kept_len) if phase_before in ("thought", "reflection_thought") else None),
                     # 兼容旧字段
                     "last_action_reward": float(info_after.get("last_action_reward", mirror_reward if mirror_applied else 0.0)),
                     "mirrored_reward_for_last_thought": float(info_after.get("mirrored_reward_for_last_thought", mirror_reward if mirror_applied else 0.0)),
                     "pretty": pretty,
                 })
 
-            # 7) 终局：reset 前，把所有未被 action 配对的 pending-thought 补写出来并清理队列
+            # 7) 终局：reset 前，把所有未被 action 配对的 pending（两类）补写出来并清理队列
             if done:
                 if self._pending:
                     self._flush_all_pending(exps, also_prune_queue=True)
+                if self._pending_reflection:
+                    for qid, exp in list(self._pending_reflection.items()):
+                        exps.append(self._pending_reflection.pop(qid))
+                    self.cursor.prev_reflection_queue.clear()
                 self.cursor.on_episode_end_if_any()
                 self._t_counter = 0
 
