@@ -376,6 +376,9 @@ def build_argparser():
     ap.add_argument("--value-weight-action", type=float, default=1.0)
     ap.add_argument("--value-weight-thought", type=float, default=0.0)
     ap.add_argument("--value-weight-reflection", type=float, default=0.0)
+    # NEW: 反思细分权重（默认 0，保持旧行为）
+    ap.add_argument("--value-weight-reflection-thought", type=float, default=0.0)
+    ap.add_argument("--value-weight-reflection-action",  type=float, default=0.0)
 
     # Train schedule
     ap.add_argument("--iters", type=int, default=50)
@@ -1146,7 +1149,18 @@ def main():
 
         # P0‑1: 在任何参数更新前，预先计算所有 micro‑batch 的 old/ref/value/lens（固定 old）
         mb_batches = [collate_experiences(mb, pad_id=pad_id, device=dev) for mb in mb_list]
+        # （可选）迭代级分相位 token 计数（用于日志）
+        tok_counts_iter = {"tok_thought": 0, "tok_action": 0, "tok_refl_th": 0, "tok_refl_act": 0}
         with torch.no_grad():
+            for _b in mb_batches:
+                rmask_b = _b["response_mask"][:, 1:].to(dev).bool()
+                def _getb(name):
+                    return _b.get(name, torch.zeros_like(_b["response_mask"])).to(dev).bool()
+                tok_counts_iter["tok_thought"]  += int(( _getb("thought_mask")[:,1:] & rmask_b).sum().item())
+                tok_counts_iter["tok_action"]   += int(( _getb("action_mask")[:,1:] & rmask_b).sum().item())
+                tok_counts_iter["tok_refl_th"]  += int(( _getb("reflection_thought_mask")[:,1:] & rmask_b).sum().item())
+                tok_counts_iter["tok_refl_act"] += int(( _getb("reflection_action_mask")[:,1:] & rmask_b).sum().item())
+
             precomp = []
             for b in mb_batches:
                 out2 = compute_old(policy=policy, ref=ref, batch=b)  # 此时 policy 仍为“采样时”的参数
@@ -1197,19 +1211,28 @@ def main():
             def _get(name):
                 return batch.get(name, torch.zeros_like(batch["response_mask"])).to(dev)
 
-            w_action     = args.value_weight_action
-            w_thought    = args.value_weight_thought
-            w_reflection = args.value_weight_reflection
+            w_action  = float(args.value_weight_action)
+            w_thought = float(args.value_weight_thought)
+            w_refl    = float(args.value_weight_reflection)
+            w_rt      = float(args.value_weight_reflection_thought)
+            w_ra      = float(args.value_weight_reflection_action)
 
             W = torch.zeros_like(rmask, dtype=torch.float32)
             if "action_mask" in batch:
-                W = W + _get("action_mask")[:, 1:].float() * float(w_action)
+                W = W + _get("action_mask")[:, 1:].float() * w_action
             else:
-                W = W + batch["response_mask"][:, 1:].float() * float(w_action)
+                W = W + batch["response_mask"][:, 1:].float() * w_action
             if "thought_mask" in batch:
-                W = W + _get("thought_mask")[:, 1:].float() * float(w_thought)
-            if "reflection_mask" in batch:
-                W = W + _get("reflection_mask")[:, 1:].float() * float(w_reflection)
+                W = W + _get("thought_mask")[:, 1:].float() * w_thought
+            # NEW: reflection 细分（若 rt/ra 有任何一个 >0，则忽略聚合权重 w_refl）
+            if (w_rt + w_ra) > 0.0:
+                if "reflection_thought_mask" in batch:
+                    W = W + _get("reflection_thought_mask")[:, 1:].float() * w_rt
+                if "reflection_action_mask" in batch:
+                    W = W + _get("reflection_action_mask")[:, 1:].float() * w_ra
+            else:
+                if "reflection_mask" in batch:
+                    W = W + _get("reflection_mask")[:, 1:].float() * w_refl
             value_weights_flat = W[rmask].contiguous()
             values_for_clip = values_old.detach()   # clip anchor 必须是未缩放的旧值
 
@@ -1325,8 +1348,10 @@ def main():
         mem = _cuda_mem_snapshot()
         elapsed = round(time.time() - t0, 3)
         cur_lr = optimizer.param_groups[0]["lr"]
-        # 统计：一共产出多少条 Experience，其中有多少是镜像（thought_mirror）
-        n_mirrors = sum(1 for e in exps if getattr(e, "phase", "") == "thought_mirror")
+        # 统计：一共产出多少条 Experience，其中有多少是镜像（thought/reflection）
+        n_mirrors = sum(
+            1 for e in exps if getattr(e, "phase", "") in ("thought_mirror", "reflection_thought_mirror")
+        )
         out_line = {
             "iter": it, "time_sec": elapsed, "since_start_sec": round(time.time() - start_ts, 3),
             "phase_counts": phase_counts, "err_counts": err_counts,
@@ -1348,7 +1373,8 @@ def main():
             "n_mirrors": n_mirrors,
             "nan_skip_count": int(nan_skip_count),          # 本 iter 有多少次“真 NaN 跳步”
             "nan_by_group_kind": nan_by_kind,               # 哪些组出现了非有限梯度（lora/v_head）
-            "grad_snapshot_first_step": grad_snapshot_iter  # 本 iter 第一次 step 的按组梯度体检
+            "grad_snapshot_first_step": grad_snapshot_iter,  # 本 iter 第一次 step 的按组梯度体检
+            "tok_counts": tok_counts_iter,
         }
         logf.write(json.dumps(out_line, ensure_ascii=False) + "\n"); logf.flush()
 

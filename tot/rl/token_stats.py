@@ -60,7 +60,9 @@ def collate_experiences(
         "lens":            LongTensor [B]       (response lengths),
         "thought_mask":    LongTensor [B, Lmax] (0/1, optional),
         "action_mask":     LongTensor [B, Lmax] (0/1, optional),
-        "reflection_mask": LongTensor [B, Lmax] (0/1, optional),
+        "reflection_mask": LongTensor [B, Lmax] (0/1, optional),  # aggregated
+        "reflection_thought_mask": LongTensor [B, Lmax] (0/1, optional),
+        "reflection_action_mask":  LongTensor [B, Lmax] (0/1, optional),
       }
     """
     if not exps:
@@ -79,6 +81,9 @@ def collate_experiences(
     thought_mask    = torch.zeros((B, Lmax), dtype=torch.long)
     action_mask     = torch.zeros((B, Lmax), dtype=torch.long)
     reflection_mask = torch.zeros((B, Lmax), dtype=torch.long)
+    # NEW: split reflection masks
+    reflection_thought_mask = torch.zeros((B, Lmax), dtype=torch.long)
+    reflection_action_mask  = torch.zeros((B, Lmax), dtype=torch.long)
 
     # Copy per row
     for i, e in enumerate(exps):
@@ -98,6 +103,12 @@ def collate_experiences(
         if hasattr(e, "reflection_mask") and getattr(e, "reflection_mask") is not None:
             rl = int(e.reflection_mask.numel())
             reflection_mask[i, :rl] = e.reflection_mask.long()
+        if hasattr(e, "reflection_thought_mask") and getattr(e, "reflection_thought_mask") is not None:
+            rl_th = int(e.reflection_thought_mask.numel())
+            reflection_thought_mask[i, :rl_th] = e.reflection_thought_mask.long()
+        if hasattr(e, "reflection_action_mask") and getattr(e, "reflection_action_mask") is not None:
+            rl_ac = int(e.reflection_action_mask.numel())
+            reflection_action_mask[i, :rl_ac] = e.reflection_action_mask.long()
 
 
     if device is not None:
@@ -108,6 +119,8 @@ def collate_experiences(
         thought_mask    = thought_mask.to(device)
         action_mask     = action_mask.to(device)
         reflection_mask = reflection_mask.to(device)
+        reflection_thought_mask = reflection_thought_mask.to(device)
+        reflection_action_mask  = reflection_action_mask.to(device)
 
     return {
         "input_ids": input_ids,
@@ -116,7 +129,9 @@ def collate_experiences(
         "lens": lens,
         "thought_mask": thought_mask,
         "action_mask": action_mask,
-        "reflection_mask": reflection_mask,
+        "reflection_mask": reflection_mask,  # aggregated for backward compatibility
+        "reflection_thought_mask": reflection_thought_mask,
+        "reflection_action_mask": reflection_action_mask,
     }
 
 
