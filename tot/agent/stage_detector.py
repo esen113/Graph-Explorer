@@ -429,13 +429,13 @@ class StageDetectorSteps:
         rels = list(nxt.get("requires", []) or [])
         return {"idx": i, "cur": cur_desc, "nxt": nxt_desc, "rel": rel, "rels": rels}
     def _format_step_line(self, i: int, st: Dict[str, Any]) -> str:
-        """把单步 step 压成简洁、人读友好的中文一行，不做硬编码，完全按字段拼。"""
+        """Format one linear step into a short, human-readable English line."""
         k = st.get("kind")
         uid = st.get("uid", f"step{i}")
         out = ""
         if k == "retrieve":
             kw = self._display_kw(st)
-            out = f"{i}. 检索 {kw}  →  {st.get('produces')}"
+            out = f"{i}. Retrieve {kw}  →  {st.get('produces')}"
         elif k == "hop":
             hp = st.get("hop", {}) or {}
             tc = " → ".join(hp.get("type_chain", []) or [])
@@ -483,7 +483,7 @@ class StageDetectorSteps:
         produces = nxt.get("produces") or ""
         uid = nxt.get("uid")
         now_line = (
-            f"你现在处于第{next_idx}步：Next **{kind}**"
+            f"You are on step {next_idx}: Next **{kind}**"
             f" | requires: {requires} | produces: {produces}"
             f" | uid={uid}"
         )
