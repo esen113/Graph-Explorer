@@ -55,20 +55,15 @@
 {"qid": "67", "question": "What anatomical parts can the LRRC75A gene upregulate?", "answer": "blood, adrenal gland, testis, adrenal cortex, brain"}
 {"qid": "68", "question": "What anatomical parts can the MMP3 gene upregulate?", "answer": "trachea, smooth muscle tissue"}
 {"qid": "69", "question": "What parts of the anatomy can be increased by the IGF2BP3 gene?", "answer": "blood, testis, smooth muscle tissue"}
-{"qid": "70", "question": "Can you tell me about a compound that can tackle both peripheral nervous system neoplasm and brain cancer?", "answer": "Etoposide"}
 {"qid": "71", "question": "Could you identify a compound effective against both coronary artery disease and Kawasaki disease?", "answer": "Acetylsalicylic acid"}
 {"qid": "72", "question": "Which compound has the ability to cure both systemic lupus erythematosus and lung cancer?", "answer": "Methotrexate"}
 {"qid": "73", "question": "What is the compound that can manage both hematologic cancer and leprosy?", "answer": "Thalidomide"}
-{"qid": "74", "question": "What compound can treat both hypertension and nephrolithiasis?", "answer": "Hydrochlorothiazide"}
 {"qid": "75", "question": "Can you tell me about a compound that can tackle both type 1 diabetes mellitus and hypertension?", "answer": "Ramipril"}
 {"qid": "76", "question": "Can you tell me about a compound that can tackle both malaria and systemic scleroderma?", "answer": "Pentoxifylline"}
 {"qid": "77", "question": "What compound can treat both obesity and type 2 diabetes mellitus?", "answer": "Orlistat"}
 {"qid": "78", "question": "What is the compound that can manage both cervical cancer and ovarian cancer?", "answer": "Topotecan"}
-{"qid": "79", "question": "What compound can treat both type 2 diabetes mellitus and polycystic ovary syndrome?", "answer": "Metformin"}
-{"qid": "80", "question": "What illness in midbrain can be alleviated by Nicotine?", "answer": "nicotine dependence"}
 {"qid": "81", "question": "What illness in eyelash can be alleviated by Monobenzone?", "answer": "vitiligo"}
 {"qid": "82", "question": "What ailment in forelimb can the use of Dextromethorphan relieve?", "answer": "amyotrophic lateral sclerosis"}
-{"qid": "83", "question": "Which sickness in pleura can Fentanyl help alleviate?", "answer": "lung cancer"}
 {"qid": "84", "question": "What illness in secretion of lacrimal gland can be alleviated by Amitriptyline?", "answer": "rheumatoid arthritis"}
 {"qid": "85", "question": "What ailment in central retinal artery can the use of Octreotide relieve?", "answer": "type 1 diabetes mellitus"}
 {"qid": "86", "question": "Which sickness in forelimb zeugopod can Cholecalciferol help alleviate?", "answer": "chronic kidney failure"}
@@ -81,20 +76,12 @@
 {"qid": "93", "question": "What kind of disease in the strand of hair can be mitigated with Mycophenolate mofetil?", "answer": "psoriasis"}
 {"qid": "94", "question": "What kind of disease in the vagus nerve can be mitigated with Reserpine?", "answer": "hypertension"}
 {"qid": "95", "question": "What kind of disease in the epithelium can be mitigated with Ursodeoxycholic acid?", "answer": "primary biliary cirrhosis"}
-{"qid": "96", "question": "What illness situated in brain can be treated by Verapamil?", "answer": "migraine"}
 {"qid": "97", "question": "Which disease in the bone marrow can Nilutamide help to cure?", "answer": "prostate cancer"}
 {"qid": "98", "question": "Which disease in the eyelash can Methoxsalen help to cure?", "answer": "vitiligo"}
-{"qid": "99", "question": "What illness situated in ear can be treated by Fluocinolone Acetonide?", "answer": "atopic dermatitis"}
-{"qid": "100", "question": "What illness located in central retinal artery is downregulated by KCNH1?", "answer": "type 1 diabetes mellitus"}
-{"qid": "101", "question": "What is the disease found in forelimb that is downregulated by NEIL2?", "answer": "amyotrophic lateral sclerosis"}
 {"qid": "102", "question": "What is the disease found in secretion of lacrimal gland that is downregulated by ABL1?", "answer": "rheumatoid arthritis"}
 {"qid": "103", "question": "What is the disease found in strand of hair that is downregulated by ERC2?", "answer": "alopecia areata"}
-{"qid": "104", "question": "What illness located in cranial nerve II is downregulated by FAM19A4?", "answer": "glaucoma"}
-{"qid": "105", "question": "What disease is downregulated by MYC and located in fallopian tube?", "answer": "breast cancer"}
 {"qid": "106", "question": "What disease is downregulated by INPP5A and located in blood?", "answer": "acquired immunodeficiency syndrome"}
 {"qid": "107", "question": "What is the disease found in vagus nerve that is downregulated by TADA2B?", "answer": "hypertension"}
-{"qid": "108", "question": "In terms of the disease that MLST8 downregulates and is found in telencephalon, what is it?", "answer": "schizophrenia"}
-{"qid": "109", "question": "What illness located in masseter muscle is downregulated by PLEKHM3?", "answer": "periodontitis"}
 {"qid": "110", "question": "What is the disease that is tied to PRND and situated in the lymphoid tissue?", "answer": "Creutzfeldt-Jakob disease"}
 {"qid": "111", "question": "What disease is associated by ADAMTS9 and located in hindlimb?", "answer": "type 2 diabetes mellitus"}
 {"qid": "112", "question": "What disease is associated by CYP4F22 and located in arachnoid mater?", "answer": "spinal cancer"}
@@ -116,14 +103,12 @@
 {"qid": "128", "question": "Which sickness is amplified by C2orf78 and situated in adrenal cortex?", "answer": "polycystic ovary syndrome"}
 {"qid": "129", "question": "What malady is enhanced by ADPGK and based in pes?", "answer": "melanoma"}
 {"qid": "130", "question": "Does a correlation exist between EIF2AK1 and D021501? Kindly respond with True or False", "answer": "False"}
-{"qid": "131", "question": "Is there a correlation between PPP1CB and D003371? Please answer True or False", "answer": "True"}
 {"qid": "132", "question": "Is there any linked relation between LRAT and D003085? Please say True or False", "answer": "True"}
 {"qid": "133", "question": "Is there any linked relation between TRIOBP and D006311? Please say True or False", "answer": "True"}
 {"qid": "134", "question": "Does a correlation exist between SDHAF4 and D007383? Kindly respond with True or False", "answer": "False"}
 {"qid": "135", "question": "Is there any linked relation between MLF2 and D004433? Please say True or False", "answer": "True"}
 {"qid": "136", "question": "Is there a correlation between IARS and D005316? Please answer True or False", "answer": "False"}
 {"qid": "137", "question": "Is there a correlation between NRP1 and D006429? Please answer True or False", "answer": "False"}
-{"qid": "138", "question": "Does a correlation exist between PLA2G4C and D053158? Kindly respond with True or False", "answer": "False"}
 {"qid": "139", "question": "Is there any linked relation between BAAT and D019588? Please say True or False", "answer": "True"}
 {"qid": "140", "question": "Can you count how many compounds are there like Crotamiton?", "answer": "2"}
 {"qid": "142", "question": "Can you tell me the count of compounds that are similar to Neomycin?", "answer": "7"}
