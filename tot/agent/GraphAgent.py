@@ -1805,6 +1805,24 @@ class GraphAgent:
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
+            # ---- (NEW) 与线性步骤对齐：NodeFeature 产物登记到 sets_meta，驱动阶段推进 ----
+            if self.detector and getattr(self.detector, "current_step", None):
+                cur_step = self.detector.current_step()
+                # 既支持 node_feature，也兼容 node_feature_scan（如 planner 生成了 scan 步）
+                if cur_step and cur_step.get("kind") in {"node_feature", "node_feature_scan"}:
+                    prod = cur_step.get("produces")
+                    uid = cur_step.get("uid")
+                    if prod and uid:
+                        st.setdefault("sets_meta", {})
+                        meta = st["sets_meta"].setdefault(prod, {})
+                        meta["by_step"] = uid
+                        meta["op"] = "node_feature"
+                        # 把成功取值的 id 列出来，便于审计/去重
+                        meta["ids"] = list(val_extra.get("ok_ids") or ids)
+                        meta["attr"] = clean_attr
+                        # 继承 requires，方便后向检查/调试
+                        if "requires" in cur_step:
+                            meta["requires"] = list(cur_step.get("requires") or [])
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:

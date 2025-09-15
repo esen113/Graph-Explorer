@@ -227,6 +227,15 @@ def _stage_key_postprocess(step: Dict[str, Any]) -> Optional[Tuple[str, Any, Any
     return ("postprocess", op, prod) if prod else None
 
 
+def _stage_key_node_feature(step: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
+    nf = step.get("node_feature", {}) or {}
+    i = nf.get("id")
+    a = nf.get("attr")
+    if i and a:
+        return ("node_feature", i, a)
+    return None
+
+
 def _make_stage_key(step: Dict[str, Any]) -> Optional[Tuple]:
     kind = step.get("kind")
     if kind == "retrieve":
@@ -235,6 +244,8 @@ def _make_stage_key(step: Dict[str, Any]) -> Optional[Tuple]:
         return _stage_key_hop(step)
     if kind == "postprocess":
         return _stage_key_postprocess(step)
+    if kind == "node_feature":
+        return _stage_key_node_feature(step)
     return None
 
 
@@ -411,6 +422,20 @@ class StageDetectorSteps:
                 op = stp.get("postprocess", {}).get("operation", "")
                 sets = stp.get("postprocess", {}).get("sets", [])
                 return f"[{uid}] {op}({', '.join(sets)}) ⇒ {stp.get('produces','')}"
+            if kd == "node_feature":
+                nf = stp.get("node_feature", {}) or {}
+                nid = nf.get("id") or "?"
+                attr = nf.get("attr") or "?"
+                return f"[{uid}] node_feature id={nid} attr={attr} ⇒ {stp.get('produces','')}"
+            if kd == "node_feature_scan":
+                nfs = stp.get("node_feature_scan", {}) or {}
+                from_set = nfs.get("from_set") or "?"
+                attr = nfs.get("attr") or "?"
+                topk = nfs.get("topk")
+                topk_str = f" topk={topk}" if topk is not None else ""
+                return (
+                    f"[{uid}] node_feature_scan from={from_set} attr={attr}{topk_str} ⇒ {stp.get('produces','')}"
+                )
             return f"[{uid}] {kd} ⇒ {stp.get('produces','')}"
 
         if nxt is None:
@@ -451,6 +476,20 @@ class StageDetectorSteps:
             out = (
                 f"{i}. [postprocess] {op} of ({sets}) ⇒ {bind}  "
                 "# internal step; no Action required/allowed"
+            )
+        elif k == "node_feature":
+            nf = st.get("node_feature", {}) or {}
+            nid = nf.get("id") or "?"
+            attr = nf.get("attr") or "?"
+            out = f"{i}. NodeFeature id={nid} attr={attr}  →  {st.get('produces')}"
+        elif k == "node_feature_scan":
+            nfs = st.get("node_feature_scan", {}) or {}
+            from_set = nfs.get("from_set") or "?"
+            attr = nfs.get("attr") or "?"
+            topk = nfs.get("topk")
+            topk_str = f" topk={topk}" if topk is not None else ""
+            out = (
+                f"{i}. NodeFeatureScan from={from_set} attr={attr}{topk_str}  →  {st.get('produces')}"
             )
         else:
             out = f"{i}. {k or 'step'} → {st.get('produces')}"
@@ -553,6 +592,12 @@ class StageDetectorSteps:
                     }
                 return True
             return False
+
+        if kind in {"node_feature", "node_feature_scan"}:
+            if not produces:
+                return False
+            meta = sets_meta.get(produces)
+            return bool(meta)
 
         # 未知种类：退化为“只要 produces 已存在即视作完成”
         if produces:
