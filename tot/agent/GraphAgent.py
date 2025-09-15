@@ -606,7 +606,7 @@ class GraphAgent:
         self.ban_edges: Set[tuple] = set()
         self.g_evidence: Dict[str, Any] = {}
         self.used_keywords_global: Set[str] = set()
-        # cache executed actions signatures to detect duplicates
+        # set of action signatures that have been successfully executed
         self.executed_actions: Set[str] = set()
         # cache thought texts to detect duplicates
         self.executed_thoughts: Set[str] = set()
@@ -740,6 +740,46 @@ class GraphAgent:
         else:
             clean2raw = {}
         st.setdefault("last_features_raw_map", {})[node_id] = clean2raw
+
+    def _resolve_ret_alias(self, nid: str, st: dict) -> tuple[str, bool]:
+        """若 nid 形如 'ret:<id>' 且该 <id> 已在 st['retrieved'] 中，则返回 (<id>, True)；
+        否则返回 (原样, False) 表示当前不可用（需要先 Retrieve）。"""
+        s = str(nid)
+        if s.startswith("ret:"):
+            bare = s.split(":", 1)[1]
+            return (bare, bare in st.get("retrieved", {}))
+        return (s, True)
+
+    def _canon_action_signature(self, fn: str, args: dict, st: dict) -> str:
+        """为重复检测构造 *规范化* 的动作签名：
+        - Hop/NodeFeature: 若 src/ids 中出现 'ret:<id>' 且已检索到 -> 用裸 id 代替
+        - 其它字段做最小规范化（bool/int/空白）"""
+        a = copy.deepcopy(args or {})
+        if fn == "Hop":
+            src = a.get("src", [])
+            if not isinstance(src, (list, tuple)):
+                src = [src]
+            canon = []
+            for nid in src:
+                nid_norm, ok = self._resolve_ret_alias(nid, st)
+                canon.append(nid_norm if ok else str(nid))
+            a["src"] = sorted(canon)
+            a["k"] = int(a.get("k", 1))
+            a["reverse"] = bool(a.get("reverse", False))
+            a["rel"] = str(a.get("rel", "")).strip()
+        elif fn == "NodeFeature":
+            ids_raw = a.get("ids", a.get("id", []))
+            ids = [ids_raw] if not isinstance(ids_raw, (list, tuple)) else list(ids_raw)
+            canon = []
+            for nid in ids:
+                nid_norm, ok = self._resolve_ret_alias(nid, st)
+                canon.append(nid_norm if ok else str(nid))
+            a["ids"] = sorted(canon)
+            a.pop("id", None)
+            a["attr"] = self._clean_key(str(a.get("attr", "")))
+        elif fn == "RetrieveNode":
+            a["keyword"] = str(a.get("keyword", "")).strip()
+        return f"{fn}:{json.dumps(a, sort_keys=True, ensure_ascii=False)}"
 
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
@@ -1268,17 +1308,21 @@ class GraphAgent:
             args["attr"] = attr
             ok_ids, bad_ids = [], []
             for nid in ids:
-                if nid not in st["retrieved"]:
-                    bad_ids.append((nid, "id_not_retrieved"))
+                nid_norm, ready = self._resolve_ret_alias(nid, st)
+                if not ready:
+                    bad_ids.append((str(nid), "id_not_retrieved"))
                     continue
-                keys = fmap.get(nid)
+                if nid_norm not in st["retrieved"]:
+                    bad_ids.append((nid_norm, "id_not_retrieved"))
+                    continue
+                keys = fmap.get(nid_norm)
                 if not keys:
-                    bad_ids.append((nid, "features_unknown"))
+                    bad_ids.append((nid_norm, "features_unknown"))
                     continue
                 if attr not in keys:
-                    bad_ids.append((nid, "attr_invalid"))
+                    bad_ids.append((nid_norm, "attr_invalid"))
                     continue
-                ok_ids.append(nid)
+                ok_ids.append(nid_norm)
             val_extra["ok_ids"] = ok_ids
             val_extra["bad_ids"] = bad_ids
             if not ok_ids:
@@ -1301,27 +1345,32 @@ class GraphAgent:
             kval = int(args.get("k", 1))
             rev = bool(args.get("reverse", False))
 
-            if len(src_list) > 1 and not self._same_node_type(src_list):
-                return (False, "MIXED_TYPE_SRC_HOP", val_extra)
-
             if kval > 3:
                 return (False, "k_too_large", val_extra)
 
             if not src_list:
                 return (False, "id_not_retrieved", val_extra)
 
-            ok_ids = []
-            bad_ids = []
+            ok_ids, bad_ids = [], []
+            canon_srcs = []
             for nid in src_list:
-                ok_, reason = self._validate_one_src(nid, rel, kval, rev, st)
+                nid_norm, ready = self._resolve_ret_alias(nid, st)
+                canon_srcs.append(nid_norm)
+                if not ready:
+                    bad_ids.append((str(nid), "id_not_retrieved"))
+                    continue
+                ok_, reason = self._validate_one_src(nid_norm, rel, kval, rev, st)
                 if ok_:
-                    ok_ids.append(str(nid))
+                    ok_ids.append(nid_norm)
                 else:
-                    bad_ids.append((str(nid), reason))
+                    bad_ids.append((nid_norm, reason))
 
-            # 把校验结果放入 val_extra，而不是写回原 args
             val_extra["ok_ids"] = ok_ids
             val_extra["bad_ids"] = bad_ids
+            val_extra["canon_srcs"] = canon_srcs
+            # 只有在「可用源」之间才检查多源类型一致性
+            if len(ok_ids) > 1 and not self._same_node_type(ok_ids):
+                return (False, "MIXED_TYPE_SRC_HOP", val_extra)
             if not ok_ids:
                 err_code = bad_ids[0][1] if bad_ids else "id_not_retrieved"
                 return (False, err_code, val_extra)
@@ -1373,10 +1422,8 @@ class GraphAgent:
             args_local["k"] = int(args_local.get("k", 1))
             args_local["reverse"] = bool(args_local.get("reverse", False))
 
-        # -------- ① 生成唯一签名 --------
-        action_signature = (
-            f"{fn}:{json.dumps(args_local, sort_keys=True, ensure_ascii=False)}"
-        )
+        # -------- ① 生成规范化签名 --------
+        sig_for_dedupe = self._canon_action_signature(fn, args_local, st)
         # 记录“显示用”的原样 JSON（与正常输出完全一致的键顺序与紧凑分隔）
         try:
             pretty_action = json.dumps(
@@ -1384,23 +1431,18 @@ class GraphAgent:
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            self._sig2pretty[action_signature] = pretty_action
+            self._sig2pretty[sig_for_dedupe] = pretty_action
         except Exception:
             pass
 
-        # -------- ② 重复检测（提前） --------
-        if action_signature in self.executed_actions:
+        # --- ② 重复检测（仅拦截“曾经成功过”的动作） ---
+        if sig_for_dedupe in self.executed_actions:
             st["last_err_code"] = "duplicate_action"
             obs_text = self._error("duplicate_action")
             self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
             return (obs_text, False, None, 0, False, [])
 
-        # -------- ③ 先占坑；即使稍后验证失败也不允许再试 --------
-        self.executed_actions.add(action_signature)
-        if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
-            self.stage_mgr.stack[-1].executed_actions.add(action_signature)
-
-        # -------- ④ 再做参数验证 --------
+        # -------- ③ 再做参数验证 --------
         ok, err, val_extra = self._validate(fn, args_local, st)
         if not ok:
             # --- 定制 no_such_neighbor 提示 -----------------
@@ -1421,7 +1463,15 @@ class GraphAgent:
                     "a different source node."
                 )
             else:
-                obs_text = self._error(err, fn, st)
+                if err == "id_not_retrieved" and fn in {"Hop", "NodeFeature"}:
+                    # 特化提示：常见是 ret:<id> 未解析/未检索
+                    hint = (
+                        "Try RetrieveNode first (use the keyword of that entity), or pick an ID "
+                        "from the latest Candidates/Union."
+                    )
+                    obs_text = f"{self._error(err, fn, st)} Hint: {hint}"
+                else:
+                    obs_text = self._error(err, fn, st)
             st["last_err_code"] = err
             self._log("action", f"step={self._step_no} {fn} ERROR {err}")
             return (obs_text, False, None, 0, False, [])
@@ -1516,6 +1566,10 @@ class GraphAgent:
                     aid = cur_step.get("retrieve", {}).get("anchor_id")
                     if aid and aid in st.get("retrieved", {}):
                         st.setdefault("retrieved_anchors", {})[aid] = True
+            if st.get("last_err_code") is None and progress:
+                self.executed_actions.add(sig_for_dedupe)
+                if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+                    self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
             return (obs_text, False, None, len(pairs), progress, new_types)
 
         if fn == "Hop":
@@ -1714,12 +1768,18 @@ class GraphAgent:
                             meta["requires"] = list(cur_step.get("requires") or [])
                         # 可选: 记录集合成员，便于调试
                         meta["members"] = list(union_results)
+            if st.get("last_err_code") is None:
+                self.executed_actions.add(sig_for_dedupe)
+                if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+                    self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
             return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":
             clean_attr = self._clean_key(str(args_local.get("attr", "")))
             ids_raw = args_local.get("ids", args_local.get("id", []))
             ids = [str(ids_raw)] if not isinstance(ids_raw, (list, tuple)) else [str(x) for x in ids_raw]
+            # 使用校验阶段解析过的规范 ID（若提供）
+            ids = val_extra.get("ok_ids", ids)
             # raw_attr 需要基于每个 id 的 raw_map 回译
             lines, ok_cnt = [], 0
             for nid in ids:
@@ -1745,12 +1805,20 @@ class GraphAgent:
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
+            if st.get("last_err_code") is None:
+                self.executed_actions.add(sig_for_dedupe)
+                if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+                    self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
             return (obs_text, False, None, 0, False, [])
 
         if fn == "Finish":
             obs_text = f"Finish: {args_local.get('final answer','')}"
             st.pop("last_err_code", None)
             st["last_action"] = action
+            if st.get("last_err_code") is None:
+                self.executed_actions.add(sig_for_dedupe)
+                if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+                    self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
             return (obs_text, True, args_local.get("final answer", ""), 0, False, [])
 
         obs_text = self._error("unknown_fn")
