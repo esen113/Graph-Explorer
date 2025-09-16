@@ -128,328 +128,332 @@ _raw_biomedical = escape_braces(dedent("""
 
 ### Example: look up a feature ###
 
-Question: What is the Side Effect of Aspirin?
+Question: What is the Side Effect of DRUG_X1?
 
-Thought: Retrieve Aspirin.
-Action: {"name":"RetrieveNode","args":{"keyword":"Aspirin"}}
+Thought: Retrieve DRUG_X1.
+Action: {"name":"RetrieveNode","args":{"keyword":"DRUG_X1"}}
 
 Observation: Candidates:
-[DB00945] relations=[Compound-causes-Side Effect]
-            features=[name:"Aspirin", node_type:"Compound"]
+[CMP_001] relations=[Compound-causes-Side Effect]
+          features=[name:"DRUG_X1", node_type:"Compound"]
 
-Thought: Hop from Aspirin to the side effects it causes via "Compound-causes-Side Effect" (k=1).
-Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
+Thought: Hop from DRUG_X1 to its side effects via "Compound-causes-Side Effect" (k=1).
+Action: {"name":"Hop","args":{"src":["CMP_001"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=Compound-causes-Side Effect (reverse=false):
-✔ from DB00945 → 3 hits ['C0021641', 'C0020550', 'C0030054']
+✔ from CMP_001 → 3 hits ['SE_101', 'SE_102', 'SE_103']
 Union:
-[C0021641] node_type=Side_Effect relations=[Compound-causes-Side Effect]
-           features=[name:"Gastrointestinal hemorrhage", node_type:"Side_Effect"]
-[C0020550] node_type=Side_Effect relations=[Compound-causes-Side Effect]
-           features=[name:"Dermatitis", node_type:"Side_Effect"]
-[C0030054] node_type=Side_Effect relations=[Compound-causes-Side Effect]
-           features=[name:"Bronchospasm", node_type:"Side_Effect"]
+[SE_101] node_type=Side_Effect relations=[Compound-causes-Side Effect]
+        features=[name:"SE_X1", node_type:"Side_Effect"]
+[SE_102] node_type=Side_Effect relations=[Compound-causes-Side Effect]
+        features=[name:"SE_X2", node_type:"Side_Effect"]
+[SE_103] node_type=Side_Effect relations=[Compound-causes-Side Effect]
+        features=[name:"SE_X3", node_type:"Side_Effect"]
 
 Thought: I have the side effects; I can finish with them.
-Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, Dermatitis, Bronchospasm"}}
+Action: {"name":"Finish","args":{"final answer":"SE_X1, SE_X2, SE_X3"}}
 
 
-### Example: find a compound that treats BOTH Disease-A and Disease-B ###
 
-Question: Which compound can treat both Rheumatoid Arthritis and Asthma?
+### Example:
 
-Thought: I should retrieve Rheumatoid Arthritis first.
-Action: {"name":"RetrieveNode","args":{"keyword":"Rheumatoid Arthritis"}}
+Question: Which compound can treat both DISEASE_X1 and DISEASE_X2?
+
+Thought: I should retrieve DISEASE_X1 first.
+Action: {"name":"RetrieveNode","args":{"keyword":"DISEASE_X1"}}
 
 Observation: Candidates:
-[DOID:7148] relations=[Disease-associates-Gene, Compound-treats-Disease]
-            features=[name:"Rheumatoid Arthritis", node_type:"Disease"]
+[DIS_001] relations=[Disease-associates-Gene, Compound-treats-Disease]
+            features=[name:"DISEASE_X1", node_type:"Disease"]
 
-Thought: Now we have node id of Disease Rheumatoid Arthritis DOID:7148, lets hop via "Compound-treats-Disease" to get all compounds for Rheumatoid Arthritis.
-Action: {"name":"Hop","args":{"src":["DOID:7148"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
+Thought: Now we have node id of DISEASE_X1 DIS_001, lets hop via "Compound-treats-Disease" to get all compounds for DISEASE_X1.
+Action: {"name":"Hop","args":{"src":["DIS_001"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
 
 Observation:
 Hop results via rel=Compound-treats-Disease (reverse=True):
-✔ to DOID:7148 ← 3 hits ['DB00009', 'DB00734', 'DB00356']
+✔ to DIS_001 ← 3 hits ['CMP_101', 'CMP_102', 'CMP_103']
 Union:
-[DB00009] relations=[Compound-treats-Disease]
-         features=[name:"Etanercept", node_type:"Compound"]
-[DB00734] relations=[Compound-treats-Disease]
-         features=[name:"Methotrexate", node_type:"Compound"]
-[DB00356] relations=[Compound-treats-Disease]
-         features=[name:"Prednisone", node_type:"Compound"]
+[CMP_101] relations=[Compound-treats-Disease]
+         features=[name:"DRUG_X1", node_type:"Compound"]
+[CMP_102] relations=[Compound-treats-Disease]
+         features=[name:"DRUG_X2", node_type:"Compound"]
+[CMP_103] relations=[Compound-treats-Disease]
+         features=[name:"DRUG_X3", node_type:"Compound"]
 
-Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. Next, retrieve Asthma.
-Action: {"name":"RetrieveNode","args":{"keyword":"Asthma"}}
+Thought: I have retrive node id of DISEASE_X1 DIS_001, and hop from DIS_001 to get compound that treats DISEASE_X1. Next, retrieve DISEASE_X2.
+Action: {"name":"RetrieveNode","args":{"keyword":"DISEASE_X2"}}
 
 Observation: Candidates:
-[DOID:2841] relations=[Disease-associates-Gene, Compound-treats-Disease]
-            features=[name:"Asthma", node_type:"Disease"]
+[DIS_002] relations=[Disease-associates-Gene, Compound-treats-Disease]
+            features=[name:"DISEASE_X2", node_type:"Disease"]
 
-Thought: I have retrive node id of Rheumatoid Arthritis DOID:7148, and hop from DOID:7148 to get compound that treats Rheumatoid Arthritis. 
-after that I retrive Asthma node id DOID:2841. now we have node id of Disease Asthma DOID:2841.Hop from Asthma via "Compound-treats-Disease" to get all compounds.
-Action: {"name":"Hop","args":{"src":["DOID:2841"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
+Thought: I have retrive node id of DISEASE_X2 DIS_002. Now hop from DISEASE_X2 via "Compound-treats-Disease" to get all compounds.
+Action: {"name":"Hop","args":{"src":["DIS_002"],"rel":"Compound-treats-Disease","k":1,"reverse":true}}
 
 Observation:
 Hop results via rel=Compound-treats-Disease (reverse=True):
-✔ to DOID:2841 ← 3 hits ['DB01013', 'DB00356', 'DB00973']
+✔ to DIS_002 ← 3 hits ['CMP_104', 'CMP_103', 'CMP_105']
 Union:
-[DB01013] relations=[Compound-treats-Disease]
-         features=[name:"Salbutamol", node_type:"Compound"]
-[DB00356] relations=[Compound-treats-Disease]
-         features=[name:"Prednisone", node_type:"Compound"]
-[DB00973] relations=[Compound-treats-Disease]
-         features=[name:"Montelukast", node_type:"Compound"]
-Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
-Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
+[CMP_104] relations=[Compound-treats-Disease]
+         features=[name:"DRUG_X4", node_type:"Compound"]
+[CMP_103] relations=[Compound-treats-Disease]
+         features=[name:"DRUG_X3", node_type:"Compound"]
+[CMP_105] relations=[Compound-treats-Disease]
+         features=[name:"DRUG_X5", node_type:"Compound"]
+
+Thought: we have find the compound set can treat DISEASE_X1 and compound set can treat DISEASE_X2. Intersect the two compound sets → **DRUG_X3 (CMP_103)** is common.
+Action: {"name":"Finish","args":{"final answer":"DRUG_X3"}}
+
 
 """))
 
 _raw_amazon = escape_braces(dedent("""
 ### Example: most popular category of bought‑together items (multi‑id NodeFeature) ###
-
-Question: What is the most popular category name of the bought-together items with "TrailPro WM62 MTB Shoes - Women's"?
+Question: What is the most popular category name of the bought-together items with "ITEM_X_SEED"?
 
 Thought: Retrieve the seed item to get its id and relations, especially 'bought_together_item'.
-Action: {"name":"RetrieveNode","args":{"keyword":"TrailPro WM62 MTB Shoes - Women's"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"ITEM_X_SEED"}}
 
 Observation:
 Candidates:
-[I87200] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item, buy_after_viewing_item]
-         features=[name:"TrailPro WM62 MTB Shoes - Women's", node_type:"Item", title, description, price, img, category]
+[ITM_000] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item, buy_after_viewing_item]
+         features=[name:"ITEM_X_SEED", node_type:"Item", title, description, price, img, category]
 
-Thought: Now I have retrive I87200. Hop from the seed item via 'bought_together_item' to collect the co-purchased items.
-Action: {"name":"Hop","args":{"src":["I87200"],"rel":"bought_together_item","k":1,"reverse":false}}
+Thought: Now I have retrive ITM_000. Hop from the seed item via 'bought_together_item' to collect the co-purchased items.
+Action: {"name":"Hop","args":{"src":["ITM_000"],"rel":"bought_together_item","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=bought_together_item (reverse=False):
-✔ from I87200 → 4 hits ['I87210','I87211','I87212','I87213']
+✔ from ITM_000 → 4 hits ['ITM_010','ITM_011','ITM_012','ITM_013']
 Union:
-[I87210] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
-         features=[name:"TrailPro SPD Cleats Set", node_type:"Item", title, description, price, img, category]
-[I87211] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
-         features=[name:"TrailPro Merino Cycling Socks (2‑Pack)", node_type:"Item", title, description, price, img, category]
-[I87212] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
-         features=[name:"TrailPro Compression Cycling Socks", node_type:"Item", title, description, price, img, category]
-[I87213] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
-         features=[name:"TrailPro Lightweight Cycling Socks", node_type:"Item", title, description, price, img, category]
+[ITM_010] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_X10", node_type:"Item", title, description, price, img, category]
+[ITM_011] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_X11", node_type:"Item", title, description, price, img, category]
+[ITM_012] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_X12", node_type:"Item", title, description, price, img, category]
+[ITM_013] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_X13", node_type:"Item", title, description, price, img, category]
 
-Thought: Now I have retrive I87200 and Hop from the seed item via 'bought_together_item' to collect the co-purchased items. I should Read the category feature for all bought‑together items in a single call.
-Action: {"name":"NodeFeature","args":{"ids":["I87210","I87211","I87212","I87213"],"attr":"category"}}
+Thought: Now I have retrive ITM_000 and Hop from the seed item via 'bought_together_item' to collect the co-purchased items. I should Read the category feature for all bought-together items in a single call.
+Action: {"name":"NodeFeature","args":{"ids":["ITM_010","ITM_011","ITM_012","ITM_013"],"attr":"category"}}
 
 Observation:
 NodeFeature results:
-[I87210] category: Sports & Outdoors > Cycling > Pedals & Cleats
-[I87211] category: Sports & Outdoors > Cycling > Footwear > Socks
-[I87212] category: Sports & Outdoors > Cycling > Footwear > Socks
-[I87213] category: Sports & Outdoors > Cycling > Footwear > Socks
+[ITM_010] category: CAT_A > CAT_B > CAT_C > CAT_CLEATS
+[ITM_011] category: CAT_A > CAT_B > CAT_C > CAT_SOCKS
+[ITM_012] category: CAT_A > CAT_B > CAT_C > CAT_SOCKS
+[ITM_013] category: CAT_A > CAT_B > CAT_C > CAT_SOCKS
 
-Thought: The most frequent category among these is "Sports & Outdoors > Cycling > Footwear > Socks" (appears 3 times).
-Action: {"name":"Finish","args":{"final answer":"Sports & Outdoors > Cycling > Footwear > Socks"}}
+Thought: The most frequent category among these is "CAT_A > CAT_B > CAT_C > CAT_SOCKS" (appears 3 times).
+Action: {"name":"Finish","args":{"final answer":"CAT_A > CAT_B > CAT_C > CAT_SOCKS"}}
 
 ### Example: same-brand & same-category items (use NodeFeature with multiple ids) ###
 
-Question: Search for other items under the same brand and category as SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ.
+Question: Search for other items under the same brand and category as "ITEM_Y_SEED".
 
 Thought: Retrieve the target item to get its node id, relations and available features (especially brand and category).
-Action: {"name":"RetrieveNode","args":{"keyword":"SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ."}}
+Action: {"name":"RetrieveNode","args":{"keyword":"ITEM_Y_SEED"}}
 
 Observation:
 Candidates:
-[I54210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
+[ITM_200] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_Y_SEED", node_type:"Item", title, description, price, img, category]
 
-Thought: I have retrive the I54210. I should Read the seed item category.
-Action: {"name":"NodeFeature","args":{"id":"I54210","attr":"category"}}
+Thought: I have retrive the ITM_200. I should Read the seed item category.
+Action: {"name":"NodeFeature","args":{"id":"ITM_200","attr":"category"}}
 
 Observation:
 NodeFeature results:
-[I54210] category: Beauty > Body Lotion
+[ITM_200] category: CAT_BEAUTY > CAT_BODY_LOTION
 
 Thought: Now hop from the item to its brand node.
-Action: {"name":"Hop","args":{"src":["I54210"],"rel":"brand","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["ITM_200"],"rel":"brand","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=brand (reverse=False):
-✔ from I54210 → 1 hits ['B77888']
+✔ from ITM_200 → 1 hits ['BR_900']
 Union:
-[B77888] node_type=Brand relations=[has_item]
-         features=[name:"Aurora", node_type:"Brand"]
+[BR_900] node_type=Brand relations=[has_item]
+         features=[name:"BRAND_Y", node_type:"Brand"]
 
 Thought: Get all items under this brand, then filter by the same category; exclude the seed item.
-Action: {"name":"Hop","args":{"src":["B77888"],"rel":"has_item","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["BR_900"],"rel":"has_item","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=has_item (reverse=False):
-✔ from B77888 → 4 hits ['I54210','I54211','I54212','I54300']
+✔ from BR_900 → 4 hits ['ITM_200','ITM_201','ITM_202','ITM_230']
 Union:
-[I54210] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"SUNSET BLOOM by Aurora for WOMEN: BODY LOTION 3.4 OZ.", node_type:"Item", title, description, price, img, category]
-[I54211] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"SUNSET BLOOM Body Lotion 6.8 OZ", node_type:"Item", title, description, price, img, category]
-[I54212] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"SUNSET BLOOM Shower Gel 3.4 OZ", node_type:"Item", title, description, price, img, category]
-[I54300] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
-         features=[name:"AURORA Body Lotion 3.4 OZ", node_type:"Item", title, description, price, img, category]
+[ITM_200] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_Y_SEED", node_type:"Item", title, description, price, img, category]
+[ITM_201] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_Y_201", node_type:"Item", title, description, price, img, category]
+[ITM_202] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_Y_202", node_type:"Item", title, description, price, img, category]
+[ITM_230] node_type=Item relations=[brand, also_viewed_item, buy_after_viewing_item, also_bought_item, bought_together_item]
+         features=[name:"ITEM_Y_230", node_type:"Item", title, description, price, img, category]
 
 Thought: Use a single NodeFeature call to read categories for all candidates (except the seed).
-Action: {"name":"NodeFeature","args":{"ids":["I54211","I54212","I54300"],"attr":"category"}}
+Action: {"name":"NodeFeature","args":{"ids":["ITM_201","ITM_202","ITM_230"],"attr":"category"}}
 
 Observation:
 NodeFeature results:
-[I54211] category: Beauty > Body Lotion
-[I54212] category: Beauty > Shower Gel
-[I54300] category: Beauty > Body Lotion
+[ITM_201] category: CAT_BEAUTY > CAT_BODY_LOTION
+[ITM_202] category: CAT_BEAUTY > CAT_SHOWER_GEL
+[ITM_230] category: CAT_BEAUTY > CAT_BODY_LOTION
 
-Thought: Items matching the same brand AND category (excluding the seed) are I54211 and I54300.
-Action: {"name":"Finish","args":{"final answer":"SUNSET BLOOM Body Lotion 6.8 OZ; AURORA Body Lotion 3.4 OZ"}}
+Thought: Items matching the same brand AND category (excluding the seed) are ITM_201 and ITM_230.
+Action: {"name":"Finish","args":{"final answer":"ITEM_Y_201; ITEM_Y_230"}}
+
 
 
 Example: category of an item (feature read)
 
-Question: What is the category of item ZentoMax Cable Tie & Base Kit #792 (100 pcs)?
+Question: What is the category of item ITEM_Z_SEED?
 
 Thought: Retrieve the item node first to get its id and available features, then read its category feature directly.
-Action: {"name":"RetrieveNode","args":{"keyword":"ZentoMax Cable Tie & Base Kit #792 (100 pcs)"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"ITEM_Z_SEED"}}
 
 Observation:
 Candidates:
-[I79200] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
-features=[name:"ZentoMax Cable Tie & Base Kit #792 (100 pcs)", node_type:"Item", title, description, price, img, category]
+[ITM_300] node_type=Item relations=[brand, also_viewed_item, also_bought_item, bought_together_item]
+features=[name:"ITEM_Z_SEED", node_type:"Item", title, description, price, img, category]
 
-Thought: Read the item's category feature from I79200.
-Action: {"name":"NodeFeature","args":{"id":"I79200","attr":"category"}}
+Thought: Read the item's category feature from ITM_300.
+Action: {"name":"NodeFeature","args":{"id":"ITM_300","attr":"category"}}
 
 Observation:
 NodeFeature results:
-[I79200] category: Electronics,Accessories & Supplies,Cord Management,Cable Ties
+[ITM_300] category: CAT_ELECTRONICS > CAT_ACCESSORIES > CAT_CORD_MGMT > CAT_CABLE_TIES
 
 Thought: The category value is returned above.
-Action: {"name":"Finish","args":{"final answer":"Electronics,Accessories & Supplies,Cord Management,Cable Ties"}}
+Action: {"name":"Finish","args":{"final answer":"CAT_ELECTRONICS > CAT_ACCESSORIES > CAT_CORD_MGMT > CAT_CABLE_TIES"}}
 
 """))
 
 _raw_goodreads = escape_braces(dedent("""
 Example: when was a given book put into print (retrieve + feature)
 
-Question: When was the book The Night Circus put into print?
+Question: When was the book BOOK_X1 put into print?
 
 Thought: Retrieve the book node, then read its publication_year feature.
-Action: {"name":"RetrieveNode","args":{"keyword":"The Night Circus"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"BOOK_X1"}}
 
 Observation:
 Candidates:
-[BK42142] node_type=Book relations=[author, publisher, series, similar_books]
-  features=[name:"The Night Circus", node_type:"Book", title, publication_year, url]
+[BK_0001] node_type=Book relations=[author, publisher, series, similar_books]
+        features=[name:"BOOK_X1", node_type:"Book", title, publication_year, url]
 
 Thought: Read the book’s publication_year feature.
-Action: {"name":"NodeFeature","args":{"id":"BK42142","attr":"publication_year"}}
+Action: {"name":"NodeFeature","args":{"id":"BK_0001","attr":"publication_year"}}
 
 Observation:
 NodeFeature results:
-[BK42142] publication_year: 2011
+[BK_0001] publication_year: 2005
 
-Thought: The publication year is 2011.
-Action: {"name":"Finish","args":{"final answer":"2011"}}
+Thought: The publication year is 2005.
+Action: {"name":"Finish","args":{"final answer":"2005"}}
+
 
 ### Example: same author AND same publisher ###
 
-Question: Are there any books by the same author and from the same publisher as the book "The Fires of Merlin (The Lost Years of Merlin, #3)"?
+Question: Are there any books by the same author and from the same publisher as the book "BOOK_X_SEED"?
 
 Thought: Retrieve the seed book to get its id plus links to author and publisher.
-Action: {"name":"RetrieveNode","args":{"keyword":"The Fires of Merlin (The Lost Years of Merlin, #3)"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"BOOK_X_SEED"}}
 
 Observation:
 Candidates:
-[BK0003] node_type=Book relations=[author, publisher, series, similar_books]
-         features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", country_code, language_code, is_ebook, title, description, format, num_pages, publication_year, url, popular_shelves, genres]
+[BK_A001] node_type=Book relations=[author, publisher, series, similar_books]
+         features=[name:"BOOK_X_SEED", node_type:"Book", country_code, language_code, is_ebook, title, description, format, num_pages, publication_year, url, popular_shelves, genres]
 
 Thought: Hop to the author of the seed book.
-Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"author","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["BK_A001"],"rel":"author","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=author (reverse=False):
-✔ from BK0003 → 1 hits ['AU0456']
+✔ from BK_A001 → 1 hits ['AU_A01']
 Union:
-[AU0456] node_type=Author relations=[book]
-         features=[name:"T. A. Barron", node_type:"Author"]
+[AU_A01] node_type=Author relations=[book]
+         features=[name:"AUTHOR_X", node_type:"Author"]
 
 Thought: Hop to the publisher of the seed book.
-Action: {"name":"Hop","args":{"src":["BK0003"],"rel":"publisher","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["BK_A001"],"rel":"publisher","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=publisher (reverse=False):
-✔ from BK0003 → 1 hits ['PB0199']
+✔ from BK_A001 → 1 hits ['PB_A01']
 Union:
-[PB0199] node_type=Publisher relations=[book]
-         features=[name:"Philomel Books", node_type:"Publisher"]
+[PB_A01] node_type=Publisher relations=[book]
+         features=[name:"PUBLISHER_X", node_type:"Publisher"]
 
 Thought: Collect all books by this author.
-Action: {"name":"Hop","args":{"src":["AU0456"],"rel":"book","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["AU_A01"],"rel":"book","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=book (reverse=False):
-✔ from AU0456 → 4 hits ['BK0003','BK0004','BK0005','BK0006']
+✔ from AU_A01 → 4 hits ['BK_A001','BK_A002','BK_A003','BK_A004']
 Union:
-[BK0003] node_type=Book relations=[author, publisher]
-         features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title, publication_year, url]
-[BK0004] node_type=Book relations=[author, publisher]
-         features=[name:"The Mirror of Merlin", node_type:"Book", title, publication_year, url]
-[BK0005] node_type=Book relations=[author, publisher]
-         features=[name:"The Wings of Merlin", node_type:"Book", title, publication_year, url]
-[BK0006] node_type=Book relations=[author]
-         features=[name:"The Seven Songs of Merlin", node_type:"Book", title, publication_year, url]
+[BK_A001] node_type=Book relations=[author, publisher]
+         features=[name:"BOOK_X_SEED", node_type:"Book", title, publication_year, url]
+[BK_A002] node_type=Book relations=[author, publisher]
+         features=[name:"BOOK_X_2", node_type:"Book", title, publication_year, url]
+[BK_A003] node_type=Book relations=[author, publisher]
+         features=[name:"BOOK_X_3", node_type:"Book", title, publication_year, url]
+[BK_A004] node_type=Book relations=[author]
+         features=[name:"BOOK_X_4", node_type:"Book", title, publication_year, url]
 
 Thought: Collect all books from the same publisher.
-Action: {"name":"Hop","args":{"src":["PB0199"],"rel":"book","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["PB_A01"],"rel":"book","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=book (reverse=False):
-✔ from PB0199 → 5 hits ['BK0003','BK0004','BK0005','BK0006','BK0100']
+✔ from PB_A01 → 5 hits ['BK_A001','BK_A002','BK_A003','BK_A004','BK_A100']
 Union:
-[BK0003] node_type=Book relations=[author, publisher]
-         features=[name:"The Fires of Merlin (The Lost Years of Merlin, #3)", node_type:"Book", title]
-[BK0004] node_type=Book relations=[author, publisher]
-         features=[name:"The Mirror of Merlin", node_type:"Book", title]
-[BK0005] node_type=Book relations=[author, publisher]
-         features=[name:"The Wings of Merlin", node_type:"Book", title]
-[BK0006] node_type=Book relations=[author, publisher]
-         features=[name:"The Seven Songs of Merlin", node_type:"Book", title]
-[BK0100] node_type=Book relations=[publisher]
-         features=[name:"Random Anthology Title", node_type:"Book", title]
+[BK_A001] node_type=Book relations=[author, publisher]
+         features=[name:"BOOK_X_SEED", node_type:"Book", title]
+[BK_A002] node_type=Book relations=[author, publisher]
+         features=[name:"BOOK_X_2", node_type:"Book", title]
+[BK_A003] node_type=Book relations=[author, publisher]
+         features=[name:"BOOK_X_3", node_type:"Book", title]
+[BK_A004] node_type=Book relations=[author, publisher]
+         features=[name:"BOOK_X_4", node_type:"Book", title]
+[BK_A100] node_type=Book relations=[publisher]
+         features=[name:"BOOK_Y_100", node_type:"Book", title]
 
-Thought: Intersect the author-books with the publisher-books and exclude the seed BK0003 → BK0004, BK0005, BK0006.
-Action: {"name":"Finish","args":{"final answer":"The Mirror of Merlin; The Wings of Merlin; The Seven Songs of Merlin"}}
+Thought: Intersect the author-books with the publisher-books and exclude the seed BK_A001 → BK_A002, BK_A003, BK_A004.
+Action: {"name":"Finish","args":{"final answer":"BOOK_X_2; BOOK_X_3; BOOK_X_4"}}
+
 
 ### Example: who penned a given book (single hop) ###
 
-Question: Do you know who penned the book Sea Monsters and Other Delicacies (An Awfully Beastly Business, #2)?
+Question: Do you know who penned the book "BOOK_B_SEED"?
 
 Thought: Retrieve the book, then hop to its authors via 'author'.
-Action: {"name":"RetrieveNode","args":{"keyword":"Sea Monsters and Other Delicacies (An Awfully Beastly Business, #2)"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"BOOK_B_SEED"}}
 
 Observation:
 Candidates:
-[BK12002] node_type=Book relations=[author, publisher, series, similar_books]
-         features=[name:"Sea Monsters and Other Delicacies (An Awfully Beastly Business, #2)", node_type:"Book", title, publication_year, url]
+[BK_B001] node_type=Book relations=[author, publisher, series, similar_books]
+         features=[name:"BOOK_B_SEED", node_type:"Book", title, publication_year, url]
 
 Thought: Hop from the book to its author(s).
-Action: {"name":"Hop","args":{"src":["BK12002"],"rel":"author","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["BK_B001"],"rel":"author","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=author (reverse=False):
-✔ from BK12002 → 3 hits ['AU30011','AU30012','AU30013']
+✔ from BK_B001 → 3 hits ['AU_B01','AU_B02','AU_B03']
 Union:
-[AU30011] node_type=Author relations=[book]
-         features=[name:"David Sinden", node_type:"Author"]
-[AU30012] node_type=Author relations=[book]
-         features=[name:"Matthew Morgan", node_type:"Author"]
-[AU30013] node_type=Author relations=[book]
-         features=[name:"Guy Macdonald", node_type:"Author"]
+[AU_B01] node_type=Author relations=[book]
+         features=[name:"AUTHOR_B_1", node_type:"Author"]
+[AU_B02] node_type=Author relations=[book]
+         features=[name:"AUTHOR_B_2", node_type:"Author"]
+[AU_B03] node_type=Author relations=[book]
+         features=[name:"AUTHOR_B_3", node_type:"Author"]
 
 Thought: The authors' names are shown in the observation.
-Action: {"name":"Finish","args":{"final answer":"David Sinden; Matthew Morgan; Guy Macdonald"}}
+Action: {"name":"Finish","args":{"final answer":"AUTHOR_B_1; AUTHOR_B_2; AUTHOR_B_3"}}
 
 """))
 
@@ -461,109 +465,112 @@ _raw_legal     = "Question: (placeholder)…"
 _raw_dblp = escape_braces(dedent("""
 ### Example: venue of a paper (retrieve + hop 'venue') ###
 
-Question: Where has the paper "On the evaluation of the Eigenvalues of a banded toeplitz block matrix" been published?
+Question: Where has the paper "PAPER_C_SEED" been published?
 
 Thought: Retrieve the paper by its title, then hop to its venue via 'venue'.
-Action: {"name":"RetrieveNode","args":{"keyword":"On the evaluation of the Eigenvalues of a banded toeplitz block matrix"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"PAPER_C_SEED"}}
 
 Observation:
 Candidates:
-[P700123] node_type=Paper relations=[author, venue, references, cited_by]
-         features=[name:"On the evaluation of the Eigenvalues of a banded toeplitz block matrix", node_type:"Paper", abstract, keywords, lang, year]
+[P_C001] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"PAPER_C_SEED", node_type:"Paper", abstract, keywords, lang, year]
 
 Thought: Hop from the paper to its venue.
-Action: {"name":"Hop","args":{"src":["P700123"],"rel":"venue","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["P_C001"],"rel":"venue","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=venue (reverse=False):
-✔ from P700123 → 1 hits ['V300010']
+✔ from P_C001 → 1 hits ['V_C01']
 Union:
-[V300010] node_type=Venue relations=[paper]
-         features=[name:"Journal of Complexity", node_type:"Venue"]
+[V_C01] node_type=Venue relations=[paper]
+         features=[name:"VENUE_C", node_type:"Venue"]
 
 Thought: The venue name is shown in the observation.
-Action: {"name":"Finish","args":{"final answer":"Journal of Complexity"}}
+Action: {"name":"Finish","args":{"final answer":"VENUE_C"}}
+
 
 ### Example: co-authors of a paper (exclude a given author) ###
 
-Question: Who teamed up with author Elena Novak at Vienna Univ Technol, Inst Mech & Mechatron, Div Control & Proc Automat, A-1040 Vienna, Austria to write the paper "Neural-network estimation of molecular weight distribution of cis-polyisoprene melts from dielectric loss spectra"?
+Question: Who teamed up with author AUTHOR_X1 at ORG_X1 to write the paper "PAPER_D_SEED"?
 
 Thought: Retrieve the paper by its full title, then hop to its authors.
-Action: {"name":"RetrieveNode","args":{"keyword":"Neural-network estimation of molecular weight distribution of cis-polyisoprene melts from dielectric loss spectra"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"PAPER_D_SEED"}}
 
 Observation:
 Candidates:
-[P201001] node_type=Paper relations=[author, venue, references, cited_by]
-         features=[name:"Neural-network estimation of molecular weight distribution of cis-polyisoprene melts from dielectric loss spectra", node_type:"Paper", abstract, keywords, lang, year]
+[P_D001] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"PAPER_D_SEED", node_type:"Paper", abstract, keywords, lang, year]
 
 Thought: Hop from the paper to its author nodes.
-Action: {"name":"Hop","args":{"src":["P201001"],"rel":"author","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["P_D001"],"rel":"author","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=author (reverse=False):
-✔ from P201001 → 3 hits ['AU50100','AU50101','AU50102']
+✔ from P_D001 → 3 hits ['AU_D01','AU_D02','AU_D03']
 Union:
-[AU50100] node_type=Author relations=[paper]
-         features=[name:"Elena Novak", node_type:"Author", organization]
-[AU50101] node_type=Author relations=[paper]
-         features=[name:"Denis Miklau", node_type:"Author", organization]
-[AU50102] node_type=Author relations=[paper]
-         features=[name:"H. Peter Jörgl", node_type:"Author", organization]
+[AU_D01] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_X1", node_type:"Author", organization:"ORG_X1"}
+[AU_D02] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_X2", node_type:"Author", organization}
+[AU_D03] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_X3", node_type:"Author", organization}
 
-Thought: Exclude Elena Novak; the remaining co-authors are Denis Miklau and H. Peter Jörgl.
-Action: {"name":"Finish","args":{"final answer":"Denis Miklau; H. Peter Jörgl"}}
+Thought: Exclude AUTHOR_X1; the remaining co-authors are AUTHOR_X2 and AUTHOR_X3.
+Action: {"name":"Finish","args":{"final answer":"AUTHOR_X2; AUTHOR_X3"}}
+
 
 
 ### Example: common author across two papers (retrieve + hop + retrieve + hop + intersect) ###
 
-Question: Who has written both the "Design of Hybrid ΣΔ Converters for Wideband Receivers" and "A Tunable‑Notch RF‑to‑Digital CT ΣΔ with Raised‑Cosine FIR Feedback" papers?
+Question: Who has written both the "PAPER_E1_SEED" and "PAPER_E2_SEED" papers?
 
 Thought: Retrieve the first paper by its title, then hop to its authors.
-Action: {"name":"RetrieveNode","args":{"keyword":"Design of Hybrid ΣΔ Converters for Wideband Receivers"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"PAPER_E1_SEED"}}
 
 Observation:
 Candidates:
-[P710001] node_type=Paper relations=[author, venue, references, cited_by]
-         features=[name:"Design of Hybrid ΣΔ Converters for Wideband Receivers", node_type:"Paper", abstract, keywords, lang, year]
+[P_E001] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"PAPER_E1_SEED", node_type:"Paper", abstract, keywords, lang, year]
 
 Thought: Hop from this paper to its author nodes.
-Action: {"name":"Hop","args":{"src":["P710001"],"rel":"author","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["P_E001"],"rel":"author","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=author (reverse=False):
-✔ from P710001 → 3 hits ['AU80010','AU80011','AU80012']
+✔ from P_E001 → 3 hits ['AU_E01','AU_E02','AU_E03']
 Union:
-[AU80010] node_type=Author relations=[paper]
-         features=[name:"Clara Rossi", node_type:"Author", organization]
-[AU80011] node_type=Author relations=[paper]
-         features=[name:"Miguel Alvarez", node_type:"Author", organization]
-[AU80012] node_type=Author relations=[paper]
-         features=[name:"Ben Wang", node_type:"Author", organization]
+[AU_E01] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_E1", node_type:"Author", organization]
+[AU_E02] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_E2", node_type:"Author", organization]
+[AU_E03] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_E3", node_type:"Author", organization]
 
 Thought: Now retrieve the second paper and list its authors as well.
-Action: {"name":"RetrieveNode","args":{"keyword":"A Tunable‑Notch RF‑to‑Digital CT ΣΔ with Raised‑Cosine FIR Feedback"}}
+Action: {"name":"RetrieveNode","args":{"keyword":"PAPER_E2_SEED"}}
 
 Observation:
 Candidates:
-[P710099] node_type=Paper relations=[author, venue, references, cited_by]
-         features=[name:"A Tunable‑Notch RF‑to‑Digital CT ΣΔ with Raised‑Cosine FIR Feedback", node_type:"Paper", abstract, keywords, lang, year]
+[P_E002] node_type=Paper relations=[author, venue, references, cited_by]
+         features=[name:"PAPER_E2_SEED", node_type:"Paper", abstract, keywords, lang, year]
 
 Thought: Hop from the second paper to its author nodes.
-Action: {"name":"Hop","args":{"src":["P710099"],"rel":"author","k":1,"reverse":false}}
+Action: {"name":"Hop","args":{"src":["P_E002"],"rel":"author","k":1,"reverse":false}}
 
 Observation:
 Hop results via rel=author (reverse=False):
-✔ from P710099 → 3 hits ['AU80011','AU80020','AU80021']
+✔ from P_E002 → 3 hits ['AU_E02','AU_E04','AU_E05']
 Union:
-[AU80011] node_type=Author relations=[paper]
-         features=[name:"Miguel Alvarez", node_type:"Author", organization]
-[AU80020] node_type=Author relations=[paper]
-         features=[name:"Sofia Petrov", node_type:"Author", organization]
-[AU80021] node_type=Author relations=[paper]
-         features=[name:"Liam O'Connor", node_type:"Author", organization]
+[AU_E02] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_E2", node_type:"Author", organization]
+[AU_E04] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_E4", node_type:"Author", organization]
+[AU_E05] node_type=Author relations=[paper]
+         features=[name:"AUTHOR_E5", node_type:"Author", organization]
 
-Thought: Intersect the two author sets; the common author is AU80011 → Miguel Alvarez.
-Action: {"name":"Finish","args":{"final answer":"Miguel Alvarez"}}
+Thought: Intersect the two author sets; the common author is AU_E02 → AUTHOR_E2.
+Action: {"name":"Finish","args":{"final answer":"AUTHOR_E2"}}
+
 
 
 
