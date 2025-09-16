@@ -64,7 +64,8 @@ You will answer a question by reasoning **step‑by‑step**.
 At each step, follow the **Phase‑Contract** appended at the end of the prompt:
 • **THOUGHT** → output exactly one line: `Thought: ...` (plain text, no braces). Do not output any JSON or Action here.
 • **ACTION** → output exactly **one** JSON object on a single line.
-• **REFLECTION** → output exactly two lines: `Reflection: ...` (≤2 sentences) + **one** corrected Action JSON.
+• **REFLECTION THOUGHT** → output exactly one lines: `REFLECTION Thought: ...` (plain text, no braces). Do not output any JSON or Action here..
+• **REFLECTION ACTION**  → output exactly one lines: one** corrected Action JSON.
 
 Currently you can use **Four** graph functions
 
