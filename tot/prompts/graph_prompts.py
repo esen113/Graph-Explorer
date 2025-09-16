@@ -491,6 +491,8 @@ Action: {"name":"Finish","args":{"final answer":"VENUE_C"}}
 
 ### Example: co-authors of a paper (exclude a given author) ###
 
+### Example: co-authors of a paper (exclude a given author) ###
+
 Question: Who teamed up with author AUTHOR_X1 at ORG_X1 to write the paper "PAPER_D_SEED"?
 
 Thought: Retrieve the paper by its full title, then hop to its authors.
@@ -509,14 +511,15 @@ Hop results via rel=author (reverse=False):
 ✔ from P_D001 → 3 hits ['AU_D01','AU_D02','AU_D03']
 Union:
 [AU_D01] node_type=Author relations=[paper]
-         features=[name:"AUTHOR_X1", node_type:"Author", organization:"ORG_X1"}
+         features=[name:"AUTHOR_X1", node_type:"Author", organization]
 [AU_D02] node_type=Author relations=[paper]
-         features=[name:"AUTHOR_X2", node_type:"Author", organization}
+         features=[name:"AUTHOR_X2", node_type:"Author", organization]
 [AU_D03] node_type=Author relations=[paper]
-         features=[name:"AUTHOR_X3", node_type:"Author", organization}
+         features=[name:"AUTHOR_X3", node_type:"Author", organization]
 
 Thought: Exclude AUTHOR_X1; the remaining co-authors are AUTHOR_X2 and AUTHOR_X3.
 Action: {"name":"Finish","args":{"final answer":"AUTHOR_X2; AUTHOR_X3"}}
+
 
 
 
