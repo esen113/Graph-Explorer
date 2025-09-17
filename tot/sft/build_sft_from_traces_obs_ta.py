@@ -94,22 +94,30 @@ def gather_prev_ta(steps, upto_idx, n_prev_steps):
 
 def gather_prev_interleaved(steps, upto_idx, n_prev_steps):
     """
-    Strictly interleaved window of the last N steps BEFORE `upto_idx`,
-    each step rendered as Observation -> Thought -> Action (if present).
+    Strict chronological window of the last N steps BEFORE `upto_idx`,
+    each step rendered as Thought -> Action -> Observation (if present).
+    Also avoids duplicating the 'Observation:' prefix if it's already present.
     """
     start = max(0, upto_idx - n_prev_steps)
     rows = []
     for s in steps[start:upto_idx]:
-        if s.get("observation"):
-            rows.append("Observation:\n" + s["observation"].strip())
+        # Thought
         if s.get("thought"):
             rows.append(sanitize_one_line_thought(s["thought"]))
+        # Action
         if s.get("action"):
             try:
                 j = ensure_single_line_json(s["action"])
             except Exception:
                 j = s["action"].strip()
             rows.append("Action: " + j)
+        # Observation (avoid double prefix)
+        if s.get("observation"):
+            ob = (s["observation"] or "").strip()
+            if ob.startswith("Observation:"):
+                rows.append(ob)
+            else:
+                rows.append("Observation:\n" + ob)
     return "\n".join(rows).strip()
 
 def build_user(question, prev_obs_block, prev_ta_block):
