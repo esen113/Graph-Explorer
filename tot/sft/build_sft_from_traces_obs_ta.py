@@ -1,0 +1,211 @@
+
+import json, re, textwrap
+from pathlib import Path
+import importlib.util
+
+PHASE_CONTRACTS = {
+    "thought": "Output exactly ONE line: 'Thought: ...'. No JSON/Action/Observation, no code fences.",
+    "action": "Output exactly ONE JSON object on a single line (no prefixes, no code fences). Allowed names: RetrieveNode | Hop | NodeFeature | Finish.",
+    "reflection_thought": "Output exactly ONE line Thought (reflection): why the last step failed and the smallest next fix. Do NOT output JSON.",
+    "reflection_action": "Output exactly ONE corrected Action JSON on a single line (no prefixes, no code fences). Allowed names: RetrieveNode | Hop | NodeFeature | Finish.",
+    "final_text": "Output ONLY the final answer as plain text (no explanation).",
+    "final_action": "Output exactly ONE Finish JSON on a single line (no prefixes, no code fences), e.g. {\"name\":\"Finish\",\"args\":{\"final answer\":\"...\"}}."
+}
+
+def load_prompts(prompt_py):
+    GRAPH_DEFINITION, GRAPH_AGENT_INSTRUCTION = {}, ""
+    if prompt_py:
+        spec = importlib.util.spec_from_file_location("graph_prompts_min", prompt_py)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore
+        GRAPH_DEFINITION = getattr(mod, "GRAPH_DEFINITION", {})
+        # Allow either variable name: _GRAPH_AGENT_INSTRUCTION or GRAPH_AGENT_INSTRUCTION
+        GRAPH_AGENT_INSTRUCTION = getattr(mod, "_GRAPH_AGENT_INSTRUCTION", "") or getattr(mod, "GRAPH_AGENT_INSTRUCTION", "")
+    return GRAPH_DEFINITION, GRAPH_AGENT_INSTRUCTION
+
+def sanitize_one_line_thought(s: str) -> str:
+    if not isinstance(s, str): s = str(s)
+    m = re.search(r'(?im)^\s*thought\s*:\s*(.*)$', s)
+    core = m.group(1).strip() if m else s.strip()
+    core = re.split(r'(?:\n|Action\s*:|Observation\s*:|Reflection\s*:)', core)[0].strip()
+    return "Thought: " + core
+
+def ensure_single_line_json(s: str) -> str:
+    # strip code fences / prefixes
+    t = s.strip()
+    t = re.sub(r'^\s*```[a-zA-Z0-9_-]*\s*', '', t)
+    t = re.sub(r'\s*```\s*$', '', t)
+    t = re.sub(r'^\s*(Action|动作|行动)\s*:\s*', '', t, flags=re.I)
+    # extract first balanced JSON block
+    stack = []
+    start = None
+    for i,ch in enumerate(t):
+        if ch == '{':
+            if not stack: start = i
+            stack.append('{')
+        elif ch == '}':
+            if stack:
+                stack.pop()
+                if not stack and start is not None:
+                    t = t[start:i+1]
+                    break
+    # quick validation
+    obj = json.loads(t)
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+def render_system(mode, full_instruction, include_graph_def, graph_def_text):
+    parts = []
+    if full_instruction:
+        parts.append(full_instruction.strip())
+    parts.append(PHASE_CONTRACTS[mode])
+    if include_graph_def and graph_def_text:
+        parts.append("Definition of the graph:\n" + graph_def_text.strip())
+    return "\n\n".join(parts)
+
+def gather_prev_obs(steps, upto_idx, n_prev_obs):
+    obs = [s["observation"] for s in steps[:upto_idx] if "observation" in s]
+    if n_prev_obs <= 0: return ""
+    take = obs[-n_prev_obs:]
+    if not take: return ""
+    return "Latest Observation(s):\n" + "\n\n".join(take)
+
+def gather_prev_ta(steps, upto_idx, n_prev_ta):
+    # Strict anti-leak: gather only from steps strictly before the target index
+    TA = []
+    for s in steps[:upto_idx]:
+        if "thought" in s and s["thought"].strip():
+            TA.append(s["thought"].strip())
+        if "action" in s and s["action"].strip():
+            # normalize action to single-line JSON, then prefix for readability
+            try:
+                j = ensure_single_line_json(s["action"])
+            except Exception:
+                j = s["action"].strip()
+            TA.append("Action: " + j)
+    if n_prev_ta <= 0 or not TA: return ""
+    # cap: each TA element is one line; keep last n_prev_ta elements
+    take = TA[-n_prev_ta:]
+    return "Recent Thought/Action:\n" + "\n".join(take)
+
+def build_user(question, prev_obs_block, prev_ta_block):
+    parts = [f"Question: {question.strip()}"]
+    if prev_obs_block:
+        parts.append(prev_obs_block)
+    if prev_ta_block:
+        parts.append(prev_ta_block)
+    return "\n\n".join(parts)
+
+def extract_final(rec):
+    # Prefer last Finish action; if none, fall back to last thought/action
+    finish_json = None
+    final_answer_text = None
+    for s in rec.get("steps", []):
+        if "action" in s:
+            try:
+                obj = json.loads(ensure_single_line_json(s["action"]))
+                if obj.get("name") == "Finish":
+                    finish_json = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                    args = obj.get("args", {})
+                    if isinstance(args, dict) and "final answer" in args:
+                        final_answer_text = str(args["final answer"])
+            except Exception:
+                pass
+    return finish_json, final_answer_text
+
+def write_jsonl(path, rows):
+    with open(path, "w", encoding="utf-8") as fp:
+        for r in rows:
+            fp.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--traj", required=True, help="NDJSON of trajectories with 'steps' list")
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--prompt-py", required=False, default="", help="prompt module that defines GRAPH_DEFINITION and _GRAPH_AGENT_INSTRUCTION")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--modes", nargs="+", default=["thought","action","final_action"])
+    ap.add_argument("--system-mode", choices=["thin","full"], default="thin")
+    ap.add_argument("--include-graph-def", action="store_true")
+    ap.add_argument("--n-prev-obs", type=int, default=1)
+    # NEW: add user-context switch and window size for TA
+    ap.add_argument("--user-context", choices=["obs","obs+ta"], default="obs")
+    ap.add_argument("--n-prev-ta", type=int, default=2, help="How many recent Thought/Action lines to include (strictly before target step) when user-context=obs+ta")
+    ap.add_argument("--strict-anti-leak", action="store_true", help="Drop any sample whose assistant text appears in the user block")
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+
+    GD, GAI = load_prompts(args.prompt_py)
+    graph_def_text = GD.get(args.dataset, "")
+    full_instruction = GAI if args.system_mode == "full" else ""
+
+    # Accumulators per mode
+    buckets = {m: [] for m in args.modes}
+
+    with open(args.traj, "r", encoding="utf-8") as fp:
+        for line in fp:
+            if not line.strip(): continue
+            rec = json.loads(line)
+            steps = rec.get("steps", [])
+            if not isinstance(steps, list) or not steps: continue
+            q = rec.get("question", "").strip()
+
+            # Iterate steps, build per-step samples
+            for i, st in enumerate(steps):
+                if "thought" in st and "thought" in args.modes:
+                    sys_txt = render_system("thought", full_instruction, args.include_graph_def, graph_def_text)
+                    prev_obs = gather_prev_obs(steps, i, args.n_prev_obs)
+                    prev_ta = gather_prev_ta(steps, i, args.n_prev_ta) if args.user_context == "obs+ta" else ""
+                    user_txt = build_user(q, prev_obs, prev_ta)
+                    tgt = sanitize_one_line_thought(st["thought"])
+                    if args.strict_anti_leak and tgt in user_txt: continue
+                    buckets["thought"].append({"conversations":[{"from":"system","value":sys_txt},{"from":"user","value":user_txt},{"from":"assistant","value":tgt}]})
+
+                if "action" in st and "action" in args.modes:
+                    sys_txt = render_system("action", full_instruction, args.include_graph_def, graph_def_text)
+                    prev_obs = gather_prev_obs(steps, i, args.n_prev_obs)
+                    prev_ta = gather_prev_ta(steps, i, args.n_prev_ta) if args.user_context == "obs+ta" else ""
+                    user_txt = build_user(q, prev_obs, prev_ta)
+                    try:
+                        tgt = ensure_single_line_json(st["action"])
+                    except Exception:
+                        continue
+                    if args.strict_anti_leak and tgt in user_txt: continue
+                    buckets["action"].append({"conversations":[{"from":"system","value":sys_txt},{"from":"user","value":user_txt},{"from":"assistant","value":tgt}]})
+
+            # Handle finals (single sample per record)
+            fin_json, fin_text = extract_final(rec)
+            if fin_text and "final_text" in args.modes:
+                sys_txt = render_system("final_text", full_instruction, args.include_graph_def, graph_def_text)
+                # For finals, include all prior observations; TA inclusion follows the same strict rule: all but the final Finish
+                # We'll simulate as if the target index is len(steps), so gather up to end; gather_prev_ta will still exclude current (none)
+                prev_obs = gather_prev_obs(steps, len(steps), args.n_prev_obs)
+                prev_ta = gather_prev_ta(steps, len(steps)-1, args.n_prev_ta) if args.user_context == "obs+ta" else ""  # -1 to avoid including final Finish if present
+                user_txt = build_user(q, prev_obs, prev_ta)
+                tgt = fin_text
+                if args.strict_anti_leak and tgt in user_txt: pass
+                else:
+                    buckets["final_text"].append({"conversations":[{"from":"system","value":sys_txt},{"from":"user","value":user_txt},{"from":"assistant","value":tgt}]})
+
+            if fin_json and "final_action" in args.modes:
+                sys_txt = render_system("final_action", full_instruction, args.include_graph_def, graph_def_text)
+                prev_obs = gather_prev_obs(steps, len(steps)-1, args.n_prev_obs)  # exclude final Finish observation if any
+                prev_ta = gather_prev_ta(steps, len(steps)-1, args.n_prev_ta) if args.user_context == "obs+ta" else ""
+                user_txt = build_user(q, prev_obs, prev_ta)
+                tgt = fin_json
+                if args.strict_anti_leak and tgt in user_txt: pass
+                else:
+                    buckets["final_action"].append({"conversations":[{"from":"system","value":sys_txt},{"from":"user","value":user_txt},{"from":"assistant","value":tgt}]})
+
+    # Write out
+    for m, rows in buckets.items():
+        if not rows: continue
+        out = Path(out_dir) / f"sft_{m}.jsonl"
+        with open(out, "w", encoding="utf-8") as fp:
+            for r in rows:
+                fp.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print("Wrote modes:", {k: len(v) for k,v in buckets.items()})
+    print("Out dir:", out_dir)
+if __name__ == "__main__":
+    main()
