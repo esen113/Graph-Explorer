@@ -39,7 +39,7 @@ assistant: {"relations": [
 
 KEYWORD_FEWSHOTS = (
   'Q: "What is the brand of item Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio?"\n'
-  'A: ["brand","brand","Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio"]\n'
+  'A: [""brand","Easy Provider Covert Acoustic Tube Earpiece 2 PIN for Motorola Radio"]\n'
 
   'Q: "What is the average price of items bought together with Tribest BPA Free Personal Blender, Compact Package (PB-150)?"\n'
   'A: ["items","Tribest BPA Free Personal Blender, Compact Package (PB-150)","price"]\n'
