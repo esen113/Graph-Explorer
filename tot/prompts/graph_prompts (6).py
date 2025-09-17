@@ -212,7 +212,7 @@ Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
 
 Question: What is the disease related to CFTR and located in sweat gland?
 
-Thought: Retrieve CFTR (a Gene).
+Thought: Retrieve CFTR.
 Action: {"name":"RetrieveNode","args":{"keyword":"CFTR"}}
 
 Observation: Candidates:
@@ -233,7 +233,7 @@ features=[name:"Chronic pancreatitis", node_type:"Disease"]
 [D_BRON] node_type=Disease relations=[Disease-associates-Gene]
 features=[name:"Bronchiectasis", node_type:"Disease"]
 
-Thought: Retrieve Sweat gland (an Anatomy).
+Thought: Retrieve Sweat gland.
 Action: {"name":"RetrieveNode","args":{"keyword":"Sweat gland"}}
 
 Observation: Candidates:
