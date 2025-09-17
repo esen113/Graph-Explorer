@@ -41,8 +41,6 @@ assistant: {"relations": [
 
 
 KEYWORD_FEWSHOTS = """
-Q: "Where has the paper 'On the evaluation of the Eigenvalues of a banded toeplitz block matrix' been published?"
-A: ["paper", "published On", "the evaluation of the Eigenvalues of a banded toeplitz block matrix"]
 
 Q: "Who has written both the \\"Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems\\" and \\"Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC\\" papers?"
 A: ["author", "Energy-Efficient Continuous-Time ΣΔ Modulators for Broadband Wireless Systems", "Reconfigurable RF-to-Digital CT ΣΔ Modulator with Tunable Notch and FIR-DAC"]
