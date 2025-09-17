@@ -437,8 +437,13 @@ Candidates:
 [BK42142] node_type=Book relations=[author, publisher, series, similar_books]
   features=[name:"The Night Circus", node_type:"Book", title, publication_year, url]
 
-Thought: Read the book’s publication_year feature.
-Action: {"name":"NodeFeature","args":{"id":"BK42142","attr":"publication_year"}}
+Thought: hop from the book to its publication_year.
+Action: {"name":"Hop","args":{"src":["BK42142"],"rel":"publication_year","k":1,"reverse":false}}
+Observation:
+        ERRO:rel_unknown: The relation is undefined in the whole graph.
+        
+Reflection Thought: publication_year is a feature instead of relation, I should try NodeFeature action intead of hop.
+Reflection Action: {"name":"NodeFeature","args":{"id":"BK42142","attr":"publication_year"}}
 
 Observation:
 NodeFeature results:
