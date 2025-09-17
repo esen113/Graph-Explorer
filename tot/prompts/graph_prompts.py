@@ -205,8 +205,40 @@ Union:
 
 Thought: we have find the compound set can treat DISEASE_X1 and compound set can treat DISEASE_X2. Intersect the two compound sets → **DRUG_X3 (CMP_103)** is common.
 Action: {"name":"Finish","args":{"final answer":"DRUG_X3"}}
+#Eample 3
+Question: Tell me about the symptoms of Xylospermia.
 
+Thought: Retrieve Xylospermia.
+Action: {"name":"RetrieveNode","args":{"keyword":"Xylospermia"}}
 
+Observation: Candidates:
+[DOID:9999999] relations=[Disease-presents-Symptom, Disease-associates-Gene]
+features=[name:"Xylospermia", node_type:"Disease"]
+
+Thought: Hop from Xylospermia to the symptoms it presents via "Disease-presents-Symptom" (k=1).
+Action: {"name":"Hop","args":{"src":["DOID:9999999"],"rel":"Disease-presents-Symptom","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Disease-presents-Symptom (reverse=false):
+✔ from DOID:9999999 → 7 hits ['C0021361','C0269040','C0026607','C0236817','C0036439','C0262028','C0017411']
+Union:
+[C0021361] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Male infertility", node_type:"Symptom"]
+[C0269040] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Low semen volume (Hypospermia)", node_type:"Symptom"]
+[C0026607] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Erectile dysfunction", node_type:"Symptom"]
+[C0236817] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Decreased libido", node_type:"Symptom"]
+[C0036439] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Scrotal swelling", node_type:"Symptom"]
+[C0262028] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Testicular pain", node_type:"Symptom"]
+[C0017411] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Gynecomastia", node_type:"Symptom"]
+
+Thought: I have the symptom set; I can finish with them.
+Action: {"name":"Finish","args":{"final answer":"Male infertility; Low semen volume (Hypospermia); Erectile dysfunction; Decreased libido; Scrotal swelling; Testicular pain; Gynecomastia"}}
 """))
 
 _raw_amazon = escape_braces(dedent("""
