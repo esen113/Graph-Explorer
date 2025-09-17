@@ -151,8 +151,13 @@ Union:
 [C0030054] node_type=Side_Effect relations=[Compound-causes-Side Effect]
            features=[name:"Bronchospasm", node_type:"Side_Effect"]
 
-Thought: I have the side effects; I can finish with them.
-Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, Dermatitis, Bronchospasm"}}
+Thought: Hop from Aspirin to the side effects it causes via "Compound-causes-Side Effect" (k=1).
+Action: {"name":"Hop","args":{"src":["DB00945"],"rel":"Compound-causes-Side Effect","k":1,"reverse":false}}
+Observation:
+     ERROR: duplicate_action: This action was executed before. Summarize what has been done and plan the next ste
+
+reflection Thought: I have the side effects; I can finish with them.
+reflection Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, Dermatitis, Bronchospasm"}}
 
 
 
