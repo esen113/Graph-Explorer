@@ -155,6 +155,9 @@ Thought: I have the side effects; I can finish with them.
 Action: {"name":"Finish","args":{"final answer":"Gastrointestinal hemorrhage, Dermatitis, Bronchospasm"}}
 
 
+
+
+
 ### Example: find a compound that treats BOTH Disease-A and Disease-B ###
 
 Question: Which compound can treat both Rheumatoid Arthritis and Asthma?
@@ -203,6 +206,92 @@ Union:
          features=[name:"Montelukast", node_type:"Compound"]
 Thought: we have find the compound set can treat Rheumatoid Arthritis and compound set can treat Asthma. Intersect the two compound sets → **Prednisone (DB00356)** is common.
 Action: {"name":"Finish","args":{"final answer":"Prednisone"}}
+
+
+
+
+Question: What is the disease related to CFTR and located in sweat gland?
+
+Thought: Retrieve CFTR (a Gene).
+Action: {"name":"RetrieveNode","args":{"keyword":"CFTR"}}
+
+Observation: Candidates:
+[GENE:CFTR] relations=[Disease-associates-Gene, Gene-participates-Biological Process, Gene-participates-Pathway]
+features=[name:"CFTR", node_type:"Gene"]
+
+Thought: From CFTR, hop to associated diseases via "Disease-associates-Gene" (k=1, reverse=True).
+Action: {"name":"Hop","args":{"src":["GENE:CFTR"],"rel":"Disease-associates-Gene","k":1,"reverse":true}}
+
+Observation:
+Hop results via rel=Disease-associates-Gene (reverse=True):
+✔ to GENE:CFTR ← 3 hits ['Cystic fibrosis', 'Chronic pancreatitis', 'Bronchiectasis']
+Union:
+[DOID:1485] node_type=Disease relations=[Disease-associates-Gene]
+features=[name:"Cystic fibrosis", node_type:"Disease"]
+[D_PAN] node_type=Disease relations=[Disease-associates-Gene]
+features=[name:"Chronic pancreatitis", node_type:"Disease"]
+[D_BRON] node_type=Disease relations=[Disease-associates-Gene]
+features=[name:"Bronchiectasis", node_type:"Disease"]
+
+Thought: Retrieve Sweat gland (an Anatomy).
+Action: {"name":"RetrieveNode","args":{"keyword":"Sweat gland"}}
+
+Observation: Candidates:
+[ANAT:SWG001] relations=[Anatomy-expresses-Gene, Anatomy-upregulates-Gene, Anatomy-downregulates-Gene]
+features=[name:"Sweat gland", node_type:"Anatomy"]
+
+Thought: From the anatomy Sweat gland, hop to diseases that localize there via "Disease-localizes-Anatomy" (k=1, reverse=True).
+Action: {"name":"Hop","args":{"src":["ANAT:SWG001"],"rel":"Disease-localizes-Anatomy","k":1,"reverse":true}}
+
+Observation:
+Hop results via rel=Disease-localizes-Anatomy (reverse=True):
+✔ to ANAT:SWG001 ← 3 hits ['Cystic fibrosis', 'Hidradenitis suppurativa', 'Anhidrosis']
+Union:
+[DOID:1485] node_type=Disease relations=[Disease-localizes-Anatomy]
+features=[name:"Cystic fibrosis", node_type:"Disease"]
+[D_HS] node_type=Disease relations=[Disease-localizes-Anatomy]
+features=[name:"Hidradenitis suppurativa", node_type:"Disease"]
+[D_ANH] node_type=Disease relations=[Disease-localizes-Anatomy]
+features=[name:"Anhidrosis", node_type:"Disease"]
+
+Thought: Intersect the two disease sets (from CFTR association and Sweat gland localization) → Cystic fibrosis (DOID:1485) is common.
+Action: {"name":"Finish","args":{"final answer":"Cystic fibrosis"}}
+
+
+
+Question: Tell me about the symptoms of Xylospermia.
+
+Thought: Retrieve Xylospermia.
+Action: {"name":"RetrieveNode","args":{"keyword":"Xylospermia"}}
+
+Observation: Candidates:
+[DOID:9999999] relations=[Disease-presents-Symptom, Disease-associates-Gene]
+features=[name:"Xylospermia", node_type:"Disease"]
+
+Thought: Hop from Xylospermia to the symptoms it presents via "Disease-presents-Symptom" (k=1).
+Action: {"name":"Hop","args":{"src":["DOID:9999999"],"rel":"Disease-presents-Symptom","k":1,"reverse":false}}
+
+Observation:
+Hop results via rel=Disease-presents-Symptom (reverse=false):
+✔ from DOID:9999999 → 7 hits ['C0021361','C0269040','C0026607','C0236817','C0036439','C0262028','C0017411']
+Union:
+[C0021361] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Male infertility", node_type:"Symptom"]
+[C0269040] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Low semen volume (Hypospermia)", node_type:"Symptom"]
+[C0026607] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Erectile dysfunction", node_type:"Symptom"]
+[C0236817] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Decreased libido", node_type:"Symptom"]
+[C0036439] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Scrotal swelling", node_type:"Symptom"]
+[C0262028] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Testicular pain", node_type:"Symptom"]
+[C0017411] node_type=Symptom relations=[Disease-presents-Symptom]
+features=[name:"Gynecomastia", node_type:"Symptom"]
+
+Thought: I have the symptom set; I can finish with them.
+Action: {"name":"Finish","args":{"final answer":"Male infertility; Low semen volume (Hypospermia); Erectile dysfunction; Decreased libido; Scrotal swelling; Testicular pain; Gynecomastia"}}
 
 """))
 
