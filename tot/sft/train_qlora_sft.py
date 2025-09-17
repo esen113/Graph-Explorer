@@ -16,7 +16,7 @@ from typing import List, Dict, Any, Optional
 
 import torch
 from torch.utils.data import default_collate
-from datasets import load_dataset, Dataset, concatenate_datasets, interleave_datasets
+from datasets import load_dataset, Dataset, concatenate_datasets, interleave_datasets, config
 
 from transformers import (
     AutoModelForCausalLM,
@@ -347,7 +347,12 @@ def main():
             if len(parts) == len(raw_splits):
                 s = sum(parts)
                 probs = [x / s for x in parts]
-        dataset = interleave_datasets(raw_splits, probabilities=probs, seed=args.seed)
+        dataset = interleave_datasets(
+            raw_splits,
+            probabilities=probs,
+            seed=args.seed,
+            stopping_strategy="all_exhausted",
+        )
 
     preprocess_fn = build_preprocess_fn(tok, args.max_seq_len, args.recheck_anti_leak)
     proc = dataset.map(preprocess_fn, remove_columns=dataset.column_names, num_proc=os.cpu_count())
