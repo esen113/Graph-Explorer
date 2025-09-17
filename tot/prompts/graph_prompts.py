@@ -157,6 +157,8 @@ Action: {"name":"Finish","args":{"final answer":"SE_X1, SE_X2, SE_X3"}}
 
 
 
+
+
 ### Example:
 
 Question: Which compound can treat both DISEASE_X1 and DISEASE_X2?
@@ -205,6 +207,10 @@ Union:
 
 Thought: we have find the compound set can treat DISEASE_X1 and compound set can treat DISEASE_X2. Intersect the two compound sets → **DRUG_X3 (CMP_103)** is common.
 Action: {"name":"Finish","args":{"final answer":"DRUG_X3"}}
+
+
+
+
 #Eample 3
 Question: Tell me about the symptoms of Xylospermia.
 
