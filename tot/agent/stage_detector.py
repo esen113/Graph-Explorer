@@ -309,7 +309,7 @@ class StageDetectorSteps:
                         return name
                 except Exception:
                     pass
-            return str(aid)
+            return ""
         except Exception:
             return ""
 
@@ -460,7 +460,10 @@ class StageDetectorSteps:
         out = ""
         if k == "retrieve":
             kw = self._display_kw(st)
-            out = f"{i}. Retrieve {kw}  →  {st.get('produces')}"
+            out = f"{i}. Retrieve {kw}"
+            if uid:
+                out += f" | uid={uid}"
+            return out
         elif k == "hop":
             hp = st.get("hop", {}) or {}
             tc = " → ".join(hp.get("type_chain", []) or [])
@@ -521,16 +524,16 @@ class StageDetectorSteps:
         requires = nxt.get("requires") or []
         produces = nxt.get("produces") or ""
         uid = nxt.get("uid")
-        now_line = (
-            f"You are on step {next_idx}: Next **{kind}**"
-            f" | requires: {requires} | produces: {produces}"
-            f" | uid={uid}"
-        )
         if kind == "retrieve":
+            now_line = f"You are on step {next_idx}: Next **{kind}** | requires: {requires} | uid={uid}"
             kw_disp = self._display_kw(nxt)
             if kw_disp:
                 now_line += f" | keyword: {kw_disp}"
-        if kind == "postprocess":
+        elif kind == "postprocess":
+            now_line = (
+                f"You are on step {next_idx}: Next **{kind}**"
+                f" | requires: {requires} | produces: {produces} | uid={uid}"
+            )
             pp = nxt.get("postprocess", {}) or {}
             op = (pp.get("operation") or "combine").lower()
             # requires / produces were already computed above
@@ -541,6 +544,11 @@ class StageDetectorSteps:
                 f"The system will apply **{op}** over {requires} and record the result as `{produces}`. "
                 "Your **next Action must be `Finish`**: in your Thought, state that the merge is complete "
                 "and you can give the final answer, then output **one and only one** Finish JSON."
+            )
+        else:
+            now_line = (
+                f"You are on step {next_idx}: Next **{kind}**"
+                f" | requires: {requires} | produces: {produces} | uid={uid}"
             )
         return "\n".join(plan_lines + ["", now_line])
 
