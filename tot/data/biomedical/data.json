@@ -1,13 +1,8 @@
-{"qid": "8", "question": "Could you tell me the side effects of the compound Vitamin A?", "answer": "Anaphylactic shock, Hypersensitivity"}
-{"qid": "13", "question": "What symptoms should I look for if I have bile duct cancer?", "answer": "Colic, Jaundice, Obstructive, Pruritus, Jaundice, Abdominal Pain"}
-{"qid": "16", "question": "Can you tell me what the symptoms of ureter cancer are?", "answer": "Pain, Flank Pain, Colic, Urinoma"}
 {"qid": "20", "question": "What are the biological processes of gene RBMY1C?", "answer": "RNA splicing, RNA processing, mRNA processing, mRNA metabolic process"}
 {"qid": "27", "question": "What are the biological processes of gene BTG4?", "answer": "cell cycle arrest, negative regulation of mitotic cell cycle, negative regulation of cell proliferation, regulation of mitotic cell cycle, negative regulation of cell cycle"}
-{"qid": "30", "question": "Can you tell me the molecular functions of the gene TSN?", "answer": "nuclease activity, endonuclease activity, mRNA binding, hydrolase activity, acting on ester bonds"}
 {"qid": "35", "question": "Can you tell me the molecular functions of the gene OR2B6?", "answer": "G-protein coupled receptor activity, olfactory receptor activity"}
 {"qid": "40", "question": "Which part of the anatomy can the gene ENTPD2 downregulate?", "answer": "adrenal gland, urethra"}
 {"qid": "60", "question": "What anatomical parts can the GABRD gene upregulate?", "answer": "brain, midbrain, telencephalon, cerebellum"}
-{"qid": "65", "question": "What anatomical parts can the SERPINI2 gene upregulate?", "answer": "heart, brain, spinal cord"}
 {"qid": "141", "question": "What is the number of compounds similar to Prazepam?", "answer": "32"}
 {"qid": "144", "question": "Can you count how many compounds are there like Nitroglycerin?", "answer": "1"}
 {"qid": "152", "question": "How many resemble disease do gout have?", "answer": "4"}
