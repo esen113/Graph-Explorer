@@ -378,6 +378,10 @@ class RewardComputer:
         penalty_enter_reflection_base: float = 0.0,
         only_if_error_for_reflection: bool = False,
         penalty_thought_contam: float = 0.08,
+        terminal_fail_penalty: float = 0.3,
+        terminal_success_threshold: float = 0.999,
+        terminal_penalty_mode: str = "subtract",
+        punish_terminal_wrong: bool = True,
     ):
         self.cursor = cursor
         # 基础惩罚表
@@ -385,6 +389,10 @@ class RewardComputer:
         self.penalty_reflection_mul = float(penalty_reflection_mul)
         self.penalty_enter_reflection_base = float(penalty_enter_reflection_base)
         self.only_if_error_for_reflection = bool(only_if_error_for_reflection)
+        self.terminal_fail_penalty = float(terminal_fail_penalty)
+        self.terminal_success_threshold = float(terminal_success_threshold)
+        self.terminal_penalty_mode = str(terminal_penalty_mode)
+        self.punish_terminal_wrong = bool(punish_terminal_wrong)
         self.penalty_map = {
             # 解析/契约类
             "parse": float(penalty_parse),
@@ -444,7 +452,25 @@ class RewardComputer:
             else:
                 if not self.only_if_error_for_reflection:
                     p += float(self.penalty_enter_reflection_base)
-        return float(base_reward) - p, p, (str(err) if err else None)
+        final = float(base_reward) - p
+        final_err = (str(err) if err else None)
+
+        done_after = bool(info.get("done_after", False) or info.get("finished", False))
+        if self.punish_terminal_wrong and done_after:
+            sc = info.get("score", None)
+            try:
+                sc = float(sc)
+            except Exception:
+                sc = None
+            if sc is not None and sc < self.terminal_success_threshold:
+                if self.terminal_penalty_mode == "override":
+                    final = -self.terminal_fail_penalty
+                else:
+                    final = float(base_reward) - self.terminal_fail_penalty
+                if final_err is None:
+                    final_err = "final_wrong"
+
+        return final, p, final_err
 
     def _flush_all_pending(self, exps_out: List[Experience], *, also_prune_queue: bool = False) -> int:
         """
@@ -535,6 +561,7 @@ class RewardComputer:
             info4shape = dict(info_after)
             info4shape["phase"] = phase_before
             info4shape["phase_after"] = info_after.get("phase")
+            info4shape["done_after"] = bool(done)
             final_r, penalty, err_code = self._apply_error_shaping(base_r, info4shape)
 
             # --- 日志标记（默认未镜像；在 action 分支里再改成 True） ---
