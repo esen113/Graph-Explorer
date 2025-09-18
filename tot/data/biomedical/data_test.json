@@ -1,13 +1,13 @@
 {"qid": "0", "question": "Are there any side effects of using compound Malathion?", "answer": "Conjunctivitis, Sensitisation, Chemical burn, Burns second degree, Chemical injury"}
-{"qid": "10", "question": "What are the symptoms of the disease IgA glomerulonephritis?", "answer": "Purpura, Thrombocytopenic, Idiopathic, Purpura, Schoenlein-Henoch, Proteinuria, Hypergammaglobulinemia"}
-{"qid": "16", "question": "Can you tell me what the symptoms of ureter cancer are?", "answer": "Pain, Flank Pain, Colic, Urinoma"}
 {"qid": "1", "question": "Are there any side effects of using compound Zinc?", "answer": "Pancreatitis, Gastric irritation, Epigastric discomfort"}
+{"qid": "2", "question": "Are there any side effects of using compound Benzyl Benzoate?", "answer": "Stinging, Pain, Skin sensitisation, Burning sensation, Skin irritation"}
 {"qid": "3", "question": "Can you list the side effects of Mepyramine?", "answer": "Skin sensitisation"}
 {"qid": "4", "question": "what are the side effects of compound Acetic acid?", "answer": "Stinging, Pain, Acidosis, Hypernatraemia, Haematuria"}
 {"qid": "5", "question": "what are the side effects of compound Pyridoxine?", "answer": "Somnolence, Nausea, Headache, Paraesthesia, Neuropathy peripheral"}
 {"qid": "6", "question": "Can you list the side effects of Hexachlorophene?", "answer": "Photosensitivity, Photosensitivity reaction, Erythema, Dermatitis, Redness"}
 {"qid": "7", "question": "Could you tell me the side effects of the compound Triclosan?", "answer": "Hypersensitivity"}
 {"qid": "9", "question": "Can you list the side effects of Crotamiton?", "answer": "Pruritus, Rash, Dermatitis"}
+{"qid": "10", "question": "What are the symptoms of the disease IgA glomerulonephritis?", "answer": "Purpura, Thrombocytopenic, Idiopathic, Purpura, Schoenlein-Henoch, Proteinuria, Hypergammaglobulinemia"}
 {"qid": "11", "question": "What are the symptoms of the disease focal segmental glomerulosclerosis?", "answer": "Albuminuria, Kearns-Sayre Syndrome, Proteinuria"}
 {"qid": "12", "question": "Tell me about the symptoms of azoospermia.", "answer": "Overweight"}
 {"qid": "14", "question": "What symptoms should I look for if I have membranous glomerulonephritis?", "answer": "Proteinuria, Edema, Monoclonal Gammopathy of Undetermined Significance"}
@@ -113,9 +113,11 @@
 {"qid": "136", "question": "Is there a correlation between IARS and D005316? Please answer True or False", "answer": "False"}
 {"qid": "137", "question": "Is there a correlation between NRP1 and D006429? Please answer True or False", "answer": "False"}
 {"qid": "139", "question": "Is there any linked relation between BAAT and D019588? Please say True or False", "answer": "True"}
+{"qid": "140", "question": "Can you count how many compounds are there like Crotamiton?", "answer": "2"}
 {"qid": "142", "question": "Can you tell me the count of compounds that are similar to Neomycin?", "answer": "7"}
 {"qid": "143", "question": "Can you tell me the count of compounds that are similar to Isradipine?", "answer": "9"}
 {"qid": "145", "question": "Can you count how many compounds are there like Fenethylline?", "answer": "6"}
+{"qid": "146", "question": "Can you tell me the count of compounds that are similar to Pipazethate?", "answer": "18"}
 {"qid": "147", "question": "Can you tell me the count of compounds that are similar to Acepromazine?", "answer": "34"}
 {"qid": "148", "question": "What is the number of compounds similar to Sulfacetamide?", "answer": "27"}
 {"qid": "149", "question": "What is the number of compounds similar to Orlistat?", "answer": "2"}
@@ -124,7 +126,6 @@
 {"qid": "153", "question": "How many diseases are similar to osteoarthritis?", "answer": "6"}
 {"qid": "154", "question": "What is the number of diseases similar to esophageal cancer?", "answer": "12"}
 {"qid": "155", "question": "How many resemble disease do migraine have?", "answer": "2"}
-{"qid": "156", "question": "What is the count of diseases that are similar to rectum cancer?", "answer": "15"}
 {"qid": "157", "question": "How many resemble disease do thyroid cancer have?", "answer": "13"}
 {"qid": "158", "question": "How many diseases are similar to Gilles de la Tourette syndrome?", "answer": "7"}
 {"qid": "159", "question": "What is the number of diseases similar to liver cancer?", "answer": "19"}
@@ -133,7 +134,6 @@
 {"qid": "162", "question": "How many compounds can be used to treat primary biliary cirrhosis?", "answer": "3"}
 {"qid": "163", "question": "How many compounds can be used to treat thymus cancer?", "answer": "1"}
 {"qid": "164", "question": "How many different compounds are there for the treatment of atopic dermatitis?", "answer": "16"}
-{"qid": "165", "question": "How many compounds can be used to treat skin cancer?", "answer": "9"}
 {"qid": "166", "question": "What is the count of compounds that can be utilized for treating osteoporosis?", "answer": "15"}
 {"qid": "167", "question": "Can you tell me the number of compounds available for the treatment of azoospermia?", "answer": "1"}
 {"qid": "168", "question": "What is the count of compounds that can be utilized for treating prostate cancer?", "answer": "21"}
