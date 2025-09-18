@@ -11,6 +11,7 @@
 {"qid": "65", "question": "What anatomical parts can the SERPINI2 gene upregulate?", "answer": "heart, brain, spinal cord"}
 {"qid": "141", "question": "What is the number of compounds similar to Prazepam?", "answer": "32"}
 {"qid": "144", "question": "Can you count how many compounds are there like Nitroglycerin?", "answer": "1"}
+{"qid": "152", "question": "How many resemble disease do gout have?", "answer": "4"}
 {"qid": "70", "question": "Can you tell me about a compound that can tackle both peripheral nervous system neoplasm and brain cancer?", "answer": "Etoposide"}
 {"qid": "74", "question": "What compound can treat both hypertension and nephrolithiasis?", "answer": "Hydrochlorothiazide"}
 {"qid": "79", "question": "What compound can treat both type 2 diabetes mellitus and polycystic ovary syndrome?", "answer": "Metformin"}
