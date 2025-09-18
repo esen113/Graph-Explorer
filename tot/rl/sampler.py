@@ -19,10 +19,11 @@ Phase 1 sampler: Env <-> generation loop with mirrored rewards + unified buffer 
 
 from __future__ import annotations
 import os
+import hashlib
 
 from dataclasses import dataclass
 import re
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Callable
 
 import torch
 from transformers import PreTrainedTokenizerBase
@@ -231,6 +232,7 @@ class EnvCursor:
         chat_mode: str = "auto",
         device: Optional[torch.device] = None,
         sample_mode: str = "epoch",   # NEW: "epoch" | "sequence" | "random"
+        next_qa_fn: Optional[Callable[[], Tuple[str, str, Optional[str]]]] = None,
     ):
         self.env = env
         self.tok = tokenizer
@@ -238,9 +240,16 @@ class EnvCursor:
         self.chat_mode = chat_mode
         self.sample_mode = str(sample_mode)
         self.device = device or (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+        self.next_qa_fn = next_qa_fn if callable(next_qa_fn) else None
 
         # 初始化一个 episode
-        self.obs, _, self.done, self.info = self.env.reset(sample=self.sample_mode)
+        if self.next_qa_fn is not None:
+            q_init, a_init, qid_init = self.next_qa_fn()
+            self.obs, _, self.done, self.info = self.env.reset(
+                question=q_init, answer=a_init, qid=qid_init
+            )
+        else:
+            self.obs, _, self.done, self.info = self.env.reset(sample=self.sample_mode)
         self.qid_counter = 0
 
         # thought → action 镜像奖励队列：[(qid, prompt_ids, resp_ids)]
@@ -276,7 +285,13 @@ class EnvCursor:
     def on_episode_end_if_any(self):
         """若已终局，自动 reset 并清空镜像奖励队列。"""
         if self.done:
-            self.obs, _, self.done, self.info = self.env.reset(sample=self.sample_mode)
+            if self.next_qa_fn is not None:
+                q_next, a_next, qid_next = self.next_qa_fn()
+                self.obs, _, self.done, self.info = self.env.reset(
+                    question=q_next, answer=a_next, qid=qid_next
+                )
+            else:
+                self.obs, _, self.done, self.info = self.env.reset(sample=self.sample_mode)
             self.prev_thought_queue.clear()
             self.prev_reflection_queue.clear()
 
@@ -382,6 +397,7 @@ class RewardComputer:
         terminal_success_threshold: float = 0.999,
         terminal_penalty_mode: str = "subtract",
         punish_terminal_wrong: bool = True,
+        episode_recorder: Optional[Callable[[str, bool, int, int, int], None]] = None,
     ):
         self.cursor = cursor
         # 基础惩罚表
@@ -431,6 +447,12 @@ class RewardComputer:
         # === NEW: pending thoughts/reflections（qid -> Experience），未被镜像前不写入 exps ===
         self._pending: Dict[int, Experience] = {}
         self._pending_reflection: Dict[int, Experience] = {}
+        # Episode recorder callback & accumulators
+        self._episode_recorder = episode_recorder
+        self._ep_steps = 0
+        self._ep_errs = 0
+        self._ep_toks = 0
+        self._ep_qid: Optional[str] = None
 
     # ---------------- 内部工具 ----------------
 
@@ -564,6 +586,24 @@ class RewardComputer:
             info4shape["done_after"] = bool(done)
             final_r, penalty, err_code = self._apply_error_shaping(base_r, info4shape)
 
+            # Episode-level bookkeeping
+            self._ep_steps += 1
+            resp_tok = int(resp_ids.numel())
+            self._ep_toks += resp_tok
+            if err_code:
+                self._ep_errs += 1
+            if self._ep_qid is None:
+                qid_from_info = info_after.get("dataset_qid") or info_before.get("dataset_qid")
+                if qid_from_info:
+                    self._ep_qid = str(qid_from_info)
+                else:
+                    try:
+                        env = getattr(self.cursor, "env", None)
+                        raw = (getattr(env, "cur_question", "") + "\n" + getattr(env, "cur_answer", "")).encode("utf-8")
+                        self._ep_qid = hashlib.sha1(raw).hexdigest()[:12]
+                    except Exception:
+                        self._ep_qid = "unknown"
+
             # --- 日志标记（默认未镜像；在 action 分支里再改成 True） ---
             mirror_applied = False
             mirror_qid: Optional[int] = None
@@ -670,7 +710,6 @@ class RewardComputer:
                 phase_after = info_after.get("phase")
                 stage_after = info_after.get("stage_index")
                 prompt_tok = int(item.prompt_ids.numel())
-                resp_tok = int(resp_ids.numel())
                 hdr = (
                     f"### t={tno} | reward={float(final_r):.6f} "
                     f"| done={bool(done)} "
@@ -742,6 +781,18 @@ class RewardComputer:
 
             # 7) 终局：reset 前，把所有未被 action 配对的 pending（两类）补写出来并清理队列
             if done:
+                if self._episode_recorder is not None:
+                    qid_for_cb = self._ep_qid or "unknown"
+                    try:
+                        score_val = float(info_after.get("score", 0.0))
+                    except Exception:
+                        score_val = 0.0
+                    passed = bool(score_val >= float(self.terminal_success_threshold))
+                    self._episode_recorder(qid_for_cb, passed, int(self._ep_steps), int(self._ep_errs), int(self._ep_toks))
+                self._ep_steps = 0
+                self._ep_errs = 0
+                self._ep_toks = 0
+                self._ep_qid = None
                 if self._pending:
                     self._flush_all_pending(exps, also_prune_queue=True)
                 if self._pending_reflection:

@@ -31,6 +31,7 @@ import json
 import copy
 import importlib.util
 import random
+import hashlib
 from typing import Any, Dict, Optional, Tuple, List, Union
 
 # === Import ToT modules (do NOT re-implement logic) ===
@@ -165,6 +166,7 @@ class TotEnv:
         self.last_thought: str = ""
         self.cur_question: str = ""
         self.cur_answer: str = ""
+        self.cur_qid: str = ""
 
         # 相位控制
         self.external_reflection = bool(external_reflection)
@@ -193,9 +195,11 @@ class TotEnv:
         question: Optional[str] = None,
         answer: Optional[str] = None,
         sample: str = "random",
+        qid: Optional[str] = None,
     ) -> Tuple[str, float, bool, Dict[str, Any]]:
         """开启新 episode。根据 external_thought 返回 thought 或 action 阶段的首个 prompt。"""
         # 采样题目
+        self.cur_qid = str(qid) if qid else ""
         if question is None or answer is None:
             if not self.dataset:
                 raise RuntimeError("No QA available. Provide question/answer or prepare dataset.")
@@ -213,8 +217,17 @@ class TotEnv:
             else:
                 qa = random.choice(self.dataset)
             question, answer = qa.get("question", ""), qa.get("answer", "")
+            if not self.cur_qid:
+                raw_qid = qa.get("id") or qa.get("qid")
+                if not raw_qid:
+                    raw = (question + "\n" + answer).encode("utf-8")
+                    raw_qid = hashlib.sha1(raw).hexdigest()[:12]
+                self.cur_qid = str(raw_qid)
 
         self.cur_question, self.cur_answer = question, answer
+        if not self.cur_qid:
+            raw = (self.cur_question + "\n" + self.cur_answer).encode("utf-8")
+            self.cur_qid = hashlib.sha1(raw).hexdigest()[:12]
 
         # 清理跨 episode 状态
         self.phase = "thought" if self.external_thought else "action"
@@ -873,6 +886,7 @@ class TotEnv:
         info["last_action_reward"] = float(getattr(self, "_last_action_reward_for_info", 0.0))
         # 为兼容旧日志字段，保持存在但恒为 0.0
         info["mirrored_reward_for_last_thought"] = 0.0
+        info["dataset_qid"] = getattr(self, "cur_qid", None)
 
         if sm and sm.stack:
             st = sm.stack[-1]
