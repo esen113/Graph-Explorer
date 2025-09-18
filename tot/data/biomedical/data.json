@@ -1,4 +1,3 @@
-{"qid": "2", "question": "Are there any side effects of using compound Benzyl Benzoate?", "answer": "Stinging, Pain, Skin sensitisation, Burning sensation, Skin irritation"}
 {"qid": "8", "question": "Could you tell me the side effects of the compound Vitamin A?", "answer": "Anaphylactic shock, Hypersensitivity"}
 {"qid": "13", "question": "What symptoms should I look for if I have bile duct cancer?", "answer": "Colic, Jaundice, Obstructive, Pruritus, Jaundice, Abdominal Pain"}
 {"qid": "16", "question": "Can you tell me what the symptoms of ureter cancer are?", "answer": "Pain, Flank Pain, Colic, Urinoma"}
@@ -12,6 +11,7 @@
 {"qid": "141", "question": "What is the number of compounds similar to Prazepam?", "answer": "32"}
 {"qid": "144", "question": "Can you count how many compounds are there like Nitroglycerin?", "answer": "1"}
 {"qid": "152", "question": "How many resemble disease do gout have?", "answer": "4"}
+{"qid": "165", "question": "How many compounds can be used to treat skin cancer?", "answer": "9"}
 {"qid": "70", "question": "Can you tell me about a compound that can tackle both peripheral nervous system neoplasm and brain cancer?", "answer": "Etoposide"}
 {"qid": "74", "question": "What compound can treat both hypertension and nephrolithiasis?", "answer": "Hydrochlorothiazide"}
 {"qid": "79", "question": "What compound can treat both type 2 diabetes mellitus and polycystic ovary syndrome?", "answer": "Metformin"}
