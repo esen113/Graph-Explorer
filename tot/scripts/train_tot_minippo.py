@@ -429,6 +429,11 @@ def build_argparser():
     ap.add_argument("--penalty-reflection-only-if-error", action="store_true",
                     help="only apply reflection multiplier if err_code is present")
     ap.add_argument("--penalty-thought-contam", type=float, default=0.08)
+    ap.add_argument("--term-fail-penalty", type=float, default=0.3)
+    ap.add_argument("--term-success-thr", type=float, default=0.999)
+    ap.add_argument("--term-penalty-mode", choices=["subtract", "override"], default="subtract")
+    ap.add_argument("--term-punish-wrong", action="store_true",
+                    help="启用：对终局错误施加负回报（默认关闭，传此开关即开启）")
 
     # --- Per-step files (one file per step) ---
     ap.add_argument("--log-steps", action="store_true",
@@ -881,7 +886,11 @@ def main():
                               penalty_reflection_mul=args.penalty_reflection_mul,
                               penalty_enter_reflection_base=args.penalty_enter_reflection_base,
                               only_if_error_for_reflection=args.penalty_reflection_only_if_error,
-                              penalty_thought_contam=args.penalty_thought_contam)
+                              penalty_thought_contam=args.penalty_thought_contam,
+                              terminal_fail_penalty=args.term_fail_penalty,
+                              terminal_success_threshold=args.term_success_thr,
+                              terminal_penalty_mode=args.term_penalty_mode,
+                              punish_terminal_wrong=bool(args.term_punish_wrong))
 
     # logging (train progress)
     logf = _open_jsonl(args.log_file)
