@@ -18,7 +18,7 @@ import math
 import time
 import random
 import argparse
-from typing import List, Dict
+from typing import List, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -43,6 +43,7 @@ from tot.rl.sampler import EnvCursor, PromptProvider, RewardComputer, generate_f
 from tot.rl.token_stats import collate_experiences, compute_old
 from tot.rl.kl_reward import build_kl_rewards
 from tot.rl.advantages import gae
+from tot.rl.hardness_book import HardnessBook, WeightedPlanner
 
 import inspect
 
@@ -456,6 +457,19 @@ def build_argparser():
     # Sampling
     ap.add_argument("--sample-mode", choices=["epoch","sequence","random"], default="epoch",
                     help="Episode sampling: epoch=无放回且每轮打乱；sequence=固定顺序轮转；random=有放回随机。")
+    # Dynamic difficulty sampling (HardnessBook)
+    ap.add_argument("--dds", action="store_true", help="启用动态难度采样（HardnessBook）")
+    ap.add_argument("--scorebook", default="logs/hardness_book.json", help="HardnessBook JSON 文件路径")
+    ap.add_argument("--dds-K", type=int, default=64, help="滑窗长度 K")
+    ap.add_argument("--dds-eps", type=float, default=0.02, help="采样保底权重 eps")
+    ap.add_argument("--dds-w-steps", type=float, default=0.2, help="步数权重系数")
+    ap.add_argument("--dds-w-errs", type=float, default=0.1, help="错误次数权重系数")
+    ap.add_argument("--dds-w-tokens", type=float, default=0.0, help="token 使用权重系数")
+    ap.add_argument("--dds-steps-ref", type=float, default=8.0, help="步数归一化参考值")
+    ap.add_argument("--dds-errs-ref", type=float, default=2.0, help="错误归一化参考值")
+    ap.add_argument("--dds-tokens-ref", type=float, default=512.0, help="token 归一化参考值")
+    ap.add_argument("--dds-recency-R", type=int, default=10, help="recency boost 的线性饱和步数")
+    ap.add_argument("--dds-cold-bonus", type=float, default=0.5, help="未见题目的加成")
     # --- 新增：一键可移植开关（保存优化器状态为 CPU 张量） ---
     ap.add_argument("--save-optim-on-cpu", action="store_true",
                     help="把优化器状态保存为 CPU 张量，便于跨机器/单卡恢复（默认关闭，纯 GPU 保存）")
@@ -862,7 +876,45 @@ def main():
         stage_reward=float(args.stage_reward),
         eval_mode="exact",
     )
-    cursor = EnvCursor(env, tok, helper, chat_mode="auto", device=dev, sample_mode=args.sample_mode)
+    book: Optional[HardnessBook] = None
+    planner: Optional[WeightedPlanner] = None
+    next_qa_fn = None
+    episode_recorder = None
+    if args.dds:
+        book = HardnessBook(
+            path=args.scorebook,
+            K=args.dds_K,
+            eps=args.dds_eps,
+            steps_ref=args.dds_steps_ref,
+            errs_ref=args.dds_errs_ref,
+            tokens_ref=args.dds_tokens_ref,
+            w_s=args.dds_w_steps,
+            w_e=args.dds_w_errs,
+            w_t=args.dds_w_tokens,
+            cold_bonus=args.dds_cold_bonus,
+            recency_R=args.dds_recency_R,
+        )
+        planner = WeightedPlanner(dataset=list(env.dataset), book=book, seed=args.seed)
+        planner.plan(steps=args.steps, now_iter=1)
+
+        def _next_qa() -> Tuple[str, str, Optional[str]]:
+            return planner.next_qa()
+
+        def _record_episode(qid: str, passed: bool, steps: int, errs: int, tokens: int) -> None:
+            book.record_episode(qid, passed, steps, errs, tokens)
+
+        next_qa_fn = _next_qa
+        episode_recorder = _record_episode
+
+    cursor = EnvCursor(
+        env,
+        tok,
+        helper,
+        chat_mode="auto",
+        device=dev,
+        sample_mode=args.sample_mode,
+        next_qa_fn=next_qa_fn,
+    )
 
     # === 强校验：要求 chat 模板可用（chat_mode=auto 前提下） ===
     try:
@@ -886,11 +938,12 @@ def main():
                               penalty_reflection_mul=args.penalty_reflection_mul,
                               penalty_enter_reflection_base=args.penalty_enter_reflection_base,
                               only_if_error_for_reflection=args.penalty_reflection_only_if_error,
-                              penalty_thought_contam=args.penalty_thought_contam,
+                              penalty_thought_contam=getattr(args, "penalty_thought_contam", 0.08),
                               terminal_fail_penalty=args.term_fail_penalty,
                               terminal_success_threshold=args.term_success_thr,
                               terminal_penalty_mode=args.term_penalty_mode,
-                              punish_terminal_wrong=bool(args.term_punish_wrong))
+                              punish_terminal_wrong=bool(args.term_punish_wrong),
+                              episode_recorder=episode_recorder)
 
     # logging (train progress)
     logf = _open_jsonl(args.log_file)
@@ -1004,6 +1057,9 @@ def main():
             last_stage = stage
         _set_group_lr(optimizer, "lora", lora_lr_now)
         _set_group_lr(optimizer, "v_head", vhead_lr_now)
+
+        if args.dds and planner is not None and it > 1:
+            planner.plan(steps=args.steps, now_iter=it)
 
         # ===== Phase 1: rollout — 严格串行，每步取 1 条 → 生成 → 立即 env.step() =====
         want_logs = bool(args.log_steps or args.log_steps_stdout)
@@ -1385,6 +1441,16 @@ def main():
             "grad_snapshot_first_step": grad_snapshot_iter,  # 本 iter 第一次 step 的按组梯度体检
             "tok_counts": tok_counts_iter,
         }
+        if args.dds and book is not None:
+            book.save()
+            if planner is not None and planner.qid2qa:
+                qids_all = list(planner.qid2qa.keys())
+                hardness_list = [(qid, book.hardness(qid, now_iter=it)) for qid in qids_all]
+                hardness_list.sort(key=lambda x: x[1], reverse=True)
+                hardest = ", ".join(f"{qid}:{score:.2f}" for qid, score in hardness_list[:3])
+                easiest = ", ".join(f"{qid}:{score:.2f}" for qid, score in hardness_list[-3:])
+                print(f"[dds] iter={it} hardest: {hardest or 'N/A'} | easiest: {easiest or 'N/A'}")
+
         logf.write(json.dumps(out_line, ensure_ascii=False) + "\n"); logf.flush()
 
         last = mb_logs[-1]["ppo"] if mb_logs else {}
@@ -1410,6 +1476,8 @@ def main():
                      train_state={"kl_coef": args.kl_coef, "global_step": global_step,
                                   "model_id": args.model_id, "ref_model_id": ref_id,
                                   "dataset": args.dataset})
+    if args.dds and book is not None:
+        book.save()
     logf.close()
 
     print("[done] training completed.")
