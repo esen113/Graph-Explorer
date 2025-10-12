@@ -50,9 +50,12 @@ sudo chown -R "$USER":"$USER" "$DB_DIR"
 echo "[STEP] 安装 Docker / unixODBC / ODBC 工具 / Python3"
 sudo apt-get update -y
 sudo apt-get install -y \
-  docker.io docker-compose-plugin \
-  unixodbc unixodbc-dev odbcinst odbcinst1debian2 \
-  python3 python3-pip curl wget unzip jq rsync
+  docker.io \
+  unixodbc unixodbc-dev odbcinst \
+  python3 python3-pip python3-dev build-essential \
+  curl wget unzip jq rsync
+# 确保 docker 服务就绪（不要因为失败而全盘退出）
+sudo systemctl enable --now docker >/dev/null 2>&1 || true
 
 python3 -m pip install --upgrade pip >/dev/null
 python3 -m pip install pyodbc requests >/dev/null
@@ -66,24 +69,28 @@ download_snapshot () {
   local url="$1"
   local out="$2"
   echo "[STEP] 下载快照: $url"
-  # 统一追加 ?dl=1（若已存在则不重复）
-  if [[ "$url" == *"dropbox.com"* && "$url" != *"?dl=1"* ]]; then
-    url="${url}?dl=1"
+  # 统一追加 dl=1（正确处理已有 ? 的情况）
+  if [[ "$url" == *"dropbox.com"* && "$url" != *"dl=1"* ]]; then
+    if [[ "$url" == *\?* ]]; then url="${url}&dl=1"; else url="${url}?dl=1"; fi
   fi
-  curl -L "$url" -o "$out"
+  curl --fail --location --show-error "$url" -o "$out"
 }
 
 extract_snapshot () {
   local file="$1"
   local dest="$2"
   echo "[STEP] 解压 $file 到 $dest"
-  case "$file" in
-    *.zip)     unzip -o "$file" -d "$dest" >/dev/null;;
-    *.tar.gz)  tar -xzf "$file" -C "$dest";;
-    *.tgz)     tar -xzf "$file" -C "$dest";;
-    *.tar)     tar -xf "$file" -C "$dest";;
-    *) echo "[ERR] 不支持的快照后缀: $file"; exit 1;;
-  esac
+  mkdir -p "$dest"
+  # 尝试式解压（不依赖扩展名）
+  if unzip -t "$file" >/dev/null 2>&1; then
+    unzip -o "$file" -d "$dest" >/dev/null
+  elif tar -tzf "$file" >/dev/null 2>&1; then
+    tar -xzf "$file" -C "$dest"
+  elif tar -tf "$file" >/dev/null 2>&1; then
+    tar -xf "$file" -C "$dest"
+  else
+    echo "[ERR] 无法识别或损坏的快照: $file"; exit 1
+  fi
   # 若解压后多一层子目录，平铺
   if compgen -G "$dest/*/*.db" > /dev/null; then
     INNER_DIR="$(dirname "$(find "$dest" -name '*.db' | head -n1)")"
@@ -91,7 +98,7 @@ extract_snapshot () {
   fi
 }
 
-TMPFILE="$DB_DIR/_snapshot_download"
+TMPFILE="$DB_DIR/_snapshot_download.bin"
 if [[ "$DB_SNAPSHOT_URL" == file://* ]]; then
   SRC="${DB_SNAPSHOT_URL#file://}"
   echo "[STEP] 使用本地快照: $SRC"
@@ -104,13 +111,31 @@ rm -f "$TMPFILE"
 
 # ====================== 3) 启动 Virtuoso (Docker) ======================
 echo "[STEP] 拉取/启动 Virtuoso 容器"
-if docker ps -a --format '{{.Names}}' | grep -w "$CONTAINER_NAME" >/dev/null; then
-  docker rm -f "$CONTAINER_NAME" >/dev/null || true
+if sudo docker ps -a --format '{{.Names}}' | grep -w "$CONTAINER_NAME" >/dev/null; then
+  sudo docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 fi
 
-docker pull openlink/virtuoso-opensource-7:latest >/dev/null
+sudo docker pull openlink/virtuoso-opensource-7:latest >/dev/null
 
-docker run -d --name "$CONTAINER_NAME" \
+# 端口占用检测
+if ss -lnt | awk '{print $4}' | grep -q ":$HTTP_PORT$"; then
+  echo "[ERR] 端口 $HTTP_PORT 已被占用"; exit 1; fi
+if ss -lnt | awk '{print $4}' | grep -q ":$SQL_PORT$"; then
+  echo "[ERR] 端口 $SQL_PORT 已被占用"; exit 1; fi
+
+# 动态内存参数（若用户未显式传参，且为默认值则按机器内存降配）
+if [[ "$VIRT_NUM_BUFFERS" == "6800000" && -r /proc/meminfo ]]; then
+  MEM_KB=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+  # 取内存的 60% 给 buffers（8KB 页）
+  CALC_BUF=$(( MEM_KB * 60 / 100 * 1024 / 8192 ))
+  # 下限 500k，上限 12,000,000（约 96GB）
+  if (( CALC_BUF < 500000 )); then CALC_BUF=500000; fi
+  if (( CALC_BUF > 12000000 )); then CALC_BUF=12000000; fi
+  VIRT_NUM_BUFFERS="$CALC_BUF"
+  VIRT_MAX_DIRTY=$(( CALC_BUF * 70 / 100 ))
+fi
+
+sudo docker run -d --name "$CONTAINER_NAME" \
   --restart unless-stopped \
   -e DBA_PASSWORD="$DBA_PASSWORD" \
   -e SPARQL_UPDATE=true \
@@ -130,7 +155,7 @@ for i in {1..150}; do
   fi
   sleep 2
   if [[ $i -eq 150 ]]; then
-    echo "[ERR] Virtuoso /sparql 未就绪"; docker logs "$CONTAINER_NAME" | tail -n 200; exit 1
+    echo "[ERR] Virtuoso /sparql 未就绪"; sudo docker logs "$CONTAINER_NAME" | tail -n 200; exit 1
   fi
 done
 
@@ -142,7 +167,7 @@ for p in /usr/lib/odbc/virtodbc.so /usr/lib/x86_64-linux-gnu/odbc/virtodbc.so; d
 done
 if [[ -z "$DRIVER_SO" ]]; then
   echo "[INFO] 宿主机未找到 virtodbc.so，从容器拷贝"
-  docker cp "$CONTAINER_NAME":/opt/virtuoso-opensource/lib/virtodbc.so /tmp/virtodbc.so || true
+  sudo docker cp "$CONTAINER_NAME":/opt/virtuoso-opensource/lib/virtodbc.so /tmp/virtodbc.so || true
   if [[ -f /tmp/virtodbc.so ]]; then
     sudo mkdir -p /usr/lib/odbc
     sudo mv /tmp/virtodbc.so /usr/lib/odbc/virtodbc.so
@@ -150,6 +175,14 @@ if [[ -z "$DRIVER_SO" ]]; then
   fi
 fi
 [[ -z "$DRIVER_SO" ]] && { echo "[ERR] 未能获得 virtodbc.so，请手动安装 libvirtodbc0"; exit 1; }
+
+# 依赖自检（libssl 等），只告警不终止
+if command -v ldd >/dev/null 2>&1; then
+  MISSING=$(ldd "$DRIVER_SO" | awk '/not found/ {print $1}')
+  if [[ -n "$MISSING" ]]; then
+    echo "[WARN] ODBC 驱动缺少依赖: $MISSING （可在 20.04 装 libssl1.1；22.04/24.04 可能无此库，需要改用 HTTP 或手动装兼容包）"
+  fi
+fi
 
 sudo tee /etc/odbcinst.ini >/dev/null <<EOF
 [Virtuoso]
@@ -167,7 +200,7 @@ Description=Freebase on Virtuoso (Docker)
 Driver=Virtuoso
 Address=localhost:$SQL_PORT
 UserID=dba
-Password=$DBA_PASSWORD
+# 出于安全考虑，不在系统 DSN 存密码；pyodbc 用连接串或环境变量传递
 Charset=UTF-8
 EOF
 
