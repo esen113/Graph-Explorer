@@ -261,6 +261,13 @@ class GraphAgent:
 
         # 加载图 / 选择后端
         backend = getattr(args, "kg_backend", "json").lower().strip()
+        # schema 校验模式：json 默认 strict；freebase 默认 light
+        self.schema_mode = getattr(
+            args,
+            "schema_mode",
+            "light" if backend == "freebase_sparql" else "strict",
+        )
+        self._schema_light = self.schema_mode == "light"
 
         if backend == "freebase_sparql":
             self.graph = None
@@ -421,6 +428,12 @@ class GraphAgent:
         gfunc_obj = getattr(self, "gfunc", None)
         if gfunc_obj is not None:
             self.allowed_relations.update(getattr(gfunc_obj, "rel_types", []))
+        # Freebase 下：允许运行期动态扩充（每次 Retrieve/Hop 后再并入）
+        self._dyn_allow_from_gfunc = backend == "freebase_sparql"
+        if backend == "freebase_sparql" and not self.reverse_map and getattr(
+            self.gfunc, "reverse_map", None
+        ):
+            self.reverse_map = dict(self.gfunc.reverse_map)
         #  (如有其它方式存储罕见关系，可在此补充遍历 self.graph)
         # -----------------------------------------------------------------
 
@@ -1197,9 +1210,16 @@ class GraphAgent:
          then reverse means src_type= Y => next= X,
          so we check if src_type != forward_src.)
         """
+        if self._schema_light:
+            # 轻量模式：只要存在对应的反向关系记录，就认为可尝试
+            return relation in self.reverse_map
         if relation not in self.reverse_map:
             return False
-        forward_src, forward_dst = self.reverse_map[relation]
+        forward_pair = self.reverse_map[relation]
+        if not isinstance(forward_pair, (tuple, list)) or len(forward_pair) < 2:
+            # 缺乏类型信息时退化为允许，以便执行期自行判定
+            return True
+        forward_src, forward_dst = forward_pair[:2]
         if src_type == forward_src:
             return False
         return True
@@ -1213,6 +1233,21 @@ class GraphAgent:
         Then also check neighbor existence, ban-edges, etc.
         Return (ok, error_code or "")
         """
+        if self._schema_light:
+            if (node_id, rel) in self.ban_edges:
+                return (False, "rel_banned")
+            if not is_reverse:
+                try:
+                    local = set(self.gfunc.list_relations(node_id) or [])
+                except Exception:
+                    local = set()
+                if rel in local:
+                    return (True, "")
+                if rel in self.reverse_map:
+                    return (False, "maybe_you_need_reverse")
+                return (False, "no_such_neighbor")
+            return (True, "")
+
         # 0) relation must exist in the graph-level whitelist
         if rel not in self.allowed_relations:
             return (False, "rel_unknown")
@@ -1595,6 +1630,8 @@ class GraphAgent:
                         st.setdefault("retrieved_anchors", {})[aid] = True
             if st.get("last_err_code") is None and progress:
                 self.executed_actions.add(sig_for_dedupe)
+                if getattr(self, "_dyn_allow_from_gfunc", False):
+                    self.allowed_relations.update(getattr(self.gfunc, "rel_types", []))
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
                     self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
             return (obs_text, False, None, len(pairs), progress, new_types)
@@ -1797,6 +1834,8 @@ class GraphAgent:
                         meta["members"] = list(union_results)
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
+                if getattr(self, "_dyn_allow_from_gfunc", False):
+                    self.allowed_relations.update(getattr(self.gfunc, "rel_types", []))
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
                     self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
             return (obs_text, False, None, len(union_results), progress, new_types)
