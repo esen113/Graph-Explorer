@@ -59,8 +59,8 @@ download_snapshot () {
   local url="$1" out="$2"
   echo "[STEP] 下载快照: $url"
   if [[ "$url" == *"dropbox.com"* && "$url" != *"dl=1"* ]]; then
-    url="${url}${url*\?*?&:?}?dl=1"
-  }
+    if [[ "$url" == *\?* ]]; then url="${url}&dl=1"; else url="${url}?dl=1"; fi
+  fi
   # 断点续传 -C -
   curl --fail --location --show-error --retry 5 --retry-delay 2 --retry-connrefused -C - -o "$out" "$url"
 }
