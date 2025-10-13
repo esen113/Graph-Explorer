@@ -57,8 +57,9 @@ sudo apt-get install -y \
 # 确保 docker 服务就绪（不要因为失败而全盘退出）
 sudo systemctl enable --now docker >/dev/null 2>&1 || true
 
-python3 -m pip install --upgrade pip >/dev/null
-python3 -m pip install pyodbc requests >/dev/null
+# 避免权限问题；升级 pip 失败不致命
+python3 -m pip install --user --upgrade pip >/dev/null 2>&1 || true
+python3 -m pip install --user pyodbc requests >/dev/null
 
 # ====================== 2) 下载/解压 Virtuoso DB 快照 ======================
 # 建议使用 Dropbox 强制直链 ?dl=1 以确保得到的是二进制文件
@@ -73,7 +74,7 @@ download_snapshot () {
   if [[ "$url" == *"dropbox.com"* && "$url" != *"dl=1"* ]]; then
     if [[ "$url" == *\?* ]]; then url="${url}&dl=1"; else url="${url}?dl=1"; fi
   fi
-  curl --fail --location --show-error "$url" -o "$out"
+  curl --fail --location --show-error --retry 5 --retry-delay 2 --retry-connrefused "$url" -o "$out"
 }
 
 extract_snapshot () {
@@ -108,6 +109,12 @@ else
 fi
 extract_snapshot "$TMPFILE" "$DB_DIR"
 rm -f "$TMPFILE"
+
+# 基本校验：应至少解出一个 *.db
+if ! compgen -G "$DB_DIR"/*.db > /dev/null; then
+  echo "[ERR] 解压后未发现 *.db 文件。很可能是下载到了 HTML（Dropbox 未加 dl=1 或链接失效）。"
+  exit 1
+fi
 
 # ====================== 3) 启动 Virtuoso (Docker) ======================
 echo "[STEP] 拉取/启动 Virtuoso 容器"
@@ -175,6 +182,11 @@ if [[ -z "$DRIVER_SO" ]]; then
   fi
 fi
 [[ -z "$DRIVER_SO" ]] && { echo "[ERR] 未能获得 virtodbc.so，请手动安装 libvirtodbc0"; exit 1; }
+
+# 先备份系统 ODBC 配置，避免覆盖污染
+for f in /etc/odbcinst.ini /etc/odbc.ini; do
+  if [[ -f "$f" ]]; then sudo cp "$f" "$f.bak.$(date +%s)"; fi
+done
 
 # 依赖自检（libssl 等），只告警不终止
 if command -v ldd >/dev/null 2>&1; then
@@ -269,7 +281,10 @@ cat > "$REPO_ROOT/scripts/run_tot_freebase_example.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")"/.. && pwd)"
-bash "$ROOT/scripts/freebase_env_export.sh" >/dev/null
+# 加载到当前 shell，环境变量才能被下方命令使用
+# shellcheck source=/dev/null
+source "$ROOT/scripts/freebase_env_export.sh" >/dev/null
+mkdir -p "$ROOT/outputs"
 # 示例：按你的 run.py 入口，传入 --kg_backend freebase_sparql
 # 你需要自行补齐 openai key / dataset / save_file 等参数
 python3 -m tot.run \
@@ -289,8 +304,8 @@ ln -sfn "$DB_DIR" "$REPO_ROOT/freebase_db" || true
 # ====================== 6) 即刻自检 ======================
 echo "[STEP] 自检：ODBC / HTTP"
 set +e
-( cd "$REPO_ROOT" && bash scripts/freebase_env_export.sh >/dev/null && python3 scripts/test_freebase_connection.py ); ODBC_RC=$?
-( cd "$REPO_ROOT" && bash scripts/freebase_env_export.sh >/dev/null && python3 scripts/test_freebase_http.py ); HTTP_RC=$?
+( cd "$REPO_ROOT" && source scripts/freebase_env_export.sh >/dev/null && python3 scripts/test_freebase_connection.py ); ODBC_RC=$?
+( cd "$REPO_ROOT" && source scripts/freebase_env_export.sh >/dev/null && python3 scripts/test_freebase_http.py ); HTTP_RC=$?
 set -e
 [[ "$ODBC_RC" -ne 0 ]] && echo "[WARN] ODBC 自检失败，请手动执行 python3 scripts/test_freebase_connection.py"
 [[ "$HTTP_RC" -ne 0 ]] && echo "[WARN] HTTP 自检失败，请手动执行 python3 scripts/test_freebase_http.py"
@@ -298,6 +313,6 @@ set -e
 echo
 echo "=========== 完成 ==========="
 echo "SPARQL:  http://localhost:$HTTP_PORT/sparql"
-echo "ODBC:    DSN=FreebaseVirtuosoDSN (host=localhost port=$SQL_PORT uid=dba pwd=$DBA_PASSWORD)"
+echo "ODBC:    DSN=FreebaseVirtuosoDSN (host=localhost port=$SQL_PORT uid=dba pwd=****)"
 echo "Env:     $REPO_ROOT/.env.freebase"
 echo "Run TOT: scripts/run_tot_freebase_example.sh  (按需改参数)"
