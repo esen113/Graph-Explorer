@@ -259,12 +259,35 @@ class GraphAgent:
         self.phase_tail_placeholder = "{{PHASE_TAIL}}"
         self.enforce_finish_only = bool(int(os.getenv("TOT_ENFORCE_FINISH_ONLY", "0")))
 
-        # 加载图
-        with open(os.path.join(args.path, "graph.json"), encoding="utf-8") as f:
-            self.graph = json.load(f)
-        from .graph_funcs import graph_funcs
+        # 加载图 / 选择后端
+        backend = getattr(args, "kg_backend", "json").lower().strip()
 
-        self.gfunc = graph_funcs(self.graph)
+        if backend == "freebase_sparql":
+            self.graph = None
+            from .fb_graph_funcs import FBGraphFuncs
+
+            ontology_dir = os.path.join(os.path.dirname(__file__), "..", "ontology")
+            if not os.path.isdir(ontology_dir):
+                ontology_dir = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "ontology",
+                )
+
+            self.gfunc = FBGraphFuncs(
+                odbc_dsn=getattr(args, "freebase_odbc_dsn", os.getenv("FREEBASE_ODBC_DSN")),
+                odbc_host=getattr(args, "freebase_odbc_host", os.getenv("FREEBASE_SQL_HOST", "localhost")),
+                odbc_port=getattr(args, "freebase_odbc_port", os.getenv("FREEBASE_SQL_PORT", "1111")),
+                odbc_user=os.getenv("FREEBASE_DBA_USER", "dba"),
+                odbc_pwd=os.getenv("FREEBASE_DBA_PASSWORD", "dba"),
+                sparql_url=getattr(args, "freebase_sparql_url", os.getenv("FREEBASE_SPARQL_URL")),
+                ontology_dir=ontology_dir,
+            )
+        else:
+            with open(os.path.join(args.path, "graph.json"), encoding="utf-8") as f:
+                self.graph = json.load(f)
+            from .graph_funcs import graph_funcs
+
+            self.gfunc = graph_funcs(self.graph)
 
         # ------- Retriever & value-field map (兼容旧/新两种管线) -------
         # 展示白名单（哪些字段要带值显示），优先从已有模块拿；拿不到就用空表
@@ -289,16 +312,20 @@ class GraphAgent:
         if ext is not None:
             self.retriever = ext
 
-        # 兼容旧路径：若仍然显式提供了 embedding_pkl，则按老逻辑构建一次
-        if self.retriever is None:
+        if backend == "freebase_sparql":
+            from .fb_retriever import FreebaseRetriever
+
+            self.retriever = FreebaseRetriever(
+                self.gfunc,
+                alias_path=getattr(args, "freebase_alias", None),
+            )
+        elif self.retriever is None:
             embed_pkl = getattr(args, "embedding_pkl", None)
             if embed_pkl:
                 embed_path = embed_pkl if os.path.isabs(embed_pkl) else os.path.join(args.path, embed_pkl)
                 try:
-                    # 旧版 retriever（会读 pkl 或在线算向量）
                     from .retriever import Retriever as OldRetriever
                 except Exception:
-                    # 有些仓库 retriever 在 tools 目录
                     from tot.tools.retriever_new import Retriever as OldRetriever
 
                 self.retriever = OldRetriever(
