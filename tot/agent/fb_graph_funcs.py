@@ -2,7 +2,7 @@
 from __future__ import annotations
 import os
 import re
-from typing import Dict, List, Set, Tuple, Optional
+from typing import Dict, List, Set, Optional, Union
 
 import pyodbc
 
@@ -29,8 +29,8 @@ def _read_tsv_any(path_candidates: List[str]) -> List[List[str]]:
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    # 兼容空白分隔或制表符
-                    parts = re.split(r"\s+|\t", line)
+                    # 先按制表符切分；没有制表符时回退到多空白
+                    parts = line.split("\t") if "\t" in line else re.split(r"\s+", line)
                     rows.append(parts)
             return rows
     return []
@@ -123,11 +123,13 @@ class FBGraphFuncs:
                 os.path.join(ontology_dir, "reverse_properties"),
             ]
         )
-        self.reverse_map: Dict[str, Tuple[str, str]] = {}
+        self.reverse_map: Dict[str, Union[str, tuple, list]] = {}
         for cols in rev_rows:
             if len(cols) >= 2:
-                self.reverse_map[cols[0]] = ("", "")
-                self.reverse_map[cols[1]] = ("", "")
+                a, b = cols[0].strip(), cols[1].strip()
+                if a and b:
+                    self.reverse_map[a] = b
+                    self.reverse_map[b] = a
 
         # 4) 缓存与接口
         self._node_cache: Dict[str, Dict[str, Dict[str, List[str]] | Dict[str, str]]] = {}
@@ -154,7 +156,7 @@ class FBGraphFuncs:
     def set_type_vocabulary(self, vocab: Optional[Set[str]]) -> None:
         self._type_vocab = set(vocab or [])
 
-    def set_reverse_map(self, reverse_map: Optional[Dict[str, Tuple[str, str]]]) -> None:
+    def set_reverse_map(self, reverse_map: Optional[Dict[str, Union[str, tuple, list]]]) -> None:
         self.reverse_map = dict(reverse_map or {})
 
     def set_id_prefix_fallback(self, enabled: bool) -> None:  # pragma: no cover - interface only
@@ -212,7 +214,8 @@ class FBGraphFuncs:
         if nid in self._node_cache:
             return self._node_cache[nid]
 
-        q = PREFIX + f"SELECT ?p ?o WHERE {{ fb:{nid} ?p ?o }}"
+        limit = int(os.getenv("FB_MAX_TRIPLES_PER_NODE", "4000"))
+        q = PREFIX + f"SELECT ?p ?o WHERE {{ fb:{nid} ?p ?o }} LIMIT {limit}"
         try:
             rows = self._sparql_rows(q)
         except Exception:

@@ -29,11 +29,12 @@ class FreebaseRetriever:
         return None
 
     def _query_by_name_exact(self, name: str) -> List[str]:
+        safe = (name or "").replace('"', r'\"')
         query = (
             "PREFIX fb: <http://rdf.freebase.com/ns/>\n"
             f'SELECT DISTINCT ?e WHERE {{ '
-            f'{{ ?e fb:type.object.name "{name}"@en }} '
-            f'UNION {{ ?e fb:common.topic.alias "{name}"@en }} '
+            f'{{ ?e fb:type.object.name "{safe}"@en }} '
+            f'UNION {{ ?e fb:common.topic.alias "{safe}"@en }} '
             f'}} LIMIT 50'
         )
         rows = self.gfunc._sparql_rows(query)
