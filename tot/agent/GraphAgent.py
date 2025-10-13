@@ -262,11 +262,10 @@ class GraphAgent:
         # 加载图 / 选择后端
         backend = getattr(args, "kg_backend", "json").lower().strip()
         # schema 校验模式：json 默认 strict；freebase 默认 light
-        self.schema_mode = getattr(
-            args,
-            "schema_mode",
-            "light" if backend == "freebase_sparql" else "strict",
-        )
+        schema_override = getattr(args, "schema_mode", None)
+        if not schema_override:
+            schema_override = "light" if backend == "freebase_sparql" else "strict"
+        self.schema_mode = schema_override
         self._schema_light = self.schema_mode == "light"
 
         if backend == "freebase_sparql":
@@ -450,7 +449,19 @@ class GraphAgent:
             dataset_symm = set()
 
         # 仅保留 schema/图里实际存在的关系名，避免拼写错误引发静默失效
-        self.undirected_relations: Set[str] = {r for r in dataset_symm if r in self.allowed_relations}
+        # light：若未在 config 指定，就直接用 reverse_map 的键作为“可自动反向”的关系集合；
+        #        与 allowed_relations 取交集可过滤拼写错误。
+        if self._schema_light:
+            base = set(dataset_symm) if dataset_symm else set(getattr(self, "reverse_map", {}).keys())
+            if self.allowed_relations:
+                self.undirected_relations = {r for r in base if r in self.allowed_relations}
+            else:
+                self.undirected_relations = base
+        else:
+            self.undirected_relations: Set[str] = {
+                r for r in dataset_symm
+                if r in self.allowed_relations
+            }
 
         # 开关：是否启用自动反跳（也允许在 graph_config 里覆盖）
         self.auto_reverse_enabled = bool(getattr(cfg, "AUTO_REVERSE_ENABLED", True))
@@ -463,18 +474,30 @@ class GraphAgent:
         return self
 
     def _safe_node_type(self, nid: str) -> str:
+        """Return a STRING node type (never a list)."""
         t = self.g_evidence.get(nid, {}).get("type", "")
         if t:
             return t
         try:
-            t = self.gfunc.get_type(nid) or ""
+            types = self.gfunc.get_type(nid)
+            t = (types[0] if isinstance(types, (list, tuple)) and types else "")
         except Exception:
             t = ""
         if t:
             return t
         info = self.gfunc.graph_index.get(nid) or {}
         feats = info.get("features", {}) or {}
-        return feats.get("node_type", "") or ""
+        feat_nt = feats.get("node_type", "")
+        if isinstance(feat_nt, (list, tuple)):
+            feat_nt = feat_nt[0] if feat_nt else ""
+        elif feat_nt:
+            feat_nt = str(feat_nt)
+        if feat_nt:
+            return feat_nt
+        fallback = self.gfunc.get_feature(nid, "node_type")
+        if isinstance(fallback, (list, tuple)):
+            fallback = fallback[0] if fallback else ""
+        return str(fallback or "")
 
     @staticmethod
     def _strip_phase_contract_blocks(text: str) -> str:
@@ -844,13 +867,11 @@ class GraphAgent:
                 or self.gfunc.get_feature(n.id, "name")
                 or ""
             )
-            node_type = (
-                self.gfunc.get_type(n.id)  # 优先规范化
-                or n.node_type
-                or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("node_type", "")
-                or self.gfunc.get_feature(n.id, "node_type")
-                or ""
-            )
+            node_type = self._safe_node_type(n.id) or n.node_type or ""
+            if isinstance(node_type, (list, tuple)):
+                node_type = node_type[0] if node_type else ""
+            else:
+                node_type = str(node_type)
             lines.append(f"[{n.id}] node_type={node_type} relations=[{rel_show}]")
             pad = " " * (len(str(n.id)) + 2)
             feat_keys = self._feature_keys_from_any(n.features)
@@ -1291,10 +1312,11 @@ class GraphAgent:
 
         node_type = self.g_evidence.get(node_id, {}).get("type", "")
         if not node_type:
-            try:
-                node_type = self.gfunc.get_type(node_id) or ""
-            except Exception:
-                node_type = ""
+            node_type = self._safe_node_type(node_id)
+        if isinstance(node_type, (list, tuple)):
+            node_type = node_type[0] if node_type else ""
+        else:
+            node_type = str(node_type)
         ok, reason = self._check_hop_direction(node_type, rel, rev, node_id, st)
         if ok:
             return (True, "")
@@ -1574,7 +1596,8 @@ class GraphAgent:
                 ndata = self.gfunc.graph_index.get(nid, {})
                 feats = ndata.get("features", {})
                 try:
-                    ntype_final = self.gfunc.get_type(nid) or ntype
+                    _types = self.gfunc.get_type(nid)
+                    ntype_final = (_types[0] if isinstance(_types, (list, tuple)) and _types else ntype)
                 except Exception:
                     ntype_final = ntype
                 if nid not in self.g_evidence:
@@ -1682,7 +1705,7 @@ class GraphAgent:
                     feats = ndata.get("features", {})
                     if d not in self.g_evidence:
                         try:
-                            node_t = self.gfunc.get_type(d)
+                            node_t = self._safe_node_type(d)
                         except Exception:
                             node_t = feats.get("node_type", "")
                         self.g_evidence[d] = {
@@ -1778,13 +1801,11 @@ class GraphAgent:
                 udata = self.gfunc.graph_index.get(uid, {}) or {}
                 feats = udata.get("features", {}) or {}
                 urels = ", ".join(sorted(self.gfunc.list_relations(uid)))
-                utype = (
-                    self.gfunc.get_type(uid)  # 优先规范化
-                    or self.g_evidence.get(uid, {}).get("type", "")
-                    or feats.get("node_type", "")
-                    or self.gfunc.get_feature(uid, "node_type")
-                    or ""
-                )
+                utype = self._safe_node_type(uid)
+                if isinstance(utype, (list, tuple)):
+                    utype = utype[0] if utype else ""
+                else:
+                    utype = str(utype)
                 uname = (
                     self.g_evidence.get(uid, {}).get("name", "")
                     or feats.get("name", "")
