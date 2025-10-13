@@ -134,6 +134,8 @@ def main():
 
     ap.add_argument("--kg_backend", default="json", choices=["json", "freebase_sparql"],
                     help="知识库后端：json(默认) 或 freebase_sparql")
+    ap.add_argument("--schema_mode", default=None, choices=["strict", "light"],
+                    help="覆盖默认校验模式：json=strict, freebase_sparql=light")
     ap.add_argument("--freebase_sparql_url", default=None,
                     help="Freebase SPARQL HTTP 端点（可选，ODBC 失败时兜底）")
     ap.add_argument("--freebase_odbc_dsn", default=None,

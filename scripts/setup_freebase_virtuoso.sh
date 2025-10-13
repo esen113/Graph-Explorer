@@ -156,7 +156,7 @@ sudo docker run -d --name "$CONTAINER_NAME" \
 echo "[STEP] 等待 Virtuoso HTTP $HTTP_PORT 就绪"
 for i in {1..150}; do
   code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:$HTTP_PORT/sparql" || true)
-  if [[ "$code" == "200" || "$code" == "400" || "$code" == "302" ]]; then
+  if [[ "$code" == "200" || "$code" == "400" || "$code" == "302" || "$code" == "404" ]]; then
     echo "[OK] HTTP /sparql is up ($code)"
     break
   fi
