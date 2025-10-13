@@ -132,9 +132,22 @@ def main():
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--save_file", required=True)
 
-    # === 只读索引相关 ===
-    ap.add_argument("--index_dir", required=True,
-                    help="目录内需有 flatip.index 与 meta.pkl，如 tot/data/<dataset>/index")
+    ap.add_argument("--kg_backend", default="json", choices=["json", "freebase_sparql"],
+                    help="知识库后端：json(默认) 或 freebase_sparql")
+    ap.add_argument("--freebase_sparql_url", default=None,
+                    help="Freebase SPARQL HTTP 端点（可选，ODBC 失败时兜底）")
+    ap.add_argument("--freebase_odbc_dsn", default=None,
+                    help="可选：ODBC DSN 名称；缺省使用 Virtuoso 驱动直连")
+    ap.add_argument("--freebase_odbc_host", default=None,
+                    help="ODBC 直连主机，默认 localhost")
+    ap.add_argument("--freebase_odbc_port", default=None,
+                    help="ODBC 直连端口，默认 1111")
+    ap.add_argument("--freebase_alias", default=None,
+                    help="可选：名称→MID 别名表，制表符分隔")
+
+    # === 只读索引相关（仅 json 后端需要） ===
+    ap.add_argument("--index_dir", required=False,
+                    help="仅 json 后端需要：目录内需有 flatip.index 与 meta.pkl，如 tot/data/<dataset>/index")
     ap.add_argument("--index_metric", choices=["ip","cosine"], default="ip",
                     help="与你合并索引时一致：ip(默认) 或 cosine")
     ap.add_argument("--embed_model_name", default="sentence-transformers/all-mpnet-base-v2",
@@ -220,12 +233,15 @@ def main():
 
     # 数据文件
     graph_file = os.path.join(args.path, "graph.json")
-    qa_file    = os.path.join(args.path, "data.json")
-    assert os.path.isfile(graph_file), f"缺少 {graph_file}"
-    assert os.path.isfile(qa_file),    f"缺少 {qa_file}"
+    qa_file = os.path.join(args.path, "data.json")
+    graph = None
 
-    with open(graph_file, "r", encoding="utf-8") as f:
-        graph = json.load(f)
+    if args.kg_backend != "freebase_sparql":
+        assert os.path.isfile(graph_file), f"缺少 {graph_file}"
+        with open(graph_file, "r", encoding="utf-8") as f:
+            graph = json.load(f)
+
+    assert os.path.isfile(qa_file), f"缺少 {qa_file}"
 
     qa_pairs = []
     with jsonlines.open(qa_file, "r") as r:
@@ -256,32 +272,35 @@ def main():
     agent._log_dir = log_dir
 
     # === 注入“只读索引”检索器 ===
-    from tot.agent.retriever import Retriever as IndexRetriever
-    assert os.path.isdir(args.index_dir), f"--index_dir 不存在: {args.index_dir}"
+    if args.kg_backend != "freebase_sparql":
+        assert args.index_dir and os.path.isdir(args.index_dir), (
+            f"--index_dir 不存在或未提供（仅 json 后端需要）: {args.index_dir}"
+        )
+        from tot.agent.retriever import Retriever as IndexRetriever
 
-    # TIMER: 读 FAISS
-    t1 = time.time()
-    retriever = IndexRetriever(
-        index_dir=args.index_dir,
-        graph=graph,
-        embed_model_name=args.embed_model_name,
-        faiss_gpu=args.faiss_gpu,
-        metric=args.index_metric,
-    )
-    logging.info("TIMER faiss.Index load: %.1fs", time.time() - t1)
+        t1 = time.time()
+        retriever = IndexRetriever(
+            index_dir=args.index_dir,
+            graph=graph,
+            embed_model_name=args.embed_model_name,
+            faiss_gpu=args.faiss_gpu,
+            metric=args.index_metric,
+        )
+        logging.info("TIMER faiss.Index load: %.1fs", time.time() - t1)
 
-    # TIMER: 首次检索预热
-    t2 = time.time()
-    try:
-        _ = retriever.search_and_filter("warmup", k=1)
-    except Exception as e:
-        logging.debug("warmup search failed: %s", e)
-    logging.info("TIMER first search: %.1fs", time.time() - t2)
+        t2 = time.time()
+        try:
+            _ = retriever.search_and_filter("warmup", k=1)
+        except Exception as e:
+            logging.debug("warmup search failed: %s", e)
+        logging.info("TIMER first search: %.1fs", time.time() - t2)
 
-    if hasattr(agent, "set_retriever"):
-        agent.set_retriever(retriever)
+        if hasattr(agent, "set_retriever"):
+            agent.set_retriever(retriever)
+        else:
+            setattr(agent, "retriever", retriever)
     else:
-        setattr(agent, "retriever", retriever)
+        logging.info("Use Freebase SPARQL backend — skip vector index.")
 
     # 总初始化耗时
     logging.info("TIMER total init: %.1fs", time.time() - t0)
