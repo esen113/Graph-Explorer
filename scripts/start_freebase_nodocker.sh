@@ -39,7 +39,7 @@ ok "系统盘可用：$(df -h / | awk 'NR==2{print $4}')"
 
 echo "[STEP] 1) 安装基础依赖"
 apt-get update -y >/dev/null
-apt-get install -y curl ca-certificates rsync >/dev/null
+apt-get install -y curl ca-certificates rsync iproute2 >/dev/null
 
 echo "[STEP] 2) 自动选择空闲端口（避免冲突）"
 pick_free() {
