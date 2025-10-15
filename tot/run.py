@@ -445,11 +445,67 @@ def main():
             args.save_file,
         )
 
-    # === 读取 graph_config.py（按原流程）===
+    # === 读取 graph_config.py；在 Freebase 模式下允许缺省并动态合成 ===
+    from types import SimpleNamespace
+
     cfg_path = os.path.join(args.path, "graph_config.py")
-    spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
-    graph_cfg = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(graph_cfg)  # type: ignore[attr-defined]
+    graph_cfg = None
+    if args.kg_backend == "freebase_sparql" and not os.path.isfile(cfg_path):
+        # 没有静态 schema；基于 FBGraphFuncs 动态构造一个“迷你 schema”
+        rm = getattr(getattr(agent, "gfunc", None), "reverse_map", {}) or {}
+        # 反向关系的键天然就是“可自动反向”的候选集合
+        undirected = set(rm.keys())
+        # 类型词表（能拿到什么就用什么）
+        type_vocab = set()
+        for attr in ("type_vocab", "types", "type_vocabulary"):
+            tv = getattr(agent.gfunc, attr, None) if getattr(agent, "gfunc", None) else None
+            if tv:
+                try:
+                    type_vocab = set(tv)
+                    break
+                except Exception:
+                    pass
+        # 若仍然缺失，则尝试从 reverse_map 的结构里兜底挖掘类型信息
+        if not type_vocab and isinstance(rm, dict):
+            for v in rm.values():
+                if isinstance(v, (tuple, list)) and len(v) >= 2:
+                    s, d = v[0], v[1]
+                    if isinstance(s, str):
+                        type_vocab.add(s)
+                    if isinstance(d, str):
+                        type_vocab.add(d)
+                elif isinstance(v, dict):
+                    for k in ("domain", "range", "src", "dst", "source_type", "target_type"):
+                        t = v.get(k)
+                        if isinstance(t, str):
+                            type_vocab.add(t)
+        graph_cfg = SimpleNamespace(
+            NODE_TYPES=type_vocab,
+            TYPE_CONSTRAINTS={},             # Freebase 走“轻 schema”，不做全局类型→关系约束
+            REVERSE_MAP=rm,
+            UNDIRECTED_RELATIONS=undirected, # 若空，GraphAgent 内仍会在 light 模式下动态放行
+            AUTO_REVERSE_SOURCE="reverse_map",
+            AUTO_REVERSE_ENABLED=True,
+            NODETYPE_KEYWORDS=set(),
+        )
+        try:
+            # 让分类器知道可能的 node types（对 planner 的提示很重要）
+            from tot.planner.type_classifier import set_node_types
+
+            set_node_types(list(graph_cfg.NODE_TYPES))
+        except Exception:
+            pass
+        logger.info(
+            "Freebase dynamic schema: types=%d, reverse=%d, undirected=%d, mode=%s",
+            len(graph_cfg.NODE_TYPES),
+            len(graph_cfg.REVERSE_MAP),
+            len(graph_cfg.UNDIRECTED_RELATIONS),
+            graph_cfg.AUTO_REVERSE_SOURCE,
+        )
+    else:
+        spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
+        graph_cfg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(graph_cfg)  # type: ignore[attr-defined]
 
     from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
 
