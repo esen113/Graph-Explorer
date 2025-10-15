@@ -2495,10 +2495,24 @@ class GraphAgent:
         self._mark_failures(root)
 
         mode = getattr(self, "eval_mode", "exact")
+        gold = self.key  # gold 可以是 str 或 list[str]
+
+        def _em_multi(pred, gold):
+            if isinstance(gold, (list, tuple, set)):
+                return any(EM(pred, g) for g in gold)
+            return EM(pred, gold)
+
         if mode == "gpt4":
-            self.score = gpt4_score(self.question, self.key, self.answer)
+            try:
+                if isinstance(gold, (list, tuple, set)):
+                    self.score = max(gpt4_score(self.question, g, self.answer) for g in gold) if gold else 0.0
+                else:
+                    self.score = gpt4_score(self.question, gold, self.answer)
+            except Exception:
+                # 评测失败时退化到 exact
+                self.score = 1.0 if _em_multi(self.answer, gold) else 0.0
         else:
-            self.score = 1.0 if EM(self.answer, self.key) else 0.0
+            self.score = 1.0 if _em_multi(self.answer, gold) else 0.0
 
     def _mark_failures(self, node: SearchNode) -> bool:
         if node.finished:
