@@ -2304,6 +2304,7 @@ class GraphAgent:
             # (2) Action —— **永远**重新发 Action prompt，让模型在 JSON 约束下输出
             parsing_failed = False
             child = None
+            aobj = None  # ← 保底
             try:
                 aline = self._call_llm(
                     self._prompt(
@@ -2355,7 +2356,13 @@ class GraphAgent:
                         self.answer = current.answer
                         break
                     else:
+                        # 解析失败这条路，已经完成“反思一次并切分支”，
+                        # 直接进入下一轮主循环，别再往下走（否则会引用到未定义的 aobj）
                         continue
+                else:
+                    child.failed = True
+                    # 解析失败而且反思也没起效，直接进入下一轮
+                    continue
 
             if not parsing_failed:
                 new_st = copy.deepcopy(current.state)
