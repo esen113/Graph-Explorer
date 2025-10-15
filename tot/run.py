@@ -19,7 +19,7 @@ os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 # os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")   # 若需固定可开启
 
 import json
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, List
 import argparse
 import logging
 import jsonlines
@@ -115,6 +115,10 @@ def main():
                     help="数据集名（对应 tot/data/<dataset>）")
     ap.add_argument("--path", default=None,
                     help="数据集目录（含 graph.json 与 data.json）; 默认 tot/data/<dataset>")
+    ap.add_argument("--qa_file", default=None,
+                    help="QA 文件路径。支持 jsonlines(一行一个对象) 或 CWQ 的 JSON 数组。")
+    ap.add_argument("--cwq_eval_from_sparql", action="store_true",
+                    help="当样本没有 answers 字段时，用样本的 sparql 到 Freebase 端点查询得到 gold。")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--openai_api_key", help="OpenAI API Key")
     group.add_argument("--model_path",    help="本地 HF 模型路径")
@@ -235,20 +239,138 @@ def main():
 
     # 数据文件
     graph_file = os.path.join(args.path, "graph.json")
-    qa_file = os.path.join(args.path, "data.json")
+    def _exec_cwq_sparql_for_gold(sparql: str, endpoint_url: str) -> List[str]:
+        """把 CWQ 样本里的 SPARQL 发到 Virtuoso SPARQL 端点，拿回文本答案列表。"""
+        if not sparql or not endpoint_url:
+            return []
+        try:
+            # 优先 requests；没有则用 urllib
+            try:
+                import requests
+                resp = requests.post(
+                    endpoint_url,
+                    headers={"Accept": "application/sparql-results+json"},
+                    data={"query": sparql},
+                    timeout=60,
+                )
+                resp.raise_for_status()
+                js = resp.json()
+            except Exception:
+                import urllib.parse, urllib.request, json as _json
+                req = urllib.request.Request(
+                    endpoint_url,
+                    data=urllib.parse.urlencode({"query": sparql}).encode("utf-8"),
+                    headers={"Accept": "application/sparql-results+json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=60) as f:
+                    js = _json.loads(f.read().decode("utf-8", "ignore"))
+
+            head_vars = (js.get("head") or {}).get("vars") or []
+            bindings = (js.get("results") or {}).get("bindings", [])
+            prefer = "x" if "x" in head_vars else None
+
+            out = []
+            for b in bindings:
+                if prefer and prefer in b:
+                    keys = [prefer]
+                else:
+                    keys = head_vars or list(b.keys())
+                for v in keys:
+                    if not v:
+                        continue
+                    cell = b.get(v)
+                    if not cell:
+                        continue
+                    val = cell.get("value", "")
+                    if val:
+                        out.append(str(val))
+            # 去重（大小写和空白归一）
+            seen = set()
+            uniq = []
+            for s in out:
+                key = " ".join(str(s).lower().split())
+                if key not in seen:
+                    seen.add(key)
+                    uniq.append(s)
+            return uniq
+        except Exception as e:
+            logging.warning("CWQ gold from SPARQL failed: %s", e)
+            return []
+
+    # 选择并读取 QA 文件
+    qa_file = args.qa_file or os.path.join(args.path, "data.json")
+    qa_pairs = []
+
+    def _is_cwq_array(obj):
+        return isinstance(obj, list) and obj and isinstance(obj[0], dict) and "question" in obj[0] and ("ID" in obj[0] or "qid" in obj[0])
+
+    def _normalize_answers(ans):
+        if not ans:
+            return []
+        if isinstance(ans, list):
+            if ans and isinstance(ans[0], dict):
+                out = []
+                for a in ans:
+                    if not isinstance(a, dict):
+                        v = str(a).strip()
+                    else:
+                        v = a.get("answer") or a.get("value") or a.get("text") or ""
+                        v = str(v).strip()
+                    if v:
+                        out.append(v)
+                return out
+            return [str(a).strip() for a in ans if str(a).strip()]
+        s = str(ans).strip()
+        return [s] if s else []
+
+    if os.path.isfile(qa_file):
+        # 先尝试整个 JSON 读取（CWQ 的 JSON 是数组）
+        try:
+            with open(qa_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if _is_cwq_array(raw):
+                # CWQ JSON 数组
+                for i, o in enumerate(raw):
+                    qid = o.get("ID") or o.get("qid") or f"cwq_{i}"
+                    q   = (o.get("question") or "").strip()
+                    ans_raw = o.get("answers")  # dev/train 才有，test 通常无
+                    if (not ans_raw) and args.cwq_eval_from_sparql and o.get("sparql") and args.kg_backend == "freebase_sparql":
+                        # 用 SPARQL 到你配置的端点拿 gold
+                        if not args.freebase_sparql_url:
+                            logging.warning("No --freebase_sparql_url; skip SPARQL gold for qid=%s", qid)
+                            ans_raw = []
+                        else:
+                            ans_raw = _exec_cwq_sparql_for_gold(o["sparql"], args.freebase_sparql_url)
+                    ans = _normalize_answers(ans_raw)
+                    # 统一成 run 环节需要的字段
+                    qa_pairs.append({
+                        "qid": qid,
+                        "question": q,
+                        # 注意：这里把 gold 存到 "answer"，统一成 List[str]
+                        "answer": ans,
+                        "sparql": o.get("sparql"),
+                    })
+            else:
+                # 不是 CWQ 数组，当作 jsonlines 逐行读
+                qa_pairs = []
+                with jsonlines.open(qa_file, "r") as r:
+                    for obj in r:
+                        qa_pairs.append(obj)
+        except json.JSONDecodeError:
+            # 不是纯 JSON（多半是 jsonlines）
+            with jsonlines.open(qa_file, "r") as r:
+                for obj in r:
+                    qa_pairs.append(obj)
+    else:
+        raise FileNotFoundError(f"QA file not found: {qa_file}")
+
     graph = None
 
     if args.kg_backend != "freebase_sparql":
         assert os.path.isfile(graph_file), f"缺少 {graph_file}"
         with open(graph_file, "r", encoding="utf-8") as f:
             graph = json.load(f)
-
-    assert os.path.isfile(qa_file), f"缺少 {qa_file}"
-
-    qa_pairs = []
-    with jsonlines.open(qa_file, "r") as r:
-        for obj in r:
-            qa_pairs.append(obj)
     if args.test:
         qa_pairs = qa_pairs[:1]
         args.max_steps = min(args.max_steps, 2)
@@ -456,14 +578,21 @@ def main():
             stats["halted"] += 1
 
         stats["score_sum"] += agent.get_score()
-        ref_answer = gt_answer
+        ref_answer = gt_answer  # 可能是 str 或 list[str]
         model_answer = agent.answer
+
+        def _best_rouge(refs, pred):
+            if isinstance(refs, (list, tuple, set)):
+                return max((rouge_l_f1(r, pred) for r in refs), default=0.0)
+            return rouge_l_f1(refs, pred)
+
         try:
-            rouge = rouge_l_f1(ref_answer, model_answer)
+            rouge = _best_rouge(ref_answer, model_answer)
         except Exception as e:
             logger.error(f"QID={qid}: Rouge-L failed: {e}")
             rouge = 0.0
-        gpt4s = agent.get_score()
+
+        gpt4s = agent.get_score()  # GraphAgent 内已兼容 gold 列表
 
         result = {
             "qid": qid,
