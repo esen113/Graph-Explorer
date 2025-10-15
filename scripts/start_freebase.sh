@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # scripts/start_freebase.sh
-# 一键：在新 Pod 上构建并启动 Virtuoso + 加载 Freebase（默认图 http://freebase.com）
-# 再顺带：安装/注册 ODBC 驱动 + 校验 pyodbc + 写出 .env.freebase（RUN 即用）
+# 一键：构建并启动 Virtuoso + 加载 Freebase（默认图 http://freebase.com）
+# 另外：安装/注册 ODBC 驱动 + 为 python3/python 安装 pyodbc + 校验连通
+# 产物：/root/freebase_virtuoso/.env.freebase（RUN 即用）
 
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-# ===== 可按需覆盖的参数（环境变量覆写即可） =====
+# ===== 可按需覆盖的参数 =====
 REPO_URL="${REPO_URL:-https://github.com/openlink/virtuoso-opensource.git}"
-TAG="${TAG:-develop/7}"                                 # develop/7 在新系统最稳
-DEFAULT_GRAPH="${DEFAULT_GRAPH:-http://freebase.com}"  # 你的库默认图
-VOL="${VOL:-/workspace/freebase_virtuoso}"             # 卷里的“金本位”目录（含 virtuoso.db）
-STAGE="${STAGE:-/root/freebase_virtuoso}"              # 系统盘运行目录
-SRC_DIR="${SRC_DIR:-/opt/virt-src}"                    # 源码目录
-PREFIX="${PREFIX:-/opt/virtuoso}"                      # 安装路径
+TAG="${TAG:-develop/7}"
+DEFAULT_GRAPH="${DEFAULT_GRAPH:-http://freebase.com}"
+VOL="${VOL:-/workspace/freebase_virtuoso}"
+STAGE="${STAGE:-/root/freebase_virtuoso}"
+SRC_DIR="${SRC_DIR:-/opt/virt-src}"
+PREFIX="${PREFIX:-/opt/virtuoso}"
 
 mkdir -p "$STAGE" "$SRC_DIR" "$PREFIX"
 
@@ -22,8 +23,8 @@ ok(){   echo "[OK]  $*"; }
 
 # ---------- 预检 ----------
 echo "[STEP] 0) 预检"
-findmnt -T /workspace >/dev/null 2>&1 || fail "/workspace 未挂 Network Volume（部署 Pod 时把卷挂到 /workspace）"
-[[ -f "$VOL/virtuoso.db" ]] || fail "缺少 $VOL/virtuoso.db（应为 ~139G）"
+findmnt -T /workspace >/dev/null 2>&1 || fail "/workspace 未挂载（请把卷挂到 /workspace）"
+[[ -f "$VOL/virtuoso.db" ]] || fail "缺少 $VOL/virtuoso.db（应 ~139G）"
 (( $(stat -c '%s' "$VOL/virtuoso.db") >= 100*1024*1024*1024 )) || fail "virtuoso.db 体积异常（<100GB）"
 (( $(df -B1 / | awk 'NR==2{print $4}') >= 150*1024*1024*1024 )) || fail "系统盘可用空间 <150GB"
 ok "/workspace + DB 就绪；系统盘空间充足"
@@ -34,8 +35,9 @@ apt-get update -y >/dev/null
 apt-get install -y \
   build-essential git automake autoconf libtool \
   flex bison gperf gawk m4 pkg-config libreadline-dev zlib1g-dev \
-  ca-certificates rsync iproute2 jq \
+  ca-certificates rsync iproute2 jq curl \
   unixodbc unixodbc-dev libodbc2 libvirtodbc0 \
+  libgnutls28-dev libssl-dev \
   >/dev/null
 
 # ---------- 选不冲突端口 ----------
@@ -59,7 +61,7 @@ elif conf_try CFLAGS="-O2" ./configure --prefix="$PREFIX" --with-readline --with
   ok "configure: 禁用 SSL"
 else
   CFLAGS="-O2" ./configure --prefix="$PREFIX" --with-readline >/dev/null
-  ok "configure: 使用系统 OpenSSL（libssl-dev）"
+  ok "configure: 使用系统 OpenSSL"
 fi
 
 make -j"$(nproc)"  >/dev/null
@@ -90,23 +92,33 @@ ServerPort      = ${HTTP_PORT}
 EOF
 
 # ---------- 启动 ----------
-echo "[STEP] 6) 启动服务 + HTTP 冒烟测试"
+echo "[STEP] 6) 启动服务"
 ulimit -n 1048576
 ( cd "$STAGE" && "$VROOT/bin/virtuoso-t" -c virtuoso.ini +wait ) &
-sleep 2
-ss -lntp | egrep ":${HTTP_PORT}|:${SQL_PORT}" || true
 
+# --- 等 HTTP 端点就绪（避免 Connection refused）---
 SPARQL_URL="http://localhost:${HTTP_PORT}/sparql?default-graph-uri=${DEFAULT_GRAPH}"
-echo "[SMOKE-HTTP] 任意三元组（默认图：${DEFAULT_GRAPH}）"
+echo "[WAIT] 等待 SPARQL HTTP 就绪：$SPARQL_URL"
+READY=0
+for i in $(seq 1 240); do
+  if curl -sf -m 2 "$SPARQL_URL" \
+      -H 'Accept: application/sparql-results+json' \
+      --data-urlencode 'query=SELECT (1 as ?x) WHERE {}' >/dev/null; then
+    READY=1; break
+  fi
+  sleep 1
+done
+(( READY == 1 )) || fail "HTTP /sparql 长时间未就绪，请查看 $STAGE/virtuoso.log"
+
+echo "[SMOKE-HTTP] 任意三元组"
 curl -s "$SPARQL_URL" -H 'Accept: application/sparql-results+json' \
   --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o } LIMIT 1' | head -c 400; echo
 
 # ---------- 注册 ODBC 驱动并校验 pyodbc ----------
-echo "[STEP] 7) 注册 ODBC 驱动 + 校验 pyodbc & ODBC 连通性"
+echo "[STEP] 7) 注册 ODBC 驱动 + 为 python3/python 分别安装/校验 pyodbc"
 DRV_SO="$(ls /usr/lib/*/odbc/virtodbc*.so 2>/dev/null | head -n1 || true)"
 [[ -n "${DRV_SO}" ]] || fail "没找到 Virtuoso ODBC 驱动库（virtodbc*.so）"
 
-# 写 /etc/odbcinst.ini（若已存在同名段落，覆盖）
 cat >/etc/odbcinst.ini <<INI
 [Virtuoso]
 Description=OpenLink Virtuoso ODBC Driver
@@ -116,21 +128,32 @@ FileUsage=1
 Threading=2
 INI
 
-# 安装 pyodbc（若系统 Python 找不到就用 pip 补）
-if ! python3 - <<'PY' >/dev/null 2>&1
-import pyodbc
+# 为 python3 / python 两套解释器都装上 pyodbc（保证你用哪个命令跑都能 import）
+ensure_pyodbc_for() {
+  local BIN="$1"
+  command -v "$BIN" >/dev/null 2>&1 || return 0
+  if ! "$BIN" - <<'PY' >/dev/null 2>&1
+import pyodbc, sys
+print("ok", sys.version)
 PY
-then
-  apt-get install -y python3-pip >/dev/null || true
-  python3 -m pip install --no-input --upgrade pip >/dev/null || true
-  python3 -m pip install --no-input pyodbc >/dev/null
-fi
+  then
+    apt-get install -y python3-pip >/dev/null || true
+    "$BIN" -m pip install --no-input --upgrade pip >/dev/null || true
+    "$BIN" -m pip install --no-input pyodbc >/dev/null || true
+  fi
+  "$BIN" - <<'PY'
+import pyodbc, sys
+print("[PYODBC] ok in", sys.executable)
+PY
+}
 
-# ODBC 冒烟（循环等待 SQL 口就绪）
+ensure_pyodbc_for python3
+ensure_pyodbc_for python  # 兼容你用 `python -m tot.run` 的场景
+
+# ODBC 冒烟（循环等 SQL 口 ready）
 python3 - <<PY
 import time, pyodbc, sys
-conn = None
-for i in range(40):
+for i in range(120):
     try:
         conn = pyodbc.connect("DRIVER=Virtuoso;HOST=localhost:${SQL_PORT};UID=dba;PWD=dba;CHARSET=UTF-8", autocommit=True)
         cur = conn.cursor()
@@ -138,11 +161,10 @@ for i in range(40):
         print("[SMOKE-ODBC] ODBC SPARQL OK")
         break
     except Exception as e:
+        last=e
         time.sleep(1)
-        last = e
 else:
-    print("[SMOKE-ODBC] 失败：", last, file=sys.stderr)
-    sys.exit(1)
+    print("[SMOKE-ODBC] 失败：", last, file=sys.stderr); sys.exit(1)
 PY
 
 # ---------- 导出环境（RUN 即用） ----------
@@ -158,5 +180,5 @@ ENV
 ok "Freebase SPARQL => $SPARQL_URL"
 echo "已生成环境文件：$STAGE/.env.freebase"
 echo "使用前先执行：  source $STAGE/.env.freebase"
-echo "（不再输出任何 ToT 示例命令，按你自己的流程运行即可）"
+
 
