@@ -37,7 +37,7 @@ import argparse
 import json
 import os
 import re
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Any
 
 # ------------------ 工具函数 ------------------
 
@@ -522,6 +522,139 @@ class PlanBuilder:
         header.append(f"Q: {self.item.get('question','').strip()}")
         header.append("Plan")
         return "\n".join(header + self.steps) + "\n"
+
+# === NEW: structured plan generator for Freebase SPARQL (CWQ style) ===
+# 输出兼容 StageDetectorSteps 的 steps[]
+_TRI_RE = re.compile(
+    r"(?P<s>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+))\s+"
+    r"(?P<p>ns:[A-Za-z0-9_.]+)\s+"
+    r"(?P<o>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+|\".*?\"(?:\^\^xsd:[A-Za-z:]+)?))\s*\."
+)
+
+
+def _unprefix_simple(term: str) -> str:
+    return term.strip().replace("ns:", "")
+
+
+def _is_var(tok: str) -> bool:
+    return tok.strip().startswith("?")
+
+
+def _is_const(tok: str) -> bool:
+    return tok.strip().startswith("ns:m.")
+
+
+def _extract_where_block_simple(sparql: str) -> str:
+    idx = sparql.find("WHERE")
+    if idx < 0:
+        return ""
+    brace = sparql.find("{", idx)
+    if brace < 0:
+        return ""
+    depth = 0
+    chars: List[str] = []
+    for pos in range(brace, len(sparql)):
+        ch = sparql[pos]
+        if ch == "{":
+            depth += 1
+            if depth == 1:
+                continue
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        if depth >= 1:
+            chars.append(ch)
+    return "".join(chars)
+
+
+def _first_const_entity(triples: List[Tuple[str, str, str]]) -> Optional[str]:
+    for s, _, o in triples:
+        if _is_const(s):
+            return _unprefix_simple(s)
+        if _is_const(o):
+            return _unprefix_simple(o)
+    return None
+
+
+def _new_uid(idx: int) -> str:
+    return f"s{idx}"
+
+
+def generate_linear_steps_from_sparql(sparql: str, question: Optional[str] = None) -> Tuple[List[Dict[str, Any]], str]:
+    """
+    读取 Freebase SPARQL，返回 (steps, plan_text)。
+    steps 为兼容 StageDetectorSteps 的字典列表，plan_text 为可显示的文本计划。
+    该实现为启发式的最小版，覆盖常见 "常量 → hop → node_feature(name)" 模式。
+    """
+
+    body = _extract_where_block_simple(sparql)
+    triples: List[Tuple[str, str, str]] = [
+        (s, _unprefix_simple(p), o) for s, p, o in _TRI_RE.findall(body)
+    ]
+
+    steps: List[Dict[str, Any]] = []
+    lines: List[str] = []
+    uid_idx = 0
+
+    anchor = _first_const_entity(triples)
+    if anchor:
+        steps.append(
+            {
+                "uid": _new_uid(uid_idx),
+                "kind": "retrieve",
+                "produces": f"{{{anchor}}}",
+                "retrieve": {"anchor_id": anchor},
+            }
+        )
+        lines.append(f"{uid_idx}. RETRIEVE(\"{anchor}\") → {{{anchor}}}")
+        uid_idx += 1
+
+    produced_sets: Dict[str, str] = {}
+    if anchor:
+        for s, p, o in triples:
+            if _is_const(s) and _is_var(o):
+                var_name = o.strip()[1:].upper()
+                set_name = var_name
+                steps.append(
+                    {
+                        "uid": _new_uid(uid_idx),
+                        "kind": "hop",
+                        "produces": set_name,
+                        "hop": {
+                            "bind_from": f"{{{anchor}}}",
+                            "rel": p,
+                            "reverse": False,
+                            "type_chain": [],
+                        },
+                        "requires": [f"{{{anchor}}}"],
+                    }
+                )
+                lines.append(f"{uid_idx}. HOP({p}, {{{anchor}}}, reverse=False) → {set_name}")
+                produced_sets[o.strip()] = set_name
+                uid_idx += 1
+
+        last_set = None
+        for _, set_name in produced_sets.items():
+            last_set = set_name
+
+        if last_set:
+            steps.append(
+                {
+                    "uid": _new_uid(uid_idx),
+                    "kind": "node_feature",
+                    "produces": "Ans",
+                    "node_feature": {"from_set": last_set, "attr": "name"},
+                    "requires": [last_set],
+                }
+            )
+            lines.append(f"{uid_idx}. PROJECT_PROPERTY({last_set}, \"name\") → 答案")
+            uid_idx += 1
+
+    plan_text_lines = [f"Q: {question or ''}", "Plan"]
+    plan_text_lines.extend(lines)
+    plan_text = "\n".join(plan_text_lines) + "\n"
+    return steps, plan_text
 
 # ------------------ 主程序 ------------------
 

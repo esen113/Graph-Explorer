@@ -578,16 +578,45 @@ class StageDetectorSteps:
 
         if kind == "retrieve":
             aid = step.get("retrieve", {}).get("anchor_id")
-            return bool(aid) and (aid in retrieved_anchors)
+            ok = bool(aid) and (aid in retrieved_anchors)
+            if ok and produces and produces not in sets_meta:
+                sets_meta[produces] = {
+                    "by_step": step.get("uid"),
+                    "actual": {"kind": "retrieve", "members": [aid]},
+                }
+            return ok
 
         if kind == "hop":
             if not produces:
                 return False
             meta = sets_meta.get(produces)
-            # by_step == 本 step.uid 实锚，防止“乱 hop”误推进
-            if meta and meta.get("by_step") == step.get("uid"):
-                return True
-            return False
+            agent = getattr(self, "agent", None)
+            strict_on = bool(getattr(agent, "strict_hop", False))
+            strict_write = bool(getattr(agent, "strict_write", False))
+            if not strict_on:
+                return bool(meta) and meta.get("by_step") == step.get("uid")
+            if not meta:
+                return False
+            actual = meta.get("actual") or {}
+            hop_spec = step.get("hop") or {}
+            if strict_write and meta.get("by_step") != step.get("uid"):
+                return False
+            mem_src = meta if strict_write else actual
+            if str(actual.get("rel", "")) != str(hop_spec.get("rel", "")):
+                return False
+            if bool(actual.get("reverse", False)) != bool(hop_spec.get("reverse", False)):
+                return False
+            members = mem_src.get("members") or []
+            if not members:
+                return False
+            exp_from = hop_spec.get("bind_from")
+            if exp_from and not _bind_from_aligned(exp_from, actual.get("src_ids") or [], sets_meta):
+                return False
+            type_chain = hop_spec.get("type_chain") or []
+            if len(type_chain) >= 2:
+                if not _type_chain_ok(type_chain, actual.get("src_ids") or [], members, agent):
+                    return False
+            return True
 
         if kind == "postprocess":
             reqs = list(step.get("requires", []) or [])
@@ -605,9 +634,58 @@ class StageDetectorSteps:
             if not produces:
                 return False
             meta = sets_meta.get(produces)
-            return bool(meta)
+            agent = getattr(self, "agent", None)
+            strict_on = bool(getattr(agent, "strict_nf", False))
+            strict_write = bool(getattr(agent, "strict_write", False))
+            if not strict_on:
+                return bool(meta)
+            if not meta:
+                return False
+            actual = meta.get("actual") or {}
+            spec = step.get("node_feature") or step.get("node_feature_scan") or {}
+            if strict_write and meta.get("by_step") != step.get("uid"):
+                return False
+            if str(actual.get("attr", "")) != str(spec.get("attr", "")):
+                return False
+            exp_from = spec.get("id") or spec.get("from_set")
+            if exp_from and not _bind_from_aligned(exp_from, actual.get("ids") or [], sets_meta):
+                return False
+            return True
 
         # 未知种类：退化为“只要 produces 已存在即视作完成”
         if produces:
             return produces in sets_meta
         return False
+
+
+# ---- helpers for strict alignment ----
+def _bind_from_aligned(expect_from: str, used_ids: List[str], sets_meta: Dict[str, Any]) -> bool:
+    if not expect_from:
+        return True
+    if expect_from.startswith("ret:"):
+        target = expect_from.split(":", 1)[1]
+        return bool(used_ids) and all(str(x) == target for x in (used_ids or []))
+    meta = (sets_meta or {}).get(expect_from) or {}
+    actual = meta.get("actual") or {}
+    members = set(actual.get("members") or meta.get("members") or [])
+    if not members:
+        return False
+    return bool(used_ids) and set(used_ids).issubset(members)
+
+
+def _type_chain_ok(type_chain: List[Any], src_ids: List[str], dst_ids: List[str], agent) -> bool:
+    if not agent or not hasattr(agent, "_safe_node_type"):
+        return True
+
+    def _normt(val: Any) -> str:
+        gf = getattr(agent, "gfunc", None)
+        if gf is not None and hasattr(gf, "_normalize_type_key"):
+            try:
+                return gf._normalize_type_key(val)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        return str(val).strip().lower()
+
+    src_ok = any(_normt(agent._safe_node_type(nid)) == _normt(type_chain[0]) for nid in (src_ids or []))
+    dst_ok = any(_normt(agent._safe_node_type(nid)) == _normt(type_chain[-1]) for nid in (dst_ids or []))
+    return src_ok and dst_ok
