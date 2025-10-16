@@ -168,6 +168,12 @@ def main():
     ap.add_argument("--load_in_4bit", action="store_true")
     ap.add_argument("--max_combo", type=int, default=2048)
     ap.add_argument("--max_hops", type=int, default=8)
+    ap.add_argument(
+        "--planner",
+        choices=["auto", "strong", "linear-cwq"],
+        default="auto",
+        help="auto: freebase+sparql 时使用轻量线性规划，否则退回强规划",
+    )
     # 新增：推理时动态加载 LoRA
     ap.add_argument("--lora_dir", default=None,
                     help="LoRA 适配器目录或 HF Repo ID（仅 hf_local 时可选）")
@@ -508,6 +514,7 @@ def main():
         spec.loader.exec_module(graph_cfg)  # type: ignore[attr-defined]
 
     from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
+    from tot.planner.linear_plan_generator import generate_linear_steps_from_sparql
 
     for idx, qa in tqdm(enumerate(qa_pairs), desc="Running TOT", total=len(qa_pairs)):
         qid = qa.get("qid", f"item_{idx}")
@@ -530,17 +537,28 @@ def main():
         if idx == 0:
             t3 = time.time()
 
-        bundle = plan_strong_for_question(
-            question=question,
-            agent=agent,         # ★ 把 GraphAgent 传入
-            graph_cfg=graph_cfg,
-            max_combo=args.max_combo,
-            max_hops=args.max_hops,
-            temperature=agent.temperature,
+        sparql_text = qa.get("sparql") or qa.get("SPARQL") or ""
+        use_linear = (
+            args.kg_backend == "freebase_sparql"
+            and args.planner in {"auto", "linear-cwq"}
+            and bool(sparql_text)
         )
-
-        if idx == 0:
-            logging.info("TIMER first LLM call: %.1fs", time.time() - t3)
+        if use_linear:
+            if idx == 0:
+                logging.info("planner=linear-cwq (no LLM call)")
+            steps, plan_text = generate_linear_steps_from_sparql(sparql_text, question=question)
+            bundle = {"linear": steps, "resolved_entities": {}, "plan_text": plan_text}
+        else:
+            bundle = plan_strong_for_question(
+                question=question,
+                agent=agent,         # ★ 把 GraphAgent 传入
+                graph_cfg=graph_cfg,
+                max_combo=args.max_combo,
+                max_hops=args.max_hops,
+                temperature=agent.temperature,
+            )
+            if idx == 0:
+                logging.info("TIMER first LLM call: %.1fs", time.time() - t3)
 
         # 把 planner 结果喂给 agent
         agent.plan_linear = bundle.get("linear", [])
@@ -548,10 +566,17 @@ def main():
 
         # 在 driver 里已尝试注入；此处仅在尚未注入时再注入一次（去重）
         if not getattr(agent, "_planner_injected", False):
-            inject_boot_log(
-                agent=agent, qid=qid, question=question,
-                bundle=bundle, extra={"max_combo": args.max_combo, "max_hops": args.max_hops}
-            )
+            try:
+                inject_boot_log(
+                    agent=agent,
+                    qid=qid,
+                    question=question,
+                    bundle=bundle,
+                    extra={"max_combo": args.max_combo, "max_hops": args.max_hops},
+                )
+            except Exception:
+                # 线性 planner 可能缺少强规划器依赖字段；忽略注入失败以保持流程
+                pass
             setattr(agent, "_planner_injected", True)
 
         # 分隔线：切换到 Agent 执行段

@@ -258,6 +258,12 @@ class GraphAgent:
         self.strip_deprecated_phase_blocks = True
         self.phase_tail_placeholder = "{{PHASE_TAIL}}"
         self.enforce_finish_only = bool(int(os.getenv("TOT_ENFORCE_FINISH_ONLY", "0")))
+        # --- STRICT PLAN switches (all default OFF for backward compatibility) ---
+        sp = os.getenv("TOT_STRICT_PLAN", "0") == "1"
+        self.strict_hop = sp or (os.getenv("TOT_STRICT_PLAN_HOP", "0") == "1")
+        self.strict_nf = sp or (os.getenv("TOT_STRICT_PLAN_NODEFEATURE", "0") == "1")
+        # Optional: gate writing by_step/members only when aligned with plan
+        self.strict_write = os.getenv("TOT_STRICT_BYSTEP_WRITE", "0") == "1"
 
         # 加载图 / 选择后端
         backend = getattr(args, "kg_backend", "json").lower().strip()
@@ -498,6 +504,37 @@ class GraphAgent:
         if isinstance(fallback, (list, tuple)):
             fallback = fallback[0] if fallback else ""
         return str(fallback or "")
+
+    # ------- alignment helpers used ONLY when strict_write is ON -------
+    def _bind_from_aligned(self, expect_from: str, used_ids: List[str], sets_meta: Dict[str, Any]) -> bool:
+        if not expect_from:
+            return True
+        if expect_from.startswith("ret:"):
+            target = expect_from.split(":", 1)[1]
+            # 当显式绑定到某个 ret:ID 时，必须真的“用到”该 ID
+            return bool(used_ids) and all(str(x) == target for x in (used_ids or []))
+        meta = (sets_meta or {}).get(expect_from) or {}
+        actual = meta.get("actual") or {}
+        members = set(actual.get("members") or meta.get("members") or [])
+        # 如果声明了 from_set，则 used_ids 也必须非空且属于该集合
+        return bool(members) and bool(used_ids) and set(used_ids or []).issubset(members)
+
+    def _type_chain_ok(self, type_chain: List[Any], src_ids: List[str], dst_ids: List[str]) -> bool:
+        if not type_chain or len(type_chain) < 2:
+            return True
+
+        def _normt(val: Any) -> str:
+            gf = getattr(self, "gfunc", None)
+            if gf is not None and hasattr(gf, "_normalize_type_key"):
+                try:
+                    return gf._normalize_type_key(val)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            return str(val).strip().lower()
+
+        src_ok = any(_normt(self._safe_node_type(nid)) == _normt(type_chain[0]) for nid in (src_ids or []))
+        dst_ok = any(_normt(self._safe_node_type(nid)) == _normt(type_chain[-1]) for nid in (dst_ids or []))
+        return src_ok and dst_ok
 
     @staticmethod
     def _strip_phase_contract_blocks(text: str) -> str:
@@ -1838,21 +1875,64 @@ class GraphAgent:
             new_types = []
             if self.detector and self.detector.enabled and progress:
                 new_types = [self._safe_node_type(nid) for nid in newly_added_ids]
-            # ---- (新增) 与线性步骤对齐：Hop 产物集合的 by_step 实锚 ----
+            # ---- 事实记录 +（可选）严格写入 gate ----
             if self.detector and getattr(self.detector, "current_step", None):
                 cur_step = self.detector.current_step()
                 if cur_step and cur_step.get("kind") == "hop":
                     prod = cur_step.get("produces")
                     uid = cur_step.get("uid")
-                    # 只有当 hop 真正产出了节点集合时才登记溯源
-                    if prod and uid and union_results:
+                    if prod and uid:
                         st.setdefault("sets_meta", {})
                         meta = st["sets_meta"].setdefault(prod, {})
-                        meta["by_step"] = uid
-                        if "requires" in cur_step:
-                            meta["requires"] = list(cur_step.get("requires") or [])
-                        # 可选: 记录集合成员，便于调试
-                        meta["members"] = list(union_results)
+                        actual = meta.setdefault("actual", {})
+                        actual.update(
+                            {
+                                "kind": "hop",
+                                "src_ids": list(val_extra.get("ok_ids") or []),
+                                "rel": str(rel),
+                                "reverse": bool(args_local.get("reverse", False)),
+                                "members": list(union_results),
+                            }
+                        )
+                        if not actual.get("src_ids"):
+                            hop_spec = (cur_step or {}).get("hop") or {}
+                            expect_from = hop_spec.get("bind_from", "")
+                            if expect_from:
+                                from_meta = st.get("sets_meta", {}).get(expect_from) or {}
+                                from_actual = from_meta.get("actual") or {}
+                                src_candidates = list(
+                                    from_actual.get("members")
+                                    or from_meta.get("members")
+                                    or []
+                                )
+                                if src_candidates:
+                                    actual["src_ids"] = src_candidates[:8]
+                        allow_write = True
+                        if self.strict_write and self.strict_hop:
+                            hop_spec = cur_step.get("hop") or {}
+                            allow_write &= str(actual.get("rel", "")) == str(hop_spec.get("rel", ""))
+                            allow_write &= bool(actual.get("reverse", False)) == bool(hop_spec.get("reverse", False))
+                            allow_write &= bool(actual.get("members") or [])
+                            allow_write &= self._bind_from_aligned(
+                                hop_spec.get("bind_from", ""),
+                                actual.get("src_ids") or [],
+                                st.get("sets_meta", {}),
+                            )
+                            allow_write &= self._type_chain_ok(
+                                hop_spec.get("type_chain") or [],
+                                actual.get("src_ids") or [],
+                                actual.get("members") or [],
+                            )
+                        if union_results and allow_write:
+                            meta["by_step"] = uid
+                            meta["members"] = list(union_results)
+                            if "requires" in cur_step:
+                                meta["requires"] = list(cur_step.get("requires") or [])
+                        elif self.strict_write and self.strict_hop:
+                            self._log(
+                                "strict_gate",
+                                f"hop gate denied: expect={cur_step.get('hop',{})}, actual={actual}",
+                            )
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "_dyn_allow_from_gfunc", False):
@@ -1892,7 +1972,7 @@ class GraphAgent:
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
-            # ---- (NEW) 与线性步骤对齐：NodeFeature 产物登记到 sets_meta，驱动阶段推进 ----
+            # ---- 事实记录 +（可选）严格写入 gate ----
             if self.detector and getattr(self.detector, "current_step", None):
                 cur_step = self.detector.current_step()
                 # 既支持 node_feature，也兼容 node_feature_scan（如 planner 生成了 scan 步）
@@ -1902,14 +1982,37 @@ class GraphAgent:
                     if prod and uid:
                         st.setdefault("sets_meta", {})
                         meta = st["sets_meta"].setdefault(prod, {})
-                        meta["by_step"] = uid
-                        meta["op"] = "node_feature"
-                        # 把成功取值的 id 列出来，便于审计/去重
-                        meta["ids"] = list(val_extra.get("ok_ids") or ids)
-                        meta["attr"] = clean_attr
-                        # 继承 requires，方便后向检查/调试
-                        if "requires" in cur_step:
-                            meta["requires"] = list(cur_step.get("requires") or [])
+                        actual = meta.setdefault("actual", {})
+                        actual.update(
+                            {
+                                "kind": "node_feature",
+                                "ids": list(val_extra.get("ok_ids") or ids),
+                                "attr": clean_attr,
+                            }
+                        )
+                        allow_write = True
+                        if self.strict_write and self.strict_nf:
+                            spec = cur_step.get("node_feature") or cur_step.get("node_feature_scan") or {}
+                            allow_write &= str(actual.get("attr", "")) == str(spec.get("attr", ""))
+                            expect_from = spec.get("id") or spec.get("from_set") or ""
+                            allow_write &= self._bind_from_aligned(
+                                expect_from,
+                                actual.get("ids") or [],
+                                st.get("sets_meta", {}),
+                            )
+                        if allow_write:
+                            meta["by_step"] = uid
+                            meta["op"] = "node_feature"
+                            meta["ids"] = list(val_extra.get("ok_ids") or ids)
+                            meta["attr"] = clean_attr
+                            if "requires" in cur_step:
+                                meta["requires"] = list(cur_step.get("requires") or [])
+                        elif self.strict_write and self.strict_nf:
+                            self._log(
+                                "strict_gate",
+                                f"node_feature gate denied: expect="
+                                f"{cur_step.get('node_feature') or cur_step.get('node_feature_scan')}, actual={actual}",
+                            )
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
