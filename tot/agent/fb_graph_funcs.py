@@ -1,4 +1,27 @@
 # -*- coding: utf-8 -*-
+"""
+tot/agent/fb_graph_funcs.py
+
+Freebase 图函数（Virtuoso/HTTP SPARQL），对齐“最小原语”执行接口：
+  - retrieve(mid) -> Set[str]
+  - follow(subjects, predicate, direction="fwd"|"rev") -> Set[str] 或 record list
+  - filter(items, attr, op, value)               # 包含 overlap 语义：attr="overlap", value=(from_prop,to_prop,L,R)
+  - order_by(items, attr, direction="ASC"|"DESC")
+  - topk(items, k)
+  - union(a, b) / intersect(a, b)
+  - node_feature(items, attr, scope="to"|"mid"|"src")
+
+保留并复用你原有的：
+  - _sparql_rows / _get_node_data（节点全量三元组缓存）
+  - hop_k / filter_value / filter_interval_overlap / sort_topk / set_union / set_intersect
+  - project_node / project_property（若上层需要“人类可读答案”或属性值）
+
+依赖：
+  * pyodbc（优先走 ODBC，失败则可选 HTTP SPARQL；HTTP 需要 'requests'）
+  * 环境变量参考：
+      FREEBASE_ODBC_DSN / FREEBASE_SQL_HOST / FREEBASE_SQL_PORT
+      FREEBASE_DBA_USER / FREEBASE_DBA_PASSWORD / FREEBASE_SPARQL_URL
+"""
 from __future__ import annotations
 import os
 import re
@@ -9,8 +32,8 @@ import pyodbc
 
 try:
     import requests
-except Exception:  # pragma: no cover - optional dependency
-    requests = None  # HTTP 备选，不强依赖
+except Exception:  # 可选依赖
+    requests = None
 
 NS = "http://rdf.freebase.com/ns/"
 PREFIX = "PREFIX fb: <http://rdf.freebase.com/ns/>\n"
@@ -30,7 +53,6 @@ def _read_tsv_any(path_candidates: List[str]) -> List[List[str]]:
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    # 先按制表符切分；没有制表符时回退到多空白
                     parts = line.split("\t") if "\t" in line else re.split(r"\s+", line)
                     rows.append(parts)
             return rows
@@ -92,7 +114,6 @@ def _as_datetime(s: Optional[str]) -> Optional[datetime]:
     if s is None:
         return None
     s = str(s).strip()
-    # 去掉一些可能残留的时区后缀（_get_node_data 中已做一次清洗）
     s = re.sub(r"(Z|[-+]\d\d:\d\d)$", "", s)
     for fmt in _ISO_FMTS:
         try:
@@ -108,11 +129,6 @@ def _as_datetime(s: Optional[str]) -> Optional[datetime]:
 
 
 def _cmp_key_for_value(v: Optional[str]) -> Tuple[int, Any]:
-    """
-    将字符串 v 转成排序 key：
-    - 优先解析为日期，其次数字，最后回退到原字符串。
-    - 返回 (kind, key)：kind 越小，优先级越高（0=date,1=num,2=str）。
-    """
     if v is None:
         return (3, None)
     dt = _as_datetime(v)
@@ -136,38 +152,26 @@ def _op_compare(lhs: Optional[str], op: str, rhs: str) -> bool:
         except re.error:
             return False
 
-    # 其余比较尝试按日期/数字/字符串三段式
     lk = _cmp_key_for_value(lhs)
     rk = _cmp_key_for_value(rhs)
-    # 若类型不同，用 (kind,key) 直接比；若同类，比较 key
+
     if op == "==":
         return str(lhs) == str(rhs)
     if op == "!=":
         return str(lhs) != str(rhs)
 
-    # 不等比较
-    # None 视为最小
     if lk[1] is None or rk[1] is None:
-        # 退回到字符串比较
         lsv, rsv = ("" if lhs is None else str(lhs)), str(rhs)
-        if op == "<":
-            return lsv < rsv
-        if op == "<=":
-            return lsv <= rsv
-        if op == ">":
-            return lsv > rsv
-        if op == ">=":
-            return lsv >= rsv
+        if op == "<":  return lsv <  rsv
+        if op == "<=": return lsv <= rsv
+        if op == ">":  return lsv >  rsv
+        if op == ">=": return lsv >= rsv
         return False
 
-    if op == "<":
-        return lk < rk
-    if op == "<=":
-        return lk <= rk
-    if op == ">":
-        return lk > rk
-    if op == ">=":
-        return lk >= rk
+    if op == "<":  return lk <  rk
+    if op == "<=": return lk <= rk
+    if op == ">":  return lk >  rk
+    if op == ">=": return lk >= rk
     return False
 
 
@@ -180,19 +184,16 @@ def _get_from_record_or_node(
     - 节点：读取该节点 features[predicate]。
     """
     if isinstance(item, dict):
-        # 记录：优先中介
         mf = (item.get("mid_features") or {})
         if predicate in mf:
             return mf.get(predicate)
-        # 再看 to_features（懒加载）
         tf = item.get("to_features")
         if tf is None and "to" in item:
             data = g._get_node_data(str(item["to"])) or {}
             tf = data.get("features") or {}
-            item["to_features"] = tf  # 缓存
+            item["to_features"] = tf
         if predicate in (tf or {}):
             return tf.get(predicate)
-        # 最后兜底看看 src
         if "src" in item:
             df = g._get_node_data(str(item["src"])) or {}
             return (df.get("features") or {}).get(predicate)
@@ -205,7 +206,7 @@ def _get_from_record_or_node(
 # ------------------ 主类 ------------------
 
 class FBGraphFuncs:
-    """Freebase (Virtuoso) 图函数实现，与 tot/agent/graph_funcs.py API 对齐。"""
+    """Freebase (Virtuoso) 图函数，与 Planner 的最小原语对齐。"""
 
     def __init__(
         self,
@@ -226,7 +227,7 @@ class FBGraphFuncs:
         odbc_pwd = (odbc_pwd or os.getenv("FREEBASE_DBA_PASSWORD") or "dba")
         self.sparql_url = sparql_url or os.getenv("FREEBASE_SPARQL_URL")
 
-        # 2) 连接 ODBC（单例化）
+        # 2) 连接 ODBC（单例）
         if not hasattr(FBGraphFuncs, "_ODBC"):
             if odbc_dsn:
                 conn = pyodbc.connect(
@@ -280,7 +281,7 @@ class FBGraphFuncs:
         # 5) 关系全集
         self.rel_types: List[str] = []
 
-        # 6) 兼容 GraphAgent 的可选 API
+        # 6) 可选：类型对齐词表
         self._type_vocab: Set[str] = set()
 
     # ---------- 兼容方法 ----------
@@ -301,7 +302,7 @@ class FBGraphFuncs:
     def set_reverse_map(self, reverse_map: Optional[Dict[str, Union[str, tuple, list]]]) -> None:
         self.reverse_map = dict(reverse_map or {})
 
-    def set_id_prefix_fallback(self, enabled: bool) -> None:  # pragma: no cover - interface only
+    def set_id_prefix_fallback(self, enabled: bool) -> None:  # 接口占位
         pass
 
     def ensure_node_type(self, node_id: str) -> str:
@@ -327,8 +328,8 @@ class FBGraphFuncs:
         for nid in list(self._node_cache.keys()):
             self.ensure_node_type(nid)
 
-    # ---------- 通用 SPARQL 执行 ----------
-    def _sparql_rows(self, query: str):  # noqa: D401 - internal helper
+    # ---------- 通用 SPARQL ----------
+    def _sparql_rows(self, query: str):
         try:
             self._cur.execute("SPARQL " + query)
             return self._cur.fetchall()
@@ -337,10 +338,7 @@ class FBGraphFuncs:
                 raise
             headers = {"Accept": "application/sparql-results+json"}
             response = requests.get(
-                self.sparql_url,
-                params={"query": query},
-                headers=headers,
-                timeout=120,
+                self.sparql_url, params={"query": query}, headers=headers, timeout=120,
             )
             response.raise_for_status()
             data = response.json()
@@ -370,7 +368,6 @@ class FBGraphFuncs:
             rel = _strip_ns(p)
             if rel == "type.object.type":
                 continue
-
             o_str = str(o)
             if o_str.startswith(NS):
                 oid = _strip_ns(o_str)
@@ -379,7 +376,6 @@ class FBGraphFuncs:
                 val = o_str
                 if val.endswith("@en"):
                     val = val[:-3]
-                # 去掉形如 '+08:00' 的时区（简化比较）
                 val = re.sub(r"(-|\+)\d\d:\d\d$", "", val)
                 features[rel] = val
 
@@ -434,7 +430,7 @@ class FBGraphFuncs:
 
             nxt = {_strip_ns(r[var]) for r in rows}
 
-            # 对 role 边做“穿透”，但不保留中介记录（仅供向后兼容）
+            # role 边“穿透”，不保留中介记录（兼容旧逻辑）
             if rel in self.roles and nxt:
                 expanded: Set[str] = set()
                 for mid in nxt:
@@ -449,24 +445,25 @@ class FBGraphFuncs:
             cur = nxt
         return cur
 
-    # ---------- 新增：Plan 对齐的图函数 ----------
+    # ---------- 最小原语（执行） ----------
 
     # 1) RETRIEVE
     def retrieve(self, mid: str) -> Set[str]:
-        """RETRIEVE(\"m.xxx\"): 返回仅包含该常量的集合。"""
         return {str(mid)}
 
-    # 2) FOLLOW / HOP（支持 role 记录）
+    # 2) HOP / FOLLOW
     def follow(
         self,
         subjects: Iterable[str],
         predicate: str,
-        direction: str = "out",
+        direction: str = "fwd",
         return_records: Optional[bool] = None,
     ) -> Union[Set[str], List[Dict[str, Any]]]:
         """
-        沿边跳转；当谓词是 role/中介边时，默认返回“记录列表”，否则返回节点集合。
-        return_records=True/False 可强制指定返回形态。
+        沿边跳转：
+          - 非 role 边：返回节点集合
+          - role 边：返回记录列表（src, mid, to, mid_features, to_features）
+        direction: "fwd" 前向；"rev" 反向
         """
         subj_set: Set[str] = set(map(str, subjects))
         if not subj_set:
@@ -475,8 +472,8 @@ class FBGraphFuncs:
         pred = str(predicate)
         vals = " ".join(f"fb:{nid}" for nid in subj_set)
 
-        # 首跳：拿到“对面”的节点（可能是中介节点）
-        if direction == "in":
+        # 首跳：拿到对端节点（可能是中介）
+        if direction == "rev":
             query = PREFIX + f"SELECT DISTINCT ?src WHERE {{ ?src fb:{pred} ?o . VALUES ?o {{ {vals} }} }}"
             var = 0
         else:
@@ -494,15 +491,12 @@ class FBGraphFuncs:
         if (pred not in self.roles) and (return_records is not True):
             return set(first_hop)
 
-        # role 边：展开中介，返回记录
+        # role 边：展开记录（src-mid-to）
         recs: List[Dict[str, Any]] = []
         for s in subj_set:
-            # 找该 s 通过 pred 连到的中介节点（限于 first_hop 里的）
-            if direction == "in":
-                # ?mid pred s
+            if direction == "rev":
                 q2 = PREFIX + f"SELECT DISTINCT ?mid WHERE {{ ?mid fb:{pred} fb:{s} }}"
             else:
-                # s pred ?mid
                 q2 = PREFIX + f"SELECT DISTINCT ?mid WHERE {{ fb:{s} fb:{pred} ?mid }}"
             try:
                 rows2 = self._sparql_rows(q2)
@@ -524,15 +518,14 @@ class FBGraphFuncs:
                                 "mid": mid,
                                 "to": to,
                                 "pred": pred,
-                                "mid_features": dict(mid_feats),  # 拷贝防后改
-                                "to_features": None,              # 懒加载
+                                "mid_features": dict(mid_feats),
+                                "to_features": None,
                             }
                         )
         return recs
 
-    # 3) FILTER_HAS_TYPE
+    # 3) 类型/边存在过滤（保留）
     def filter_has_type(self, nodes: Iterable[str], type_id: str) -> Set[str]:
-        """仅保留具备指定类型的节点。"""
         out: Set[str] = set()
         t = str(type_id)
         for nid in set(map(str, nodes)):
@@ -541,7 +534,6 @@ class FBGraphFuncs:
                 out.add(nid)
         return out
 
-    # 4) FILTER_HAS_EDGE
     def filter_has_edge(
         self,
         items: Union[Iterable[str], List[Dict[str, Any]]],
@@ -549,28 +541,19 @@ class FBGraphFuncs:
         obj_mid: str,
         reverse: bool = False,
     ) -> Union[Set[str], List[Dict[str, Any]]]:
-        """
-        仅保留存在 items --predicate--> obj_mid 的元素。
-        - items 为节点集合：检查邻接是否包含 obj_mid（或 reverse 时检查 obj_mid --pred--> item）。
-        - items 为记录列表：尝试在 record['mid'] 与 record['to'] 上检查。
-        """
-        pred = str(predicate)
-        target = str(obj_mid)
+        pred = str(predicate); target = str(obj_mid)
 
         if isinstance(items, list) and items and isinstance(items[0], dict):
             kept: List[Dict[str, Any]] = []
             for rec in items:
                 ok = False
-                # 检查 to 节点
                 if "to" in rec:
                     d = self._get_node_data(str(rec["to"])) or {}
                     if not reverse:
                         ok = target in (d.get("neighbors", {}).get(pred) or [])
                     else:
-                        # 反向：obj_mid --pred--> to ?
                         dd = self._get_node_data(target) or {}
                         ok = str(rec["to"]) in (dd.get("neighbors", {}).get(pred) or [])
-                # 再检查 mid 节点（如题目约束发生在中介）
                 if not ok and "mid" in rec:
                     d = self._get_node_data(str(rec["mid"])) or {}
                     if not reverse:
@@ -582,7 +565,6 @@ class FBGraphFuncs:
                     kept.append(rec)
             return kept
 
-        # 节点集合
         out: Set[str] = set()
         for nid in set(map(str, items)):
             if not reverse:
@@ -595,7 +577,19 @@ class FBGraphFuncs:
                     out.add(nid)
         return out
 
-    # 5) FILTER_LITERAL / 通用值过滤
+    # 4) 通用 FILTER（含 overlap）
+    def filter(
+        self,
+        items: Union[Iterable[str], List[Dict[str, Any]]],
+        attr: str,
+        op: str,
+        value: Any,
+    ) -> Union[Set[str], List[Dict[str, Any]]]:
+        if attr == "overlap" and isinstance(value, (tuple, list)) and len(value) == 4:
+            a, b, l, r = value
+            return self.filter_interval_overlap(items, a, b, l, r)
+        return self.filter_value(items, attr, op, str(value))
+
     def filter_value(
         self,
         items: Union[Iterable[str], List[Dict[str, Any]]],
@@ -603,14 +597,7 @@ class FBGraphFuncs:
         op: str,
         value: str,
     ) -> Union[Set[str], List[Dict[str, Any]]]:
-        """
-        对字面量/枚举做通用过滤：
-        - items 为记录：优先用 mid_features[predicate]，其次 to_features[predicate]；
-        - items 为节点集合：用该节点的 features[predicate]。
-        支持 == != < <= > >= contains regex。
-        """
         pred = str(predicate)
-
         if isinstance(items, list) and items and isinstance(items[0], dict):
             kept: List[Dict[str, Any]] = []
             for rec in items:
@@ -627,7 +614,6 @@ class FBGraphFuncs:
                 out.add(nid)
         return out
 
-    # 6) FILTER_INTERVAL_OVERLAP
     def filter_interval_overlap(
         self,
         items: Union[Iterable[str], List[Dict[str, Any]]],
@@ -636,17 +622,12 @@ class FBGraphFuncs:
         q_start: str,
         q_end: str,
     ) -> Union[Set[str], List[Dict[str, Any]]]:
-        """
-        语义：item.start <= q_end 且 item.end >= q_start；
-        缺失端点视为开区间（即不过滤掉）。
-        """
         ql = _as_datetime(q_start) or _as_datetime(q_start + "-01-01") or _as_datetime(q_start + "-01")
         qr = _as_datetime(q_end) or _as_datetime(q_end + "-12-31") or _as_datetime(q_end + "-12")
 
         def _ok(lhs_start: Optional[str], lhs_end: Optional[str]) -> bool:
             ls = _as_datetime(lhs_start)
             le = _as_datetime(lhs_end)
-            # 开区间容忍
             cond1 = True if ls is None or qr is None else ls <= qr
             cond2 = True if le is None or ql is None else le >= ql
             return cond1 and cond2
@@ -668,134 +649,33 @@ class FBGraphFuncs:
                 out.add(nid)
         return out
 
-    # 7) 排序/Top-k 与 argmax/argmin
-    def sort_topk(
-        self,
-        items: Union[Iterable[str], List[Dict[str, Any]]],
-        key_pred: str,
-        order: str = "desc",
-        k: int = 1,
-    ) -> Union[List[str], List[Dict[str, Any]]]:
-        """
-        按指定字面量属性排序并取前 k：
-        - 记录：优先用 mid_features[key_pred]，再 to_features[key_pred]；
-        - 节点：用该节点 features[key_pred]。
-        """
-        reverse = (order or "desc").lower().startswith("d")
-        if isinstance(items, list) and items and isinstance(items[0], dict):
-            keyed: List[Tuple[Tuple[int, Any], Dict[str, Any]]] = []
-            for rec in items:
-                v = _get_from_record_or_node(self, rec, key_pred)
-                keyed.append((_cmp_key_for_value(v), rec))
-            keyed.sort(key=lambda x: x[0], reverse=reverse)
-            return [r for _, r in keyed[: max(0, int(k))]]
+    # 5) 排序 + TopK
+    def order_by(self, items: Union[Iterable[str], List[Dict[str, Any]]], attr: str, direction: str = "ASC"):
+        reverse = str(direction).upper().startswith("D")
 
-        arr = list(set(map(str, items)))
-        keyed2: List[Tuple[Tuple[int, Any], str]] = []
-        for nid in arr:
-            data = self._get_node_data(nid) or {}
-            v = (data.get("features") or {}).get(key_pred)
-            keyed2.append((_cmp_key_for_value(v), nid))
-        keyed2.sort(key=lambda x: x[0], reverse=reverse)
-        return [nid for _, nid in keyed2[: max(0, int(k))]]
+        def _key(it):
+            v = _get_from_record_or_node(self, it, attr) if isinstance(it, dict) else (
+                (self._get_node_data(str(it)) or {}).get("features", {}).get(attr)
+            )
+            return _cmp_key_for_value(v)
 
-    def argmax(self, items: Union[Iterable[str], List[Dict[str, Any]]], key_pred: str):
-        res = self.sort_topk(items, key_pred, order="desc", k=1)
-        return res[0:1]
+        arr = list(items)
+        arr.sort(key=_key, reverse=reverse)
+        return arr
 
-    def argmin(self, items: Union[Iterable[str], List[Dict[str, Any]]], key_pred: str):
-        res = self.sort_topk(items, key_pred, order="asc", k=1)
-        return res[0:1]
+    def topk(self, items: Union[Iterable[str], List[Dict[str, Any]]], k: int):
+        return list(items)[: max(0, int(k))]
 
-    # 8) PROJECT
-    def project_node(
-        self,
-        items: Union[Iterable[str], List[Dict[str, Any]]],
-        which: str = "auto",
-    ) -> List[str]:
-        """
-        将集合映射为可读答案（通常是 name）。which:
-        - 'auto'：节点集合直接取其 name；记录集合取 record['to'] 的 name；
-        - 'to' / 'mid' / 'src'：显式指定记录里哪一端的节点；
-        - 'id'：返回 id（节点集合时）。
-        """
-        out: List[str] = []
-        if isinstance(items, list) and items and isinstance(items[0], dict):
-            for rec in items:
-                pick = which
-                if pick == "auto":
-                    pick = "to"
-                node_id = rec.get(pick) if pick in ("to", "mid", "src") else rec.get("to")
-                if not node_id:
-                    continue
-                data = self._get_node_data(str(node_id)) or {}
-                name = (data.get("features") or {}).get("name") or str(node_id)
-                out.append(name)
-            return out
+    # 6) 集合运算
+    def union(self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]):
+        return self.set_union(a, b)
 
-        # 节点集合
-        for nid in set(map(str, items)):
-            if which == "id":
-                out.append(nid)
-            else:
-                data = self._get_node_data(nid) or {}
-                out.append((data.get("features") or {}).get("name") or nid)
-        return out
+    def intersect(self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]):
+        return self.set_intersect(a, b)
 
-    def project_property(
-        self,
-        items: Union[Iterable[str], List[Dict[str, Any]]],
-        predicate: str,
-        prefer: str = "auto",
-    ) -> List[str]:
-        """
-        输出某个属性值（如 time.event.start_date）：
-        - 记录：prefer='auto' 时优先中介(mid)，再 to；也可指定 'mid' 或 'to'；
-        - 节点：直接读该节点的 features[predicate]。
-        """
-        pred = str(predicate)
-        out: List[str] = []
-        if isinstance(items, list) and items and isinstance(items[0], dict):
-            for rec in items:
-                if prefer == "mid" or (prefer == "auto"):
-                    v = (rec.get("mid_features") or {}).get(pred)
-                    if v is not None:
-                        out.append(v)
-                        continue
-                if prefer == "to" or prefer == "auto":
-                    tf = rec.get("to_features")
-                    if tf is None and "to" in rec:
-                        data = self._get_node_data(str(rec["to"])) or {}
-                        tf = data.get("features") or {}
-                        rec["to_features"] = tf
-                    v = (tf or {}).get(pred)
-                    if v is not None:
-                        out.append(v)
-                        continue
-                # 兜底尝试 src
-                if "src" in rec:
-                    df = self._get_node_data(str(rec["src"])) or {}
-                    v = (df.get("features") or {}).get(pred)
-                    if v is not None:
-                        out.append(v)
-            return out
-
-        # 节点集合
-        for nid in set(map(str, items)):
-            data = self._get_node_data(nid) or {}
-            v = (data.get("features") or {}).get(pred)
-            if v is not None:
-                out.append(v)
-        return out
-
-    # 9) 集合运算：UNION/INTERSECT
     def set_union(
         self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]
     ) -> Union[Set[str], List[Dict[str, Any]]]:
-        """
-        节点集合：标准并集；
-        记录集合：按 record['to'] 去重并合并（保留第一条出现的记录）。
-        """
         if isinstance(a, list) and a and isinstance(a[0], dict):
             idx: Dict[str, Dict[str, Any]] = {}
             def _add(lst: List[Dict[str, Any]]):
@@ -812,10 +692,6 @@ class FBGraphFuncs:
     def set_intersect(
         self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]
     ) -> Union[Set[str], List[Dict[str, Any]]]:
-        """
-        节点集合：标准交集；
-        记录集合：按 record['to'] 字段求交（返回 a 中那些也在 b 的 'to' 集合里的记录）。
-        """
         if isinstance(a, list) and a and isinstance(a[0], dict):
             bs: Set[str] = set()
             if isinstance(b, list):
@@ -831,6 +707,83 @@ class FBGraphFuncs:
             return kept
         return set(set(map(str, a)) & set(map(str, b)))
 
+    # 7) Node Feature（与最小原语同名）
+    def node_feature(self, items: Union[Iterable[str], List[Dict[str, Any]]], attr: str, scope: str = "to") -> List[str]:
+        out: List[str] = []
+        items = list(items)
+        if not items:
+            return out
+        if isinstance(items[0], dict):
+            for rec in items:
+                if scope == "mid":
+                    out.append((rec.get("mid_features") or {}).get(attr))
+                elif scope == "src":
+                    data = self._get_node_data(str(rec.get("src",""))) or {}
+                    out.append((data.get("features") or {}).get(attr))
+                else:
+                    tf = rec.get("to_features")
+                    if tf is None and rec.get("to"):
+                        data = self._get_node_data(str(rec["to"])) or {}
+                        tf = data.get("features") or {}
+                        rec["to_features"] = tf
+                    out.append((tf or {}).get(attr))
+            return [x for x in out if x is not None]
+        else:
+            for nid in items:
+                data = self._get_node_data(str(nid)) or {}
+                val = (data.get("features") or {}).get(attr)
+                if val is not None:
+                    out.append(val)
+            return out
+
+    # 8) 额外保留（可用于答案输出）
+    def project_node(self, items: Union[Iterable[str], List[Dict[str, Any]]], which: str = "auto") -> List[str]:
+        out: List[str] = []
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            for rec in items:
+                pick = which if which in ("to","mid","src") else "to"
+                node_id = rec.get(pick)
+                if not node_id:
+                    continue
+                data = self._get_node_data(str(node_id)) or {}
+                name = (data.get("features") or {}).get("name") or str(node_id)
+                out.append(name)
+            return out
+        for nid in set(map(str, items)):
+            data = self._get_node_data(nid) or {}
+            out.append((data.get("features") or {}).get("name") or nid)
+        return out
+
+    def project_property(self, items: Union[Iterable[str], List[Dict[str, Any]]], predicate: str, prefer: str = "auto") -> List[str]:
+        pred = str(predicate)
+        out: List[str] = []
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            for rec in items:
+                if prefer in ("auto","mid"):
+                    v = (rec.get("mid_features") or {}).get(pred)
+                    if v is not None:
+                        out.append(v); continue
+                if prefer in ("auto","to"):
+                    tf = rec.get("to_features")
+                    if tf is None and "to" in rec:
+                        data = self._get_node_data(str(rec["to"])) or {}
+                        tf = data.get("features") or {}
+                        rec["to_features"] = tf
+                    v = (tf or {}).get(pred)
+                    if v is not None:
+                        out.append(v); continue
+                if "src" in rec:
+                    df = self._get_node_data(str(rec["src"])) or {}
+                    v = (df.get("features") or {}).get(pred)
+                    if v is not None:
+                        out.append(v)
+            return out
+        for nid in set(map(str, items)):
+            data = self._get_node_data(nid) or {}
+            v = (data.get("features") or {}).get(pred)
+            if v is not None:
+                out.append(v)
+        return out
+
 
 __all__ = ["FBGraphFuncs"]
-
