@@ -597,7 +597,7 @@ from langchain.prompts import ChatPromptTemplate  # prompt template builder
 
 graph_agent_prompt = ChatPromptTemplate.from_messages(
     [
-        ("system", "GraphAgent"),
+        ("system", "{system_prompt}"),
         ("human", _GRAPH_AGENT_INSTRUCTION + "\n\n"
                     "Below are example QA sessions:\n{examples}\n\n"
                     "Definition of the graph:\n{graph_definition}\n\n"
@@ -608,11 +608,10 @@ graph_agent_prompt = ChatPromptTemplate.from_messages(
 # 零样例版本
 graph_agent_prompt_zeroshot = ChatPromptTemplate.from_messages(
     [
-        ("system", "GraphAgent"),
+        ("system", "{system_prompt}"),
         ("human", _GRAPH_AGENT_INSTRUCTION + "\n\n"
                     "Definition of the graph:\n{graph_definition}\n\n"
                     "{scratchpad}")
     ]
 )
-
 

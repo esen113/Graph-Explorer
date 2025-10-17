@@ -272,11 +272,14 @@ def make_linear(plan: Dict[str, Any],
                     non_anchor_reqs: List[str] = []
                     for frm in from_list:
                         if isinstance(frm, str) and _is_anchor_id(frm, id2node):
+                            produces_name = f"ret:{frm}"
+                            produces_type = _resolve_type(frm)
                             step = {
                                 "uid": f"c{cid}_ret_{ret_idx}",
                                 "kind": "retrieve",
                                 "requires": [],
-                                "produces": f"ret:{frm}",
+                                "produces": produces_name,
+                                "produces_type": produces_type,
                                 # NOTE: keyword 用“可检索的自然名字”；anchor_id 绑定真实图ID
                                 "retrieve": {"anchor_id": frm, "keyword": _anchor_keyword(frm)},
                                 "component_id": cid
@@ -289,7 +292,7 @@ def make_linear(plan: Dict[str, Any],
                                 # 可选：留给日志/调试看的提示，不参与执行逻辑
                                 step["retrieve"]["id_hint"] = real_id
                             comp_linear.append(step)
-                            produced_types[f"ret:{frm}"] = _resolve_type(frm)
+                            produced_types[produces_name] = produces_type
                             ret_idx += 1
                             anchor_reqs.append(f"ret:{frm}")
                         else:
@@ -306,6 +309,7 @@ def make_linear(plan: Dict[str, Any],
                 # 特征边改写
                 is_feat_edge = False
                 feat_attr = None
+                produces_type = _canon_type(tc[-1]) if tc else None
                 if graph_cfg and len(tc) == 2:
                     finfo = _feature_edge_info(graph_cfg, tc[0], tc[1])
                     if finfo and finfo.get("attr"):
@@ -329,10 +333,11 @@ def make_linear(plan: Dict[str, Any],
                                 "requires": [f"ret:{aid}"],
                                 "requires_typed": [{"id": f"ret:{aid}", "type": _resolve_type(aid)}],
                                 "produces": f"feat:{feat_attr}@{real_id}",
+                                "produces_type": produces_type,
                                 "node_feature": {"id": real_id, "attr": feat_attr, "owner_type": _canon_type(tc[0])},
                                 "component_id": cid
                             })
-                            produced_types[f"feat:{feat_attr}@{real_id}"] = _canon_type(tc[-1])
+                            produced_types[f"feat:{feat_attr}@{real_id}"] = produces_type
                             step_idx += 1
                         continue
                     else:
@@ -343,13 +348,14 @@ def make_linear(plan: Dict[str, Any],
                             "requires": _ensure_list(scan_from),
                             "requires_typed": [{"id": r, "type": _resolve_type(r)} for r in _ensure_list(scan_from)],
                             "produces": f"scan:{feat_attr}@{hf.get('bind_to') or _ensure_list(scan_from)[0]}",
+                            "produces_type": produces_type,
                             "node_feature_scan": {
                                 "from_set": scan_from, "attr": feat_attr,
                                 "owner_type": _canon_type(tc[0]), "topk": feature_nf_limit
                             },
                             "component_id": cid
                         })
-                        produced_types[f"scan:{feat_attr}@{hf.get('bind_to') or _ensure_list(scan_from)[0]}"] = _canon_type(tc[-1])
+                        produced_types[f"scan:{feat_attr}@{hf.get('bind_to') or _ensure_list(scan_from)[0]}"] = produces_type
                         step_idx += 1
                         continue
 
@@ -359,6 +365,7 @@ def make_linear(plan: Dict[str, Any],
                     "requires": requires,
                     "requires_typed": requires_typed,
                     "produces": produces_name,
+                    "produces_type": produces_type,
                     "hop": hf,
                     "component_id": cid
                 })
@@ -378,6 +385,7 @@ def make_linear(plan: Dict[str, Any],
                     "requires": reqs,
                     "requires_typed": requires_typed,
                     "produces": produces_name,
+                    "produces_type": produces_type,
                     "postprocess": pp,
                     "component_id": cid
                 })
@@ -392,6 +400,7 @@ def make_linear(plan: Dict[str, Any],
                 "requires": [],
                 "requires_typed": [],
                 "produces": None,
+                "produces_type": None,
                 **st,
                 "component_id": cid
             })
@@ -412,13 +421,14 @@ def make_linear(plan: Dict[str, Any],
             produces_type = _resolve_type(reqs[0]) if reqs else None
             global_linear.append({
                 "uid": "combine_0",
-                "kind": "postprocess",
-                "requires": reqs,
-                "requires_typed": requires_typed,
-                "produces": produces_name,
-                "postprocess": cb,
-                "component_id": None
-            })
+            "kind": "postprocess",
+            "requires": reqs,
+            "requires_typed": requires_typed,
+            "produces": produces_name,
+            "produces_type": produces_type,
+            "postprocess": cb,
+            "component_id": None
+        })
             produced_types[produces_name] = produces_type
 
     if flatten:

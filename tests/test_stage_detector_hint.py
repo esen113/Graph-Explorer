@@ -37,17 +37,18 @@ def test_hint_progression():
     hint = det.hint()
     assert "[Plan]" in hint
     assert "0. Retrieve foo | uid=c0_ret_0" in hint
-    assert "Union(set_tb)" in hint
+    assert "Union(c0_s0)" in hint
     assert "You are on step 0: Next **retrieve**" in hint
 
     det.feed_types("c0_ret_0")
     hint = det.hint()
-    assert "You are on step 1: Next **hop**" in hint
+    assert "You are on step 1: Next **Hop**" in hint
+    assert "path: c0_ret_0 --?→ set_tb" in hint
 
     det.feed_types("c0_s0")
     hint = det.hint()
     assert "You are on step 2: Next **Union**" in hint
-    assert "sets: ['set_tb']" in hint
+    assert "sets: c0_s0" in hint
 
     det.feed_types("c0_union_0")
     hint = det.hint()

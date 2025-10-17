@@ -19,6 +19,8 @@ except ImportError:
     GRAPH_DEFINITION = {}
     EXAMPLES = {}
 
+from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT
+
 _ERROR_MESSAGES = {
     "rel_banned": "rel_banned: The relation is banned by ban_edges.",
     "attr_invalid": "ERROR: attr_invalid: The feature is not available for that node.",
@@ -44,6 +46,8 @@ _ERROR_MESSAGES = {
     "duplicate_action": "ERROR: duplicate_action: This action was executed before. Summarize what has been done and plan the next step.",
     "duplicate_thought": "ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.",
 }
+
+
 
 # ---- Validation helper copy (English) ----
 _TIPS_EN = {
@@ -229,6 +233,7 @@ class GraphAgent:
         self.graph_def = GRAPH_DEFINITION.get(args.dataset, "")
 
         self.agent_prompt = prompt_tmpl
+        self.system_prompt = "GraphAgent"
         self.llm = llm
         # run.py will inject runtime attrs like:
         #   self._log_dir, self._qid
@@ -285,6 +290,7 @@ class GraphAgent:
                     "ontology",
                 )
 
+            self.system_prompt = FREEBASE_SYSTEM_PROMPT
             self.gfunc = FBGraphFuncs(
                 odbc_dsn=getattr(args, "freebase_odbc_dsn", os.getenv("FREEBASE_ODBC_DSN")),
                 odbc_host=getattr(args, "freebase_odbc_host", os.getenv("FREEBASE_SQL_HOST", "localhost")),
@@ -976,6 +982,8 @@ class GraphAgent:
         # 兜底：只有在 __init__ 没跑、或属性被删掉时才会触发
         if not hasattr(self, "stage_budget"):
             self.stage_budget = getattr(self, "stage_budget", 6)
+        if not hasattr(self, "_schema_light"):
+            self._schema_light = False
         self.question = ""
         self.key = ""
         self.debug_log: List[str] = []
@@ -1306,7 +1314,9 @@ class GraphAgent:
         """组装: Q + (few-shot+graph定义+scratch)"""
         scratch = backbone_log + delta_chain
         # 证据摘要与 ban_edges 统计已不再用于 prompt；如需，可转入 debug 日志。
+        system_prompt = getattr(self, "system_prompt", "GraphAgent")
         msgs = self.agent_prompt.format_prompt(
+            system_prompt=system_prompt,
             examples=self.examples,
             question=self.question,
             graph_definition=self.graph_def,

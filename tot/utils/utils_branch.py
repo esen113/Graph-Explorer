@@ -23,6 +23,7 @@ def build_branch_gen_prompt(agent, stage, ctx_chars: int | None = None) -> str:
         ctx_chars = len(stage.static_backbone)
     if graph_agent_prompt:
         _full_tmpl = graph_agent_prompt.format_prompt(
+            system_prompt=getattr(agent, "system_prompt", "GraphAgent"),
             examples=agent.examples,
             question=agent.question,
             graph_definition=agent.graph_def,
