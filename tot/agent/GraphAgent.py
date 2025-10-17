@@ -5,7 +5,7 @@ import importlib.util
 from typing import List, Dict, Any, Set, Optional
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
-from tot.agent.stage_detector import StageDetectorSteps
+from tot.agent.stage_detector import StageDetectorSteps, attest_meta
 
 # ------------- Stage-mode -------------
 from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
@@ -37,7 +37,7 @@ _ERROR_MESSAGES = {
     "maybe_you_need_reverse": "ERROR: maybe_you_need_reverse: Forward direction is invalid, but reverse might work. Try reverse=true.",
     "MIXED_TYPE_SRC_HOP": "multi-source hop requires all src nodes to share the same node_type",
     "need_hop_after_retrieve": "ERROR: need_hop_after_retrieve: You must Hop or NodeFeature right after a RetrieveNode.",
-    "need_hop_chain": "ERROR: need_hop_chain: After a Hop, you may only Hop, NodeFeature, or Finish.",
+    "need_hop_chain": "ERROR: need_hop_chain: After a Hop, you may only call Hop, NodeFeature, Filter, OrderBy, TopK, Union, Intersect, or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
     "repeated_keyword": "repeated_keyword: The keyword was already used.",
@@ -48,7 +48,7 @@ _ERROR_MESSAGES = {
 # ---- Validation helper copy (English) ----
 _TIPS_EN = {
     "need_hop_after_retrieve": "Next step must be Hop or NodeFeature: pick one ID from the last Observation.",
-    "need_hop_chain": "After Hop you may only Hop, NodeFeature, or Finish. One extra Retrieve is allowed right after the first successful Hop.",
+    "need_hop_chain": "After Hop you may only Hop, NodeFeature, Filter, OrderBy, TopK, Union, Intersect, or Finish. One extra Retrieve is allowed right after the first successful Hop.",
     "repeated_retrieve": "Consecutive Retrieve calls are forbidden.",
     "retr_budget_exhausted": "Extra Retrieve already used for this Hop-chain.",
 }
@@ -536,6 +536,283 @@ class GraphAgent:
         dst_ok = any(_normt(self._safe_node_type(nid)) == _normt(type_chain[-1]) for nid in (dst_ids or []))
         return src_ok and dst_ok
 
+    def _persist_meta(
+        self,
+        st: dict,
+        step: Optional[Dict[str, Any]],
+        produces: Optional[str],
+        patch: Dict[str, Any],
+        *,
+        strict_flag: bool = False,
+    ) -> bool:
+        if not step or not produces:
+            return False
+        sets_meta = st.setdefault("sets_meta", {})
+        existing = sets_meta.get(produces)
+        uid = step.get("uid")
+        if self.strict_write and isinstance(existing, dict):
+            owner = existing.get("by_step")
+            if owner and owner != uid:
+                self._log(
+                    "strict_gate",
+                    f"write_denied: produces={produces} owner={owner} incoming={uid}",
+                )
+                return False
+        candidate = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+        if uid is not None:
+            candidate["by_step"] = uid
+
+        for key in ("op", "requires", "members", "value", "ids", "attr"):
+            if key in patch:
+                val = patch[key]
+                if key in {"members", "requires", "ids"} and val is not None:
+                    candidate[key] = list(val)
+                else:
+                    candidate[key] = val
+
+        actual_patch = copy.deepcopy(patch.get("actual") or {})
+        if actual_patch:
+            actual = candidate.setdefault("actual", {})
+            actual.update(actual_patch)
+        else:
+            candidate.setdefault("actual", {})
+
+        candidate_eval = copy.deepcopy(candidate)
+        ok, reason, proof = attest_meta(step, candidate_eval, sets_meta, self)
+        enforce = self.strict_write or strict_flag
+        if not ok:
+            if enforce:
+                self._log(
+                    "strict_gate",
+                    f"{(step.get('kind') or 'step')} denied: uid={uid} reason={reason} produces={produces}",
+                )
+                return False
+            self._log(
+                "attest_warn",
+                f"{(step.get('kind') or 'step')} meta not aligned: uid={uid} reason={reason} produces={produces}",
+            )
+
+        if self.strict_write and isinstance(existing, dict) and existing.get("by_step") == uid:
+            old_proof = existing.get("proof")
+            new_proof = candidate_eval.get("proof")
+            if old_proof and new_proof and old_proof != new_proof:
+                self._log(
+                    "proof_mismatch",
+                    f"produces={produces} uid={uid} old={old_proof} new={new_proof}",
+                )
+                return False
+
+        if isinstance(candidate_eval.get("actual"), dict):
+            candidate["actual"] = copy.deepcopy(candidate_eval["actual"])
+        if "members" in candidate_eval:
+            candidate["members"] = candidate_eval.get("members")
+        if "value" in candidate_eval:
+            candidate["value"] = candidate_eval.get("value")
+        if proof:
+            candidate["proof"] = proof
+
+        sets_meta[produces] = candidate
+        return ok or not enforce
+
+    def _members_of_set(self, sets_meta: Dict[str, Any], name: str) -> List[Any]:
+        meta = (sets_meta or {}).get(name) or {}
+        members = meta.get("members")
+        if members is None:
+            members = (meta.get("actual") or {}).get("members")
+        if members is None:
+            members = meta.get("value")
+        if members is None:
+            members = []
+        if isinstance(members, (list, tuple, set)):
+            return list(members)
+        return [members]
+
+    @staticmethod
+    def _first_members(members: List[Any], limit: int = 8) -> List[str]:
+        return [str(x) for x in members[:limit]]
+
+    @staticmethod
+    def _normalize_members(result: Any) -> List[str]:
+        if result is None:
+            return []
+        if isinstance(result, set):
+            return [str(x) for x in sorted(result)]
+        if isinstance(result, (list, tuple)):
+            out: List[str] = []
+            for item in result:
+                if isinstance(item, dict):
+                    for key in ("to", "mid", "src", "id"):
+                        val = item.get(key)
+                        if val:
+                            out.append(str(val))
+                            break
+                else:
+                    out.append(str(item))
+            return out
+        return [str(result)]
+
+    def _exec_dynamic(
+        self,
+        fn: str,
+        args_local: Dict[str, Any],
+        st: dict,
+        sig_for_dedupe: str,
+        action: dict,
+    ):
+        gfunc = getattr(self, "gfunc", None)
+        if gfunc is None or not hasattr(gfunc, fn):
+            return None
+        handler = getattr(gfunc, fn)
+        try:
+            result = handler(**args_local)
+        except Exception as exc:  # pragma: no cover - runtime safety
+            st["last_err_code"] = "dynamic_exec_fail"
+            obs_text = f"ERROR: {fn} failed: {exc}"
+            return (obs_text, False, None, 0, False, [])
+
+        if not isinstance(result, dict):
+            st["last_err_code"] = "dynamic_invalid_result"
+            obs_text = f"ERROR: {fn} returned invalid result"
+            return (obs_text, False, None, 0, False, [])
+
+        members = result.get("members")
+        if isinstance(members, tuple):
+            members = list(members)
+        if members is None:
+            members = []
+        if not isinstance(members, list):
+            members = list(members) if members else []
+
+        value_present = isinstance(result, dict) and "value" in result
+        value = result.get("value") if isinstance(result, dict) else None
+
+        sets_meta = st.setdefault("sets_meta", {})
+        kind_lower = fn.lower()
+        meta_patch: Dict[str, Any] = {"op": kind_lower}
+        actual: Dict[str, Any] = {"kind": kind_lower}
+
+        if fn == "Filter":
+            from_set = args_local.get("from_set")
+            base_members = self._members_of_set(sets_meta, str(from_set))
+            filtered = handler(base_members, args_local.get("attr"), args_local.get("op"), args_local.get("value"))
+            members = self._normalize_members(filtered)
+            if not members:
+                st["last_err_code"] = "no_effect"
+                return ("ERROR: no_effect", False, None, 0, False, [])
+            actual.update(
+                {
+                    "from_set": from_set,
+                    "attr": args_local.get("attr"),
+                    "op": args_local.get("op"),
+                    "value": args_local.get("value"),
+                    "src_ids": self._first_members(base_members),
+                    "members": members,
+                }
+            )
+            meta_patch["members"] = members
+            meta_patch["requires"] = [str(from_set)]
+        elif fn == "OrderBy":
+            from_set = args_local.get("from_set")
+            base_members = self._members_of_set(sets_meta, str(from_set))
+            ordered = handler(base_members, args_local.get("attr"), args_local.get("dir", "ASC"))
+            members = self._normalize_members(ordered)
+            if not members:
+                st["last_err_code"] = "no_effect"
+                return ("ERROR: no_effect", False, None, 0, False, [])
+            actual.update(
+                {
+                    "from_set": from_set,
+                    "attr": args_local.get("attr"),
+                    "dir": (args_local.get("dir") or "ASC").upper(),
+                    "src_ids": self._first_members(base_members),
+                    "members": members,
+                }
+            )
+            meta_patch["members"] = members
+            meta_patch["requires"] = [str(from_set)]
+        elif fn == "TopK":
+            from_set = args_local.get("from_set")
+            base_members = self._members_of_set(sets_meta, str(from_set))
+            sliced = handler(base_members, args_local.get("k", 1))
+            members = self._normalize_members(sliced)
+            if not members:
+                st["last_err_code"] = "no_effect"
+                return ("ERROR: no_effect", False, None, 0, False, [])
+            actual.update(
+                {
+                    "from_set": from_set,
+                    "k": int(args_local.get("k", 1)),
+                    "src_ids": self._first_members(base_members),
+                    "members": members,
+                }
+            )
+            meta_patch["members"] = members
+            meta_patch["requires"] = [str(from_set)]
+        elif fn in {"Union", "Intersect"}:
+            sets = args_local.get("sets") or args_local.get("requires") or []
+            if not isinstance(sets, (list, tuple)) or len(sets) < 2:
+                st["last_err_code"] = "invalid_args"
+                return ("ERROR: invalid_args", False, None, 0, False, [])
+            accum = self._members_of_set(sets_meta, str(sets[0]))
+            for name in sets[1:]:
+                next_members = self._members_of_set(sets_meta, str(name))
+                accum = handler(accum, next_members)
+            members = self._normalize_members(accum)
+            if not members:
+                st["last_err_code"] = "no_effect"
+                return ("ERROR: no_effect", False, None, 0, False, [])
+            actual.update({"sets": [str(s) for s in sets], "members": members})
+            meta_patch["members"] = members
+            meta_patch["requires"] = [str(s) for s in sets]
+        else:
+            members = self._normalize_members(result)
+            if not members and not value_present:
+                st["last_err_code"] = "no_effect"
+                obs_text = f"ERROR: {fn} produced no_effect"
+                return (obs_text, False, None, 0, False, [])
+            if members:
+                actual["members"] = members
+                meta_patch["members"] = members
+            if value_present:
+                actual["value"] = value
+                meta_patch["value"] = value
+
+        meta_patch["actual"] = actual
+
+        if self.detector and getattr(self.detector, "current_step", None):
+            cur_step = self.detector.current_step()
+            if cur_step and cur_step.get("produces"):
+                ok = self._persist_meta(
+                    st,
+                    cur_step,
+                    cur_step.get("produces"),
+                    meta_patch,
+                    strict_flag=False,
+                )
+                if not ok:
+                    st["last_err_code"] = "strict_gate"
+                    return ("ERROR: strict_gate", False, None, 0, False, [])
+
+        members_list = meta_patch.get("members") or []
+        preview_members = ", ".join(members_list[:8]) if members_list else ""
+        if members_list and len(members_list) > 8:
+            preview_members += " …"
+        obs_lines = [f"{fn} results:"]
+        if members_list:
+            obs_lines.append(f"Members ({len(members_list)}): {preview_members or '∅'}")
+        if value_present:
+            obs_lines.append(f"Value: {value}")
+        obs_text = "\n".join(obs_lines)
+
+        st.pop("last_err_code", None)
+        st["last_valid_obs"] = obs_text
+        st["last_action"] = action
+        self.executed_actions.add(sig_for_dedupe)
+        if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+            self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
+
+        return (obs_text, False, None, len(members_list), bool(members_list), [])
+
     @staticmethod
     def _strip_phase_contract_blocks(text: str) -> str:
         """
@@ -600,7 +877,7 @@ class GraphAgent:
                     "System: PLAN COMPLETE — output exactly ONE Finish JSON now.\n"
                     "No other actions. No 'Thought:' line. No extra text."
                 )
-            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
+            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Finish"
             return (
                 "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.\n"
                 "[CONTRACT–ACTION]\n"
@@ -675,7 +952,7 @@ class GraphAgent:
             return base + "\n\nThought: "
 
         if phase == "reflection_action":
-            allowed = "RetrieveNode | Hop | NodeFeature | Finish"
+            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Finish"
             base = (
                 "System: Output exactly ONE corrected Action JSON on a single line.\n"
                 "[CONTRACT–REFLECTION–ACTION]\n"
@@ -879,6 +1156,24 @@ class GraphAgent:
             a["attr"] = self._clean_key(str(a.get("attr", "")))
         elif fn == "RetrieveNode":
             a["keyword"] = str(a.get("keyword", "")).strip()
+        elif fn == "Filter":
+            a["from_set"] = str(a.get("from_set", "")).strip()
+            a["attr"] = str(a.get("attr", "")).strip()
+            a["op"] = str(a.get("op", "==")).strip()
+            # value 可以是 list/tuple；保持 json 序列化特性
+        elif fn == "OrderBy":
+            a["from_set"] = str(a.get("from_set", "")).strip()
+            a["attr"] = str(a.get("attr", "")).strip()
+            a["dir"] = str(a.get("dir", "ASC")).upper()
+        elif fn == "TopK":
+            a["from_set"] = str(a.get("from_set", "")).strip()
+            a["k"] = int(a.get("k", 1))
+        elif fn in {"Union", "Intersect"}:
+            sets = a.get("sets", []) or a.get("requires", [])
+            if not isinstance(sets, (list, tuple)):
+                sets = [sets]
+            a["sets"] = sorted(str(x) for x in sets)
+            a.pop("requires", None)
         return f"{fn}:{json.dumps(a, sort_keys=True, ensure_ascii=False)}"
 
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
@@ -1380,7 +1675,6 @@ class GraphAgent:
         """
         val_extra = {}
 
-        # ---------- ★ Special case: allow Finish anytime ----------
         if fn == "Finish":
             return (True, "", val_extra)
 
@@ -1393,6 +1687,16 @@ class GraphAgent:
             if fn not in {"Hop", "NodeFeature"}:
                 return (False, "need_hop_after_retrieve", val_extra)
         elif prev.get("name") == "Hop":
+            allowed_after_hop = {
+                "Hop",
+                "NodeFeature",
+                "Filter",
+                "OrderBy",
+                "TopK",
+                "Union",
+                "Intersect",
+                "Finish",
+            }
             # ✅ 允许 Hop 之后插 EXACTLY ONE Retrieve
             if (
                 fn == "RetrieveNode"
@@ -1400,7 +1704,7 @@ class GraphAgent:
                 and not st.get("retr_after_hop", False)
             ):
                 pass  # ← 放行这一次
-            elif fn not in {"Hop", "NodeFeature", "Finish"}:
+            elif fn not in allowed_after_hop:
                 return (False, "need_hop_chain", val_extra)
         # -----------------------------------------
 
@@ -1562,6 +1866,12 @@ class GraphAgent:
             obs_text = self._error("duplicate_action")
             self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
             return (obs_text, False, None, 0, False, [])
+
+        # ------- 扩展图函数：非核心动作统一走动态分发 -------
+        if fn not in {"RetrieveNode", "Hop", "NodeFeature", "Finish"}:
+            dyn_res = self._exec_dynamic(fn, args_local, st, sig_for_dedupe, action)
+            if dyn_res is not None:
+                return dyn_res
 
         # -------- ③ 再做参数验证 --------
         ok, err, val_extra = self._validate(fn, args_local, st)
@@ -1879,60 +2189,41 @@ class GraphAgent:
             if self.detector and getattr(self.detector, "current_step", None):
                 cur_step = self.detector.current_step()
                 if cur_step and cur_step.get("kind") == "hop":
-                    prod = cur_step.get("produces")
-                    uid = cur_step.get("uid")
-                    if prod and uid:
-                        st.setdefault("sets_meta", {})
-                        meta = st["sets_meta"].setdefault(prod, {})
-                        actual = meta.setdefault("actual", {})
-                        actual.update(
-                            {
-                                "kind": "hop",
-                                "src_ids": list(val_extra.get("ok_ids") or []),
-                                "rel": str(rel),
-                                "reverse": bool(args_local.get("reverse", False)),
-                                "members": list(union_results),
-                            }
-                        )
-                        if not actual.get("src_ids"):
-                            hop_spec = (cur_step or {}).get("hop") or {}
-                            expect_from = hop_spec.get("bind_from", "")
-                            if expect_from:
-                                from_meta = st.get("sets_meta", {}).get(expect_from) or {}
-                                from_actual = from_meta.get("actual") or {}
-                                src_candidates = list(
-                                    from_actual.get("members")
-                                    or from_meta.get("members")
-                                    or []
-                                )
-                                if src_candidates:
-                                    actual["src_ids"] = src_candidates[:8]
-                        allow_write = True
-                        if self.strict_write and self.strict_hop:
-                            hop_spec = cur_step.get("hop") or {}
-                            allow_write &= str(actual.get("rel", "")) == str(hop_spec.get("rel", ""))
-                            allow_write &= bool(actual.get("reverse", False)) == bool(hop_spec.get("reverse", False))
-                            allow_write &= bool(actual.get("members") or [])
-                            allow_write &= self._bind_from_aligned(
-                                hop_spec.get("bind_from", ""),
-                                actual.get("src_ids") or [],
-                                st.get("sets_meta", {}),
+                    actual_src = list(val_extra.get("ok_ids") or [])
+                    if not actual_src:
+                        hop_spec = (cur_step or {}).get("hop") or {}
+                        expect_from = hop_spec.get("bind_from", "")
+                        if expect_from:
+                            from_meta = st.get("sets_meta", {}).get(expect_from) or {}
+                            from_actual = from_meta.get("actual") or {}
+                            src_candidates = list(
+                                from_actual.get("members")
+                                or from_meta.get("members")
+                                or []
                             )
-                            allow_write &= self._type_chain_ok(
-                                hop_spec.get("type_chain") or [],
-                                actual.get("src_ids") or [],
-                                actual.get("members") or [],
-                            )
-                        if union_results and allow_write:
-                            meta["by_step"] = uid
-                            meta["members"] = list(union_results)
-                            if "requires" in cur_step:
-                                meta["requires"] = list(cur_step.get("requires") or [])
-                        elif self.strict_write and self.strict_hop:
-                            self._log(
-                                "strict_gate",
-                                f"hop gate denied: expect={cur_step.get('hop',{})}, actual={actual}",
-                            )
+                            if src_candidates:
+                                actual_src = src_candidates[:8]
+                    meta_patch = {
+                        "op": "hop",
+                        "members": list(union_results),
+                        "actual": {
+                            "kind": "hop",
+                            "src_ids": actual_src,
+                            "rel": str(rel),
+                            "reverse": bool(args_local.get("reverse", False)),
+                            "k": int(args_local.get("k", 1)),
+                            "members": list(union_results),
+                        },
+                    }
+                    if "requires" in cur_step:
+                        meta_patch["requires"] = list(cur_step.get("requires") or [])
+                    self._persist_meta(
+                        st,
+                        cur_step,
+                        cur_step.get("produces"),
+                        meta_patch,
+                        strict_flag=self.strict_hop,
+                    )
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "_dyn_allow_from_gfunc", False):
@@ -1975,44 +2266,28 @@ class GraphAgent:
             # ---- 事实记录 +（可选）严格写入 gate ----
             if self.detector and getattr(self.detector, "current_step", None):
                 cur_step = self.detector.current_step()
-                # 既支持 node_feature，也兼容 node_feature_scan（如 planner 生成了 scan 步）
                 if cur_step and cur_step.get("kind") in {"node_feature", "node_feature_scan"}:
-                    prod = cur_step.get("produces")
-                    uid = cur_step.get("uid")
-                    if prod and uid:
-                        st.setdefault("sets_meta", {})
-                        meta = st["sets_meta"].setdefault(prod, {})
-                        actual = meta.setdefault("actual", {})
-                        actual.update(
-                            {
-                                "kind": "node_feature",
-                                "ids": list(val_extra.get("ok_ids") or ids),
-                                "attr": clean_attr,
-                            }
-                        )
-                        allow_write = True
-                        if self.strict_write and self.strict_nf:
-                            spec = cur_step.get("node_feature") or cur_step.get("node_feature_scan") or {}
-                            allow_write &= str(actual.get("attr", "")) == str(spec.get("attr", ""))
-                            expect_from = spec.get("id") or spec.get("from_set") or ""
-                            allow_write &= self._bind_from_aligned(
-                                expect_from,
-                                actual.get("ids") or [],
-                                st.get("sets_meta", {}),
-                            )
-                        if allow_write:
-                            meta["by_step"] = uid
-                            meta["op"] = "node_feature"
-                            meta["ids"] = list(val_extra.get("ok_ids") or ids)
-                            meta["attr"] = clean_attr
-                            if "requires" in cur_step:
-                                meta["requires"] = list(cur_step.get("requires") or [])
-                        elif self.strict_write and self.strict_nf:
-                            self._log(
-                                "strict_gate",
-                                f"node_feature gate denied: expect="
-                                f"{cur_step.get('node_feature') or cur_step.get('node_feature_scan')}, actual={actual}",
-                            )
+                    ids_attested = list(val_extra.get("ok_ids") or ids)
+                    actual_kind = cur_step.get("kind")
+                    meta_patch = {
+                        "op": actual_kind,
+                        "ids": ids_attested,
+                        "attr": clean_attr,
+                        "actual": {
+                            "kind": actual_kind,
+                            "ids": ids_attested,
+                            "attr": clean_attr,
+                        },
+                    }
+                    if "requires" in cur_step:
+                        meta_patch["requires"] = list(cur_step.get("requires") or [])
+                    self._persist_meta(
+                        st,
+                        cur_step,
+                        cur_step.get("produces"),
+                        meta_patch,
+                        strict_flag=self.strict_nf,
+                    )
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
@@ -2119,12 +2394,17 @@ class GraphAgent:
                 '{"name":"RetrieveNode","args":{"keyword":"<keyword>"}}',
                 '{"name":"Hop","args":{"src":["<id>"],"rel":"<relation>","k":1,"reverse":false}}',
                 '{"name":"NodeFeature","args":{"ids":["<id>"],"attr":"<feature-name>"}}',
+                '{"name":"Filter","args":{"from_set":"<set>","attr":"<attr>","op":"==","value":"<value>"}}',
+                '{"name":"OrderBy","args":{"from_set":"<set>","attr":"<attr>","dir":"ASC"}}',
+                '{"name":"TopK","args":{"from_set":"<set>","k":1}}',
+                '{"name":"Union","args":{"sets":["<set-a>","<set-b>"]}}',
+                '{"name":"Intersect","args":{"sets":["<set-a>","<set-b>"]}}',
                 '{"name":"Finish","args":{"final answer":"<your final answer>"}}',
                 "",
                 "Rules:",
                 "- Output exactly one JSON object on a single line (no code fences, no extra prose).",
                 '- Use double quotes only; "args" must be an object.',
-                "- Allowed names: RetrieveNode | Hop | NodeFeature | Finish.",
+                "- Allowed names: RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Finish.",
                 "- Make the smallest change needed; do not repeat a previous action signature.",
             ]
             return "\n".join(lines)
@@ -2150,7 +2430,7 @@ class GraphAgent:
             f"1) Reflection (\u2264 {self.REASON_MAX} tokens): summarize what you did + why the last action failed + what to do next. No JSON here.\n"
             f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} tokens), minified, single line, no code fences. Use exactly one of:\n"
             "   [What you CAN do next]\n"
-            "   • Allowed actions: Hop | NodeFeature | {retr_clause} | Finish\n"
+            "   • Allowed actions: Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | {retr_clause} | Finish\n"
             "   • Hop: k=1; prefer relations with count>0.\n"
             "   • NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
             "   • Do NOT repeat any past action signature.\n"

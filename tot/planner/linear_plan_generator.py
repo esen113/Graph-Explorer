@@ -397,6 +397,126 @@ def generate_minimal_steps_from_sparql(sparql: str, question: Optional[str]=None
     return steps, text
 
 
+def _extract_from_requires(step: Dict[str, Any]) -> Optional[str]:
+    reqs = step.get("requires") or []
+    if isinstance(reqs, list) and reqs:
+        return reqs[-1]
+    return None
+
+
+def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    stage_steps: List[Dict[str, Any]] = []
+    for st in min_steps or []:
+        op = (st.get("op") or "").upper()
+        uid = st.get("uid")
+        produces = st.get("produces")
+        requires = list(st.get("requires", []) or [])
+        args = st.get("args", {}) or {}
+        if op == "RETRIEVE":
+            stage_steps.append({
+                "uid": uid,
+                "kind": "retrieve",
+                "produces": produces,
+                "requires": [],
+                "retrieve": {"anchor_id": args.get("mid")},
+            })
+        elif op == "HOP":
+            stage_steps.append({
+                "uid": uid,
+                "kind": "hop",
+                "produces": produces,
+                "requires": requires,
+                "hop": {
+                    "bind_from": _extract_from_requires(st) or args.get("from_set"),
+                    "rel": args.get("pred"),
+                    "reverse": (args.get("direction") or "fwd").lower() == "rev",
+                    "k": int(args.get("k", 1)),
+                    "type_chain": args.get("type_chain") or [],
+                },
+            })
+        elif op == "FILTER":
+            stage_steps.append({
+                "uid": uid,
+                "kind": "filter",
+                "produces": produces,
+                "requires": requires,
+                "filter": {
+                    "from_set": args.get("from_set") or _extract_from_requires(st),
+                    "attr": args.get("attr"),
+                    "op": args.get("op"),
+                    "value": args.get("value"),
+                },
+            })
+        elif op == "ORDER_BY":
+            stage_steps.append({
+                "uid": uid,
+                "kind": "sort",
+                "produces": produces,
+                "requires": requires,
+                "sort": {
+                    "from_set": args.get("from_set") or _extract_from_requires(st),
+                    "attr": args.get("attr"),
+                    "dir": (args.get("dir") or "ASC").upper(),
+                },
+            })
+        elif op == "TOPK":
+            stage_steps.append({
+                "uid": uid,
+                "kind": "topk",
+                "produces": produces,
+                "requires": requires,
+                "topk": {
+                    "from_set": args.get("from_set") or _extract_from_requires(st),
+                    "k": int(args.get("k", 1)),
+                },
+            })
+        elif op == "UNION":
+            sets = args.get("sets") or [args.get("a"), args.get("b")]
+            stage_steps.append({
+                "uid": uid,
+                "kind": "union",
+                "produces": produces,
+                "requires": requires,
+                "union": {"sets": [s for s in sets if s]},
+            })
+        elif op == "INTERSECT":
+            sets = args.get("sets") or [args.get("a"), args.get("b")]
+            stage_steps.append({
+                "uid": uid,
+                "kind": "intersect",
+                "produces": produces,
+                "requires": requires,
+                "intersect": {"sets": [s for s in sets if s]},
+            })
+        elif op == "NODE_FEATURE":
+            stage_steps.append({
+                "uid": uid,
+                "kind": "node_feature",
+                "produces": produces,
+                "requires": requires,
+                "node_feature": {
+                    "id": args.get("id") or args.get("from_set") or _extract_from_requires(st),
+                    "attr": args.get("attr"),
+                },
+            })
+        elif op == "FINISH":
+            continue
+        else:
+            stage_steps.append({
+                "uid": uid,
+                "kind": op.lower() or "step",
+                "produces": produces,
+                "requires": requires,
+            })
+    return stage_steps
+
+
+def generate_linear_steps_from_sparql(sparql: str, question: Optional[str] = None):
+    min_steps, plan_text = generate_minimal_steps_from_sparql(sparql, question)
+    stage_steps = convert_minimal_to_stage_steps(min_steps)
+    return stage_steps, plan_text
+
+
 # ============================== CLI ==============================
 
 def main():

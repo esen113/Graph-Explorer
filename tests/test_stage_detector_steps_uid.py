@@ -8,7 +8,7 @@ def test_feed_types_advance_by_uid():
         {"uid": "c0_s0", "kind": "hop"},
         {"uid": "c0_ret_1", "kind": "retrieve"},
         {"uid": "c0_s1", "kind": "hop"},
-        {"uid": "postprocess", "kind": "postprocess"},
+        {"uid": "combine", "kind": "union"},
     ]
     det = StageDetectorSteps(plan, log_fn=lambda *a, **k: None)
     det.reset_runtime()
@@ -18,7 +18,7 @@ def test_feed_types_advance_by_uid():
         assert det.idx == idx
 
     # repeated call should not advance
-    det.feed_types("postprocess")
+    det.feed_types("combine")
     assert det.idx == len(plan) - 1
 
     # feeding earlier uid should have no effect
