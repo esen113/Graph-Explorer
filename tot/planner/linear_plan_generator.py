@@ -412,19 +412,26 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
         produces = st.get("produces")
         requires = list(st.get("requires", []) or [])
         args = st.get("args", {}) or {}
+        produces_type = st.get("produces_type")
         if op == "RETRIEVE":
             stage_steps.append({
                 "uid": uid,
                 "kind": "retrieve",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": [],
                 "retrieve": {"anchor_id": args.get("mid")},
             })
         elif op == "HOP":
+            if not produces_type:
+                tc = args.get("type_chain") or []
+                if isinstance(tc, list) and tc:
+                    produces_type = tc[-1]
             stage_steps.append({
                 "uid": uid,
                 "kind": "hop",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
                 "hop": {
                     "bind_from": _extract_from_requires(st) or args.get("from_set"),
@@ -439,6 +446,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "uid": uid,
                 "kind": "filter",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
                 "filter": {
                     "from_set": args.get("from_set") or _extract_from_requires(st),
@@ -452,6 +460,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "uid": uid,
                 "kind": "sort",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
                 "sort": {
                     "from_set": args.get("from_set") or _extract_from_requires(st),
@@ -464,6 +473,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "uid": uid,
                 "kind": "topk",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
                 "topk": {
                     "from_set": args.get("from_set") or _extract_from_requires(st),
@@ -476,6 +486,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "uid": uid,
                 "kind": "union",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
                 "union": {"sets": [s for s in sets if s]},
             })
@@ -485,6 +496,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "uid": uid,
                 "kind": "intersect",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
                 "intersect": {"sets": [s for s in sets if s]},
             })
@@ -493,6 +505,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "uid": uid,
                 "kind": "node_feature",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
                 "node_feature": {
                     "id": args.get("id") or args.get("from_set") or _extract_from_requires(st),
@@ -506,6 +519,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "uid": uid,
                 "kind": op.lower() or "step",
                 "produces": produces,
+                "produces_type": produces_type,
                 "requires": requires,
             })
     return stage_steps
