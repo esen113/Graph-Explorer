@@ -15,12 +15,10 @@ plan = [
         "produces": "set_tb",
     },
     {
-        "uid": "c0_post_0",
-        "kind": "postprocess",
-        "postprocess": {
-            "operation": "UNION",
+        "uid": "c0_union_0",
+        "kind": "union",
+        "union": {
             "sets": ["set_tb"],
-            "bind_to": "final",
         },
         "requires": ["set_tb"],
         "produces": "final",
@@ -38,8 +36,8 @@ def test_hint_progression():
     det = make_detector()
     hint = det.hint()
     assert "[Plan]" in hint
-    assert "0. Retrieve foo  →  ret:foo" in hint
-    assert "2. [postprocess] union of (set_tb) ⇒ final" in hint
+    assert "0. Retrieve foo | uid=c0_ret_0" in hint
+    assert "Union(set_tb)" in hint
     assert "You are on step 0: Next **retrieve**" in hint
 
     det.feed_types("c0_ret_0")
@@ -48,10 +46,9 @@ def test_hint_progression():
 
     det.feed_types("c0_s0")
     hint = det.hint()
-    assert "You are on step 2: Next **postprocess**" in hint
-    assert "[Instruction] This is an **internal postprocess** step" in hint
-    assert "Your **next Action must be `Finish`**" in hint
+    assert "You are on step 2: Next **Union**" in hint
+    assert "sets: ['set_tb']" in hint
 
-    det.feed_types("c0_post_0")
+    det.feed_types("c0_union_0")
     hint = det.hint()
     assert "Completed plan." in hint

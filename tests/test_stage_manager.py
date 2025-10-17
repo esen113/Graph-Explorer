@@ -243,7 +243,7 @@ def test_hop_no_results_no_advance(dummy_agent):
     assert len(sm.stack) == 2  # no advance
 
 
-def test_postprocess_auto_materialization(dummy_agent):
+def test_union_requires_manual_materialization(dummy_agent):
     plan = [
         {"uid": "r1", "kind": "retrieve", "retrieve": {"anchor_id": "S1"}},
         {
@@ -254,9 +254,9 @@ def test_postprocess_auto_materialization(dummy_agent):
             "produces": "G1",
         },
         {
-            "uid": "p1",
-            "kind": "postprocess",
-            "postprocess": {"operation": "union", "sets": ["G1"]},
+            "uid": "u1",
+            "kind": "union",
+            "union": {"sets": ["G1"]},
             "requires": ["G1"],
             "produces": "Z1",
         },
@@ -273,11 +273,12 @@ def test_postprocess_auto_materialization(dummy_agent):
     root = SearchNode(state=root_state, delta="", depth=0, parent=None, backbone_log="")
     sm.start_stage(root, milestone=None)
     sm._refresh_backbone(sm.stack[-1])  # retrieve -> hop stage
-    sm._refresh_backbone(sm.stack[-1])  # hop -> postprocess stage
+    sm._refresh_backbone(sm.stack[-1])  # hop -> union stage
     assert len(sm.stack) == 3
-    sm._refresh_backbone(sm.stack[-1])  # postprocess auto materialization
-    assert root_state["sets_meta"].get("Z1", {}).get("by_step") == "p1"
-    assert len(sm.stack) == 4  # final stage added
+    assert "Z1" not in root_state["sets_meta"]
+    root_state["sets_meta"]["Z1"] = {"by_step": "u1", "members": ["x"]}
+    sm._refresh_backbone(sm.stack[-1])  # union satisfied -> final stage added
+    assert len(sm.stack) == 4
 
 
 @pytest.mark.parametrize(

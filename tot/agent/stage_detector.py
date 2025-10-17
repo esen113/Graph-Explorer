@@ -5,6 +5,8 @@ from typing import List, Tuple, Deque, Callable, Any, Dict, Optional, Set
 from collections import defaultdict, deque
 import re
 import os
+import json
+import hashlib
 
 Milestone = Tuple[str, int]      # ('Disease', 1) / ('Disease', 2)
 HaveType = Deque[Milestone]
@@ -221,12 +223,6 @@ def _stage_key_hop(step: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
     return ("hop", src_sig, to_sig)
 
 
-def _stage_key_postprocess(step: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
-    prod = step.get("produces")
-    op = (step.get("postprocess") or {}).get("operation")
-    return ("postprocess", op, prod) if prod else None
-
-
 def _stage_key_node_feature(step: Dict[str, Any]) -> Optional[Tuple[str, Any, Any]]:
     nf = step.get("node_feature", {}) or {}
     i = nf.get("id")
@@ -242,8 +238,6 @@ def _make_stage_key(step: Dict[str, Any]) -> Optional[Tuple]:
         return _stage_key_retrieve(step)
     if kind == "hop":
         return _stage_key_hop(step)
-    if kind == "postprocess":
-        return _stage_key_postprocess(step)
     if kind == "node_feature":
         return _stage_key_node_feature(step)
     return None
@@ -391,7 +385,7 @@ class StageDetectorSteps:
         规则（无硬编码，全部基于 plan.linear 和 state）：
           - retrieve：state.retrieved_anchors 里含该 anchor_id；
           - hop：state.sets_meta 里存在 produces，且 by_step == 本 step.uid；
-          - postprocess：其 requires 都已存在于 state.sets_meta；若 produces 不在 sets_meta，自动登记。
+          - 其它集合类（filter/sort/topk/union/...）：依靠 sets_meta[produces] 里的后验写入 + proof 对齐。
         """
         step = self.current_step()
         if not step:
@@ -418,10 +412,26 @@ class StageDetectorSteps:
             if kd == "retrieve":
                 aid = stp.get("retrieve", {}).get("anchor_id", "")
                 return f"[{uid}] retrieve: {aid}"
-            if kd == "postprocess":
-                op = stp.get("postprocess", {}).get("operation", "")
-                sets = stp.get("postprocess", {}).get("sets", [])
-                return f"[{uid}] {op}({', '.join(sets)}) ⇒ {stp.get('produces','')}"
+            if kd == "filter":
+                flt = stp.get("filter", {}) or {}
+                attr = flt.get("attr") or "?"
+                op = flt.get("op") or "=="
+                return f"[{uid}] filter attr={attr} op={op} ⇒ {stp.get('produces','')}"
+            if kd == "sort":
+                sor = stp.get("sort", {}) or {}
+                attr = sor.get("attr") or "?"
+                direction = (sor.get("dir") or "ASC").upper()
+                return f"[{uid}] order_by attr={attr} dir={direction} ⇒ {stp.get('produces','')}"
+            if kd == "topk":
+                tk = stp.get("topk", {}) or {}
+                k_val = tk.get("k")
+                return f"[{uid}] topk k={k_val} ⇒ {stp.get('produces','')}"
+            if kd == "union":
+                sets = stp.get("union", {}).get("sets", [])
+                return f"[{uid}] union({', '.join(map(str, sets))}) ⇒ {stp.get('produces','')}"
+            if kd == "intersect":
+                sets = stp.get("intersect", {}).get("sets", [])
+                return f"[{uid}] intersect({', '.join(map(str, sets))}) ⇒ {stp.get('produces','')}"
             if kd == "node_feature":
                 nf = stp.get("node_feature", {}) or {}
                 nid = nf.get("id") or "?"
@@ -469,17 +479,31 @@ class StageDetectorSteps:
             tc = " → ".join(hp.get("type_chain", []) or [])
             frm = hp.get("bind_from")
             out = f"{i}. Hop: {tc or '?'}  from {frm}  →  {st.get('produces')}"
-        elif k == "postprocess":
-            pp = st.get("postprocess", {}) or {}
-            # Use natural language + lowercase to avoid looking like a callable action name
-            op = (pp.get("operation") or "combine").lower()
-            sets = ", ".join(pp.get("sets", []) or [])
-            bind = st.get("produces") or ""
-            # Make it explicit that this is internal / no Action is required or allowed
-            out = (
-                f"{i}. [postprocess] {op} of ({sets}) ⇒ {bind}  "
-                "# internal step; no Action required/allowed"
-            )
+        elif k == "filter":
+            flt = st.get("filter", {}) or {}
+            frm = flt.get("from_set") or (st.get("requires") or ["?"])[-1]
+            attr = flt.get("attr") or "?"
+            op = flt.get("op") or "=="
+            val = flt.get("value")
+            val_str = str(val) if val is not None else "?"
+            out = f"{i}. Filter attr={attr} op={op} val={val_str} from {frm} → {st.get('produces')}"
+        elif k == "sort":
+            sor = st.get("sort", {}) or {}
+            frm = sor.get("from_set") or (st.get("requires") or ["?"])[-1]
+            attr = sor.get("attr") or "?"
+            direction = (sor.get("dir") or "ASC").upper()
+            out = f"{i}. OrderBy attr={attr} dir={direction} from {frm} → {st.get('produces')}"
+        elif k == "topk":
+            tk = st.get("topk", {}) or {}
+            frm = tk.get("from_set") or (st.get("requires") or ["?"])[-1]
+            k_val = tk.get("k")
+            out = f"{i}. TopK from={frm} k={k_val} → {st.get('produces')}"
+        elif k == "union":
+            sets = st.get("union", {}).get("sets") or st.get("requires") or []
+            out = f"{i}. Union({', '.join(map(str, sets))}) → {st.get('produces')}"
+        elif k == "intersect":
+            sets = st.get("intersect", {}).get("sets") or st.get("requires") or []
+            out = f"{i}. Intersect({', '.join(map(str, sets))}) → {st.get('produces')}"
         elif k == "node_feature":
             nf = st.get("node_feature", {}) or {}
             nid = nf.get("id") or "?"
@@ -529,21 +553,43 @@ class StageDetectorSteps:
             kw_disp = self._display_kw(nxt)
             if kw_disp:
                 now_line += f" | keyword: {kw_disp}"
-        elif kind == "postprocess":
+        elif kind == "filter":
+            flt = nxt.get("filter", {}) or {}
+            frm = flt.get("from_set") or (requires or [None])[-1]
+            attr = flt.get("attr") or "?"
+            op = flt.get("op") or "=="
             now_line = (
-                f"You are on step {next_idx}: Next **{kind}**"
-                f" | requires: {requires} | produces: {produces} | uid={uid}"
+                f"You are on step {next_idx}: Next **Filter**"
+                f" | from: {frm} | attr: {attr} | op: {op} | produces: {produces} | uid={uid}"
             )
-            pp = nxt.get("postprocess", {}) or {}
-            op = (pp.get("operation") or "combine").lower()
-            # requires / produces were already computed above
-            now_line += (
-                "\n[Instruction] This is an **internal postprocess** step handled automatically. "
-                "Do **not** output any new Action (in particular, do not invent action names like "
-                "`INTERSECT` / `UNION` / `JOIN`). "
-                f"The system will apply **{op}** over {requires} and record the result as `{produces}`. "
-                "Your **next Action must be `Finish`**: in your Thought, state that the merge is complete "
-                "and you can give the final answer, then output **one and only one** Finish JSON."
+        elif kind == "sort":
+            sor = nxt.get("sort", {}) or {}
+            frm = sor.get("from_set") or (requires or [None])[-1]
+            attr = sor.get("attr") or "?"
+            direction = (sor.get("dir") or "ASC").upper()
+            now_line = (
+                f"You are on step {next_idx}: Next **OrderBy**"
+                f" | from: {frm} | attr: {attr} | dir: {direction} | produces: {produces} | uid={uid}"
+            )
+        elif kind == "topk":
+            tk = nxt.get("topk", {}) or {}
+            frm = tk.get("from_set") or (requires or [None])[-1]
+            k_val = tk.get("k")
+            now_line = (
+                f"You are on step {next_idx}: Next **TopK**"
+                f" | from: {frm} | k: {k_val} | produces: {produces} | uid={uid}"
+            )
+        elif kind == "union":
+            sets = nxt.get("union", {}).get("sets") or requires
+            now_line = (
+                f"You are on step {next_idx}: Next **Union**"
+                f" | sets: {sets} | produces: {produces} | uid={uid}"
+            )
+        elif kind == "intersect":
+            sets = nxt.get("intersect", {}).get("sets") or requires
+            now_line = (
+                f"You are on step {next_idx}: Next **Intersect**"
+                f" | sets: {sets} | produces: {produces} | uid={uid}"
             )
         else:
             now_line = (
@@ -570,89 +616,80 @@ class StageDetectorSteps:
             return False
 
     def _is_step_done(self, step: Dict[str, Any], state: dict) -> bool:
-        kind = step.get("kind")
+        kind = str(step.get("kind") or "").lower()
         produces = step.get("produces")
-        # 确保状态字典存在键（GraphAgent 会在 __init__ 模板里建好；这里仍兜底）
         sets_meta: Dict[str, Any] = state.setdefault("sets_meta", {})
         retrieved_anchors: Dict[str, Any] = state.setdefault("retrieved_anchors", {})
+        agent = getattr(self, "agent", None)
+        strict_write = bool(getattr(agent, "strict_write", False))
+        strict_map = {
+            "hop": bool(getattr(agent, "strict_hop", False)),
+            "node_feature": bool(getattr(agent, "strict_nf", False)),
+            "node_feature_scan": bool(getattr(agent, "strict_nf", False)),
+        }
+        strict_kind = strict_map.get(kind, False)
+        enforce = strict_write or strict_kind
 
         if kind == "retrieve":
-            aid = step.get("retrieve", {}).get("anchor_id")
+            aid = (step.get("retrieve") or {}).get("anchor_id")
             ok = bool(aid) and (aid in retrieved_anchors)
-            if ok and produces and produces not in sets_meta:
-                sets_meta[produces] = {
-                    "by_step": step.get("uid"),
-                    "actual": {"kind": "retrieve", "members": [aid]},
-                }
+            if ok and produces:
+                meta = sets_meta.setdefault(produces, {})
+                uid = step.get("uid")
+                if uid is not None:
+                    meta["by_step"] = uid
+                meta["members"] = [aid]
+                if "requires" in step:
+                    meta["requires"] = list(step.get("requires") or [])
+                actual = meta.setdefault("actual", {})
+                actual["kind"] = "retrieve"
+                actual["members"] = [aid]
+                actual["ids"] = [aid]
+                attest_meta(step, meta, sets_meta, agent)
             return ok
 
-        if kind == "hop":
-            if not produces:
+        if not produces:
+            return False
+        meta = sets_meta.get(produces)
+        if not meta:
+            return False
+
+        if enforce:
+            ok, reason, proof, _ = _evaluate_meta(step, meta, sets_meta, agent)
+            if not ok:
+                self._log(
+                    "strict_gate",
+                    f"{kind or 'step'} denied: uid={step.get('uid')} reason={reason} produces={produces}",
+                )
                 return False
-            meta = sets_meta.get(produces)
-            agent = getattr(self, "agent", None)
-            strict_on = bool(getattr(agent, "strict_hop", False))
-            strict_write = bool(getattr(agent, "strict_write", False))
-            if not strict_on:
-                return bool(meta) and meta.get("by_step") == step.get("uid")
-            if not meta:
-                return False
-            actual = meta.get("actual") or {}
-            hop_spec = step.get("hop") or {}
-            if strict_write and meta.get("by_step") != step.get("uid"):
-                return False
-            mem_src = meta if strict_write else actual
-            if str(actual.get("rel", "")) != str(hop_spec.get("rel", "")):
-                return False
-            if bool(actual.get("reverse", False)) != bool(hop_spec.get("reverse", False)):
-                return False
-            members = mem_src.get("members") or []
-            if not members:
-                return False
-            exp_from = hop_spec.get("bind_from")
-            if exp_from and not _bind_from_aligned(exp_from, actual.get("src_ids") or [], sets_meta):
-                return False
-            type_chain = hop_spec.get("type_chain") or []
-            if len(type_chain) >= 2:
-                if not _type_chain_ok(type_chain, actual.get("src_ids") or [], members, agent):
+            if strict_write:
+                if meta.get("by_step") != step.get("uid"):
+                    self._log(
+                        "strict_gate",
+                        f"{kind or 'step'} denied: uid={step.get('uid')} reason=by_step_mismatch produces={produces}",
+                    )
+                    return False
+                stored_proof = meta.get("proof")
+                if not stored_proof:
+                    self._log(
+                        "strict_gate",
+                        f"{kind or 'step'} denied: uid={step.get('uid')} reason=missing_proof produces={produces}",
+                    )
+                    return False
+                if proof and stored_proof != proof:
+                    self._log(
+                        "proof_mismatch",
+                        f"produces={produces} uid={step.get('uid')} old={stored_proof} new={proof}",
+                    )
                     return False
             return True
 
-        if kind == "postprocess":
-            reqs = list(step.get("requires", []) or [])
-            ready = all(r in sets_meta for r in reqs)
-            if ready:
-                if produces and produces not in sets_meta:
-                    sets_meta[produces] = {
-                        "by_step": step.get("uid"),
-                        "op": (step.get("postprocess") or {}).get("operation"),
-                    }
-                return True
-            return False
+        if kind == "hop":
+            return bool(meta) and meta.get("by_step") == step.get("uid")
 
         if kind in {"node_feature", "node_feature_scan"}:
-            if not produces:
-                return False
-            meta = sets_meta.get(produces)
-            agent = getattr(self, "agent", None)
-            strict_on = bool(getattr(agent, "strict_nf", False))
-            strict_write = bool(getattr(agent, "strict_write", False))
-            if not strict_on:
-                return bool(meta)
-            if not meta:
-                return False
-            actual = meta.get("actual") or {}
-            spec = step.get("node_feature") or step.get("node_feature_scan") or {}
-            if strict_write and meta.get("by_step") != step.get("uid"):
-                return False
-            if str(actual.get("attr", "")) != str(spec.get("attr", "")):
-                return False
-            exp_from = spec.get("id") or spec.get("from_set")
-            if exp_from and not _bind_from_aligned(exp_from, actual.get("ids") or [], sets_meta):
-                return False
-            return True
+            return bool(meta)
 
-        # 未知种类：退化为“只要 produces 已存在即视作完成”
         if produces:
             return produces in sets_meta
         return False
@@ -689,3 +726,254 @@ def _type_chain_ok(type_chain: List[Any], src_ids: List[str], dst_ids: List[str]
     src_ok = any(_normt(agent._safe_node_type(nid)) == _normt(type_chain[0]) for nid in (src_ids or []))
     dst_ok = any(_normt(agent._safe_node_type(nid)) == _normt(type_chain[-1]) for nid in (dst_ids or []))
     return src_ok and dst_ok
+
+
+def _json_default(val: Any):
+    if isinstance(val, set):
+        try:
+            return sorted(val)
+        except TypeError:
+            return sorted(map(str, val))
+    if isinstance(val, tuple):
+        return list(val)
+    return str(val)
+
+
+def _stable_hash(obj: Any) -> str:
+    payload = json.dumps(
+        obj,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=_json_default,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _members_from_meta(meta: Dict[str, Any]) -> List[Any]:
+    if not isinstance(meta, dict):
+        return []
+    members = meta.get("members")
+    if members is None:
+        members = (meta.get("actual") or {}).get("members")
+    if members is None:
+        return []
+    if isinstance(members, list):
+        return members
+    if isinstance(members, tuple):
+        return list(members)
+    return []
+
+
+def _value_from_meta(meta: Dict[str, Any]) -> Any:
+    if not isinstance(meta, dict):
+        return None
+    if "value" in meta:
+        return meta.get("value")
+    actual = meta.get("actual") or {}
+    if isinstance(actual, dict) and "value" in actual:
+        return actual.get("value")
+    return None
+
+
+def _recompute_set_operation(kind: str, requires: List[str], sets_meta: Dict[str, Any]) -> Optional[List[Any]]:
+    if not kind or not requires:
+        return None
+    pools: List[Set[Any]] = []
+    for name in requires:
+        src_meta = (sets_meta or {}).get(name) or {}
+        members = _members_from_meta(src_meta)
+        if not members:
+            pools.append(set())
+        else:
+            pools.append(set(members))
+    if not pools:
+        return None
+    kind_norm = str(kind).lower()
+    if kind_norm in {"union"}:
+        res: Set[Any] = set().union(*pools)
+    elif kind_norm in {"intersect", "intersection"}:
+        res = set(pools[0])
+        for pool in pools[1:]:
+            res &= set(pool)
+    else:
+        return None
+    return sorted(res)
+
+
+def _evaluate_meta(
+    step: Dict[str, Any],
+    meta: Dict[str, Any],
+    sets_meta: Dict[str, Any],
+    agent,
+) -> Tuple[bool, str, Optional[str], str]:
+    if not isinstance(meta, dict):
+        return False, "meta_not_dict", None, str(step.get("kind") or "").lower()
+
+    actual = meta.get("actual")
+    if not isinstance(actual, dict):
+        actual = {}
+    kind_raw = actual.get("kind") or step.get("kind") or ""
+    kind = str(kind_raw).lower()
+    members = meta.get("members")
+    if members is None:
+        members = actual.get("members")
+    if isinstance(members, tuple):
+        members = list(members)
+    if members is not None and not isinstance(members, list):
+        return False, "members_not_list", None, kind
+    members_list: List[Any] = list(members or [])
+
+    value_present = "value" in meta or ("value" in actual)
+    value = meta.get("value")
+    if value is None and isinstance(actual, dict) and "value" in actual:
+        value = actual.get("value")
+
+    uid = step.get("uid")
+    produces = step.get("produces")
+    sets_meta = sets_meta or {}
+
+    def _fail(reason: str) -> Tuple[bool, str, Optional[str], str]:
+        return False, reason, None, kind
+
+    if kind == "retrieve":
+        if not members_list:
+            return _fail("empty_members")
+        anchor = (step.get("retrieve") or {}).get("anchor_id")
+        if anchor and str(anchor) not in {str(x) for x in members_list}:
+            return _fail("anchor_mismatch")
+
+    elif kind == "hop":
+        hop_spec = step.get("hop") or {}
+        if str(actual.get("rel", "")) != str(hop_spec.get("rel", "")):
+            return _fail("rel_mismatch")
+        if bool(actual.get("reverse", False)) != bool(hop_spec.get("reverse", False)):
+            return _fail("reverse_mismatch")
+        if not members_list:
+            return _fail("empty_members")
+        src_ids = actual.get("src_ids") or []
+        if hop_spec.get("bind_from") and not _bind_from_aligned(hop_spec["bind_from"], src_ids, sets_meta):
+            return _fail("bind_from_mismatch")
+        type_chain = hop_spec.get("type_chain") or []
+        if len(type_chain) >= 2 and not _type_chain_ok(type_chain, src_ids, members_list, agent):
+            return _fail("type_chain_mismatch")
+
+    elif kind in {"node_feature", "node_feature_scan"}:
+        spec = step.get("node_feature") or step.get("node_feature_scan") or {}
+        if str(actual.get("attr", "")) != str(spec.get("attr", "")):
+            return _fail("attr_mismatch")
+        ids = actual.get("ids")
+        if ids is None:
+            ids = meta.get("ids")
+        if isinstance(ids, tuple):
+            ids = list(ids)
+        if not isinstance(ids, list) or not ids:
+            return _fail("ids_not_list")
+        bind_key = spec.get("id") or spec.get("from_set")
+        if bind_key and not _bind_from_aligned(bind_key, ids, sets_meta):
+            return _fail("bind_from_mismatch")
+
+    elif kind in {"union", "intersect"}:
+        requires = list(step.get(kind, {}).get("sets") or step.get("requires", []) or [])
+        if requires and not all(r in sets_meta for r in requires):
+            return _fail("requires_missing")
+        if not members_list:
+            return _fail("empty_members")
+        recomputed = _recompute_set_operation(kind, requires, sets_meta)
+        if recomputed is not None and sorted(members_list) != recomputed:
+            return _fail("setop_mismatch")
+
+    elif kind in {"twohop", "path", "pathfilter"}:
+        spec = (
+            step.get("twohop")
+            or step.get("path")
+            or step.get("pathfilter")
+            or step.get("hop")
+            or {}
+        )
+        if not members_list:
+            return _fail("empty_members")
+        src_ids = actual.get("src_ids") or []
+        bind_key = spec.get("bind_from") or spec.get("from_set")
+        if bind_key and not _bind_from_aligned(bind_key, src_ids, sets_meta):
+            return _fail("bind_from_mismatch")
+        exp_rels = spec.get("rels") or spec.get("rel_chain") or spec.get("relations") or []
+        act_rels = actual.get("rels") or actual.get("rel_chain") or actual.get("relations") or []
+        if exp_rels:
+            exp_norm = [str(x) for x in exp_rels]
+            act_norm = [str(x) for x in act_rels]
+            if act_norm != exp_norm:
+                return _fail("rels_mismatch")
+
+    elif kind in {"filter", "sort", "topk"}:
+        spec = step.get(kind) or step.get("filter") or {}
+        src_ids = actual.get("src_ids") or []
+        from_key = spec.get("from_set") or spec.get("bind_from")
+        if from_key and not _bind_from_aligned(from_key, src_ids, sets_meta):
+            return _fail("bind_from_mismatch")
+        if from_key:
+            base_meta = (sets_meta or {}).get(from_key) or {}
+            base_members = set(_members_from_meta(base_meta))
+            if base_members and any(m not in base_members for m in members_list):
+                return _fail("members_not_subset")
+        if kind == "topk":
+            k = spec.get("k")
+            if k is None:
+                k = actual.get("k")
+            try:
+                k_int = int(k) if k is not None else None
+            except (ValueError, TypeError):
+                k_int = None
+            if k_int is not None and len(members_list) > k_int:
+                return _fail("topk_overflow")
+        if not members_list:
+            return _fail("empty_members")
+
+    elif kind in {"count", "exists", "aggregate", "min", "max", "sum", "avg"}:
+        if not value_present:
+            return _fail("value_missing")
+        if kind == "count":
+            if not isinstance(value, int) or value < 0:
+                return _fail("count_invalid")
+        elif kind == "exists":
+            if not isinstance(value, (bool, int)):
+                return _fail("exists_invalid")
+        else:
+            if value is None:
+                return _fail("value_missing")
+
+    else:
+        # Generic guard: ensure there is observable output.
+        has_members = bool(members_list)
+        has_value = value_present and value is not None
+        if not has_members and not has_value:
+            return _fail("no_effect")
+
+    proof_fields: Dict[str, Any] = {}
+    if members is not None:
+        proof_fields["members"] = members_list
+    if value_present:
+        proof_fields["value"] = value
+    proof_fields["actual"] = actual
+    proof = _stable_hash(proof_fields)
+    return True, "", proof, kind
+
+
+def attest_meta(
+    step: Dict[str, Any],
+    meta: Dict[str, Any],
+    sets_meta: Dict[str, Any],
+    agent,
+) -> Tuple[bool, str, Optional[str]]:
+    if not isinstance(meta, dict):
+        return False, "meta_not_dict", None
+    actual = meta.setdefault("actual", {})
+    if not isinstance(actual, dict):
+        actual = {}
+        meta["actual"] = actual
+    if "kind" not in actual and step.get("kind"):
+        actual["kind"] = step["kind"]
+    ok, reason, proof, _ = _evaluate_meta(step, meta, sets_meta, agent)
+    if ok and proof:
+        meta["proof"] = proof
+    return ok, reason, proof
