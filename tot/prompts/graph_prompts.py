@@ -525,6 +525,7 @@ Action: {"name":"Finish","args":{"final answer":"AUTHOR_X2; AUTHOR_X3"}}
 
 
 
+
 ### Example: common author across two papers (retrieve + hop + retrieve + hop + intersect) ###
 
 Question: Who has written both the "PAPER_E1_SEED" and "PAPER_E2_SEED" papers?
@@ -614,4 +615,3 @@ graph_agent_prompt_zeroshot = ChatPromptTemplate.from_messages(
                     "{scratchpad}")
     ]
 )
-
