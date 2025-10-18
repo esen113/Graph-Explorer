@@ -14,12 +14,12 @@ from tot.agent.search_node import SearchNode
 
 logger = logging.getLogger(__name__)
 try:
-    from tot.prompts.graph_prompts import GRAPH_DEFINITION, EXAMPLES
+    from tot.prompts.graph_prompts import GRAPH_DEFINITION, EXAMPLES as BASE_EXAMPLES
 except ImportError:
     GRAPH_DEFINITION = {}
     EXAMPLES = {}
 
-from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT
+from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
 
 _ERROR_MESSAGES = {
     "rel_banned": "rel_banned: The relation is banned by ban_edges.",
@@ -229,7 +229,12 @@ class GraphAgent:
     def __init__(self, llm, args, prompt_tmpl):
         self.max_steps = getattr(args, "max_steps", 200)
         # few-shot & definition
-        self.examples = EXAMPLES.get(args.dataset, "")
+        ex_map = dict(BASE_EXAMPLES)
+        # augment with Freebase few-shot example when applicable
+        if getattr(args, "kg_backend", "json").lower().strip() == "freebase_sparql":
+            ex_map["freebase"] = FREEBASE_ONE_SHOT_EXAMPLE
+        dataset_key = args.dataset or ""
+        self.examples = ex_map.get(dataset_key, "")
         self.graph_def = GRAPH_DEFINITION.get(args.dataset, "")
 
         self.agent_prompt = prompt_tmpl
