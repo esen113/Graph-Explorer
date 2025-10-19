@@ -19,7 +19,9 @@ CWQ → Linear Plan（最小原语）+ 结构化 steps（无损对齐）
 import argparse
 import json
 import re
-from typing import Dict, List, Tuple, Optional, Any
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, List, Tuple, Optional, Any, Set
 
 # ============================== 解析工具 ==============================
 
@@ -159,8 +161,31 @@ class PlanBuilder:
         for s,p,o in self.ast["triples_top"] + self.ast["triples_nested"]:
             if is_var(s) and is_var(o):
                 self.prop_of_var[o] = (s, p)
+        self.subject_vars: Set[str] = set()
+        for s,_,_ in self.ast["triples_top"] + self.ast["triples_nested"]:
+            if is_var(s):
+                self.subject_vars.add(self._var_name(s))
+        self.non_literal_vars: Set[str] = set()
+        for fl in self.ast["filters"]:
+            for m in re.finditer(r"isLiteral\s*\(\s*\?([A-Za-z0-9_]+)\s*\)", fl, re.I):
+                self.non_literal_vars.add(m.group(1))
+        self.literal_object_vars: Set[str] = set()
+        for s,p,o in self.ast["triples_top"]:
+            if is_var(s) and is_var(o):
+                o_name = self._var_name(o)
+                if _is_literal_property_name(p) or (
+                    o_name not in self.subject_vars and o_name not in self.non_literal_vars
+                ):
+                    self.literal_object_vars.add(o_name)
 
     # ---------- helpers ----------
+    @staticmethod
+    def _var_name(tok: Any) -> str:
+        if not isinstance(tok, str):
+            tok = "" if tok is None else str(tok)
+        tok = tok.strip()
+        return tok[1:] if tok.startswith("?") else tok
+
     def _new_set(self) -> str:
         alias = f"S{self.sid}"; self.sid += 1; return alias
 
@@ -292,6 +317,8 @@ class PlanBuilder:
                         used_triples.add(idx); progressed = True; continue
 
                 if is_var(s) and is_var(o):
+                    if self._var_name(o) in self.literal_object_vars:
+                        used_triples.add(idx); progressed = True; continue
                     sa = cur_alias_by_var.get(s) or self.var_alias.get(s)
                     oa = cur_alias_by_var.get(o) or self.var_alias.get(o)
                     if sa and not oa:
@@ -578,3 +605,42 @@ def main():
 
 if __name__ == "__main__":
     main()
+FB_ROLE_CANDIDATES = [
+    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles.tsv",
+    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles.txt",
+    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles",
+]
+
+
+@lru_cache(maxsize=1)
+def _load_property_types() -> Dict[str, str]:
+    mapping: Dict[str, str] = {}
+    for path in FB_ROLE_CANDIDATES:
+        if not path.exists():
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 3:
+                        mapping[parts[1]] = parts[2]
+        except OSError:
+            continue
+        if mapping:
+            break
+    return mapping
+
+
+def _is_literal_property_name(prop: str) -> bool:
+    target = _load_property_types().get(prop)
+    if not target:
+        return False
+    target = target.strip()
+    if not target:
+        return False
+    if target == "type.object":
+        return False
+    return target.startswith("type.")

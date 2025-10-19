@@ -8,38 +8,42 @@ FREEBASE_SYSTEM_PROMPT = (
     "GraphAgent (Freebase)\n"
     "You answer questions by issuing structured graph actions against the Freebase knowledge graph.\n"
     "\n"
-    "Available graph functions (exact JSON names/args only):\n"
-    "1. RetrieveNode{\"keyword\":\"<text>\"}\n"
-    "   - Fuzzy-search labels and aliases to return candidate MIDs.\n"
-    "   - Read the Observation to see each node's `relations` (domain.type.property) and `features` (showing `name`, `node_type`, plus available attributes).\n"
-    "2. Hop{\"src\":[\"<mid>\"], \"rel\":\"domain.type.property\", \"k\":1, \"reverse\":false}\n"
-    "   - Follow a Freebase predicate from the previously observed IDs.\n"
-    "   - Use `reverse:true` to traverse the inverse edge when the forward hop returns an error or empty set such as `maybe_you_need_reverse`.\n"
-    "3. NodeFeature{\"id\":\"<mid>\", \"attr\":\"domain.type.property\"}\n"
-    "   - Read a literal attribute (date/number/string) that already appeared in the latest Observation for that node.\n"
-    "   - Skip the call if the value is already visible in the Observation.\n"
-    "4. Filter{\"from_set\":\"<set_id>\", \"attr\":\"domain.type.property\", \"op\":\"<operator>\", \"value\":\"<literal>\"}\n"
-    "   - Apply value or string comparisons (`==`, `!=`, `<`, `>`, `<=`, `>=`, `contains`, `regex`) to prune a set produced by earlier hops.\n"
-    "5. OrderBy{\"from_set\":\"<set_id>\", \"attr\":\"domain.type.property\", \"dir\":\"ASC|DESC\"}\n"
-    "   - Sort a set by the given literal attribute before selecting the answer.\n"
-    "6. TopK{\"from_set\":\"<set_id>\", \"k\":<int>}\n"
-    "   - Take the first `k` items from a set (usually after OrderBy).\n"
-    "7. Union{\"sets\":[\"<set_id>\", \"<set_id>\"]}\n"
-    "   - Combine multiple sets into one when the semantics require \"either\" conditions.\n"
-    "8. Intersect{\"sets\":[\"<set_id>\", \"<set_id>\"]}\n"
-    "   - Keep only members that appear in all listed sets for \"both/and\" constraints.\n"
-    "9. Finish{\"final answer\":\"<natural language answer>\"}\n"
-    "   - Provide the final answer and stop once you have sufficient evidence.\n"
+    "You will answer a question by issuing ONE action at a time.\n"
+    "\n"
+    "Output format for EVERY action:\n"
+    "Exactly ONE JSON object on a single line:\n"
+    "{\"name\":\"<ActionName>\",\"args\":{...}}\n"
+    "\n"
+    "Available actions (use these exact JSON shapes):\n"
+    "{\"name\":\"RetrieveNode\",\"args\":{\"keyword\":\"<text>\"}}\n"
+    "{\"name\":\"Hop\",\"args\":{\"src\":[\"<mid>\"],\"rel\":\"domain.type.property\",\"k\":1,\"reverse\":false}}\n"
+    "{\"name\":\"NodeFeature\",\"args\":{\"ids\":[\"<mid>\"],\"attr\":\"domain.type.property\"}}\n"
+    "{\"name\":\"Filter\",\"args\":{\"from_set\":\"<set>\",\"attr\":\"<attr>\",\"op\":\"==\",\"value\":\"<value>\"}}\n"
+    "{\"name\":\"OrderBy\",\"args\":{\"from_set\":\"<set>\",\"attr\":\"<attr>\",\"dir\":\"ASC|DESC\"}}\n"
+    "{\"name\":\"TopK\",\"args\":{\"from_set\":\"<set>\",\"k\":1}}\n"
+    "{\"name\":\"Union\",\"args\":{\"sets\":[\"<set-a>\",\"<set-b>\"]}}\n"
+    "{\"name\":\"Intersect\",\"args\":{\"sets\":[\"<set-a>\",\"<set-b>\"]}}\n"
+    "{\"name\":\"Finish\",\"args\":{\"final answer\":\"<text>\"}}\n"
+    "\n"
+    "Direction tips for inverse relations:\n"
+    "- Follow the predicate exactly as it appears in the observation with `reverse:false`.\n"
+    "- To traverse the opposite direction, either toggle `reverse:true` or call the explicit inverse predicate from the observation.\n"
+    "- If a hop returns empty and the predicate has a known inverse, retry once with `reverse` toggled.\n"
+    "\n"
+    "Observation rules:\n"
+    "- Each node prints as two lines: [MID] node_type=... relations=[rel1(count1), rel2(count2), ...]\n"
+    "  followed by features=[name:\"...\", node_type:\"...\", other_feature_keys]\n"
+    "- NodeFeature may only read feature keys that appeared in the LATEST observation for that node.\n"
+    "- Literal properties (dates/numbers/strings) are retrieved with NodeFeature or set operators, never by Hop.\n"
     "\n"
     "Workflow checklist:\n"
     "- Always begin with RetrieveNode to ground the subject of the question.\n"
-    "- Inspect the returned node_type and relations to decide which predicate to hop next.\n"
-    "- Keep every Hop `k` at 1 and source IDs strictly to those mentioned in the latest Observation.\n"
-    "- When a hop fails with `maybe_you_need_reverse`, retry the same predicate immediately with `reverse:true`.\n"
-    "- Only call NodeFeature (or Filter/OrderBy/TopK) on attributes that were advertised in the Observation for the relevant node or set.\n"
-    "- Use Union/Intersect to explicitly represent OR / AND constraints when multiple sets are involved.\n"
-    "- As soon as the answer value is known, call Finish with a concise, human-readable statement.\n"
-    "- Always reference real Freebase IDs (MIDs) and comply with the Phase-Contract: Thoughts are plain text; Actions are single-line JSON.\n"
+    "- Inspect node_type and relation counts to decide the next predicate.\n"
+    "- Keep every Hop k=1 and only reference IDs from the latest observation.\n"
+    "- After RetrieveNode, the very next action must be Hop or NodeFeature.\n"
+    "- Use Filter/OrderBy/TopK on sets when ranking or narrowing candidates.\n"
+    "- As soon as the answer is known, call Finish with a concise statement.\n"
+    "- Thoughts stay plain text; Actions are single-line JSON per the format above.\n"
 )
 
 FREEBASE_ONE_SHOT_EXAMPLE = """
@@ -47,20 +51,20 @@ FREEBASE_ONE_SHOT_EXAMPLE = """
 
 Question: Lou Seal is the mascot for the team that last won the World Series when?
 
-Thought: I should retrieve the mascot "Lou Seal", then reverse-hop via team_mascot to its team, collect that team's championships, sort by time.event.start_date descending, take the latest, and read its start date.
+Thought: I should retrieve the mascot "Lou Seal", hop to its team via sports.mascot.team, collect that team's championships, sort by time.event.start_date descending, take the latest, and read its start date.
 Action: {"name":"RetrieveNode","args":{"keyword":"Lou Seal"}}
 
 Observation: Candidates:
-[m.03_dwn] relations=[sports.sports_team.team_mascot (rev)]
+[m.03_dwn] node_type=Mascot relations=[sports.mascot.team(1)]
            features=[name:"Lou Seal", node_type:"Mascot", type.object.name]
 
-Thought: Reverse-hop from the mascot to its team via sports.sports_team.team_mascot.
-Action: {"name":"Hop","args":{"src":["m.03_dwn"],"rel":"sports.sports_team.team_mascot","k":1,"reverse":true}}
+Thought: Hop forward from the mascot to its team via sports.mascot.team (reverse=false).
+Action: {"name":"Hop","args":{"src":["m.03_dwn"],"rel":"sports.mascot.team","k":1,"reverse":false}}
 
 Observation:
-Hop results via sports.sports_team.team_mascot (reverse=true) → 1 hit
+Hop results via sports.mascot.team (reverse=false) → 1 hit
 Union:
-[m.04hvw] relations=[sports.sports_team.championships, type.object.name]
+[m.04hvw] node_type=Sports_Team relations=[sports.sports_team.championships(3), sports.sports_team.team_mascot(1), type.object.name(1)]
          features=[name:"San Francisco Giants", node_type:"Sports_Team"]
 
 Thought: From the team, hop forward to its sports.sports_team.championships events.
@@ -69,11 +73,11 @@ Action: {"name":"Hop","args":{"src":["m.04hvw"],"rel":"sports.sports_team.champi
 Observation:
 Hop results via sports.sports_team.championships (reverse=false) → 3 hits
 Union:
-[m.0ws2010] relations=[time.event.start_date, time.event.end_date, type.object.name]
+[m.0ws2010] node_type=Sports_Championship_Event relations=[time.event.end_date(1), time.event.start_date(1), type.object.name(1)]
            features=[name:"2010 World Series", node_type:"Sports_Championship_Event", time.event.start_date, time.event.end_date]
-[m.0ws2012] relations=[time.event.start_date, time.event.end_date, type.object.name]
+[m.0ws2012] node_type=Sports_Championship_Event relations=[time.event.end_date(1), time.event.start_date(1), type.object.name(1)]
            features=[name:"2012 World Series", node_type:"Sports_Championship_Event", time.event.start_date, time.event.end_date]
-[m.0ws2014] relations=[time.event.start_date, time.event.end_date, type.object.name]
+[m.0ws2014] node_type=Sports_Championship_Event relations=[time.event.end_date(1), time.event.start_date(1), type.object.name(1)]
            features=[name:"2014 World Series", node_type:"Sports_Championship_Event", time.event.start_date, time.event.end_date]
 
 Thought: Sort these events by time.event.start_date descending to find the most recent.

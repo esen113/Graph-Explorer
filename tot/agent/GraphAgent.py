@@ -1544,6 +1544,24 @@ class GraphAgent:
             self._log("parse", "unwrapped outer Action wrapper")
             obj = next(iter(obj.values()))
 
+        # 4.5) 宽容接收 {"Hop": {...}} 这类“裸函数”形状
+        if isinstance(obj, dict) and "name" not in obj and len(obj) == 1:
+            k, v = next(iter(obj.items()))
+            allowed = {
+                "RetrieveNode",
+                "Hop",
+                "NodeFeature",
+                "Filter",
+                "OrderBy",
+                "TopK",
+                "Union",
+                "Intersect",
+                "Finish",
+            }
+            if k in allowed and isinstance(v, dict):
+                obj = {"name": k, "args": v}
+                self._log("parse", f"healed bare action wrapper for {k}")
+
         # 5) 最终校验 + 兜底
         if not isinstance(obj, dict) or "name" not in obj:
             raise ValueError("Action JSON missing 'name'")

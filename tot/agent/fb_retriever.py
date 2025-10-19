@@ -10,6 +10,7 @@ class FreebaseRetriever:
     def __init__(self, gfunc, alias_path: Optional[str] = None):
         self.gfunc = gfunc
         self.alias: Dict[str, List[str]] = {}
+        self._meta_cache: Dict[str, Dict[str, str]] = {}
         if alias_path and os.path.isfile(alias_path):
             with open(alias_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -62,6 +63,33 @@ class FreebaseRetriever:
                 mids.append(uri.rsplit("/", 1)[-1])
         return mids
 
+    def _mid_meta(self, mid: str) -> Dict[str, str]:
+        if mid in self._meta_cache:
+            return dict(self._meta_cache[mid])
+        types: List[str] = []
+        name = ""
+        get_type = getattr(self.gfunc, "get_type", None)
+        if callable(get_type):
+            try:
+                types = list(get_type(mid) or [])
+            except Exception:
+                types = []
+        get_feature = getattr(self.gfunc, "get_feature", None)
+        if callable(get_feature):
+            try:
+                name = get_feature(mid, "name") or ""
+            except Exception:
+                name = ""
+        meta = {
+            "id": mid,
+            "type": types[0] if types else "",
+            "node_type": types[0] if types else "",
+            "types": types,
+            "name": name,
+        }
+        self._meta_cache[mid] = dict(meta)
+        return meta
+
     def search_and_filter(self, keyword: str, k: int = 3, min_score: float = 0.5):
         kw = (keyword or "").strip()
         output: List[Tuple[float, Dict[str, str]]] = []
@@ -70,8 +98,8 @@ class FreebaseRetriever:
         mid = self._norm_mid_or_none(kw)
         if mid:
             seen.add(mid)
-            types = self.gfunc.get_type(mid)
-            output.append((1.0, {"id": mid, "type": (types[0] if types else "")}))
+            meta = self._mid_meta(mid)
+            output.append((1.0, meta))
             return output[:k]
 
         if self.alias:
@@ -79,8 +107,8 @@ class FreebaseRetriever:
                 if mid_candidate in seen:
                     continue
                 seen.add(mid_candidate)
-                types = self.gfunc.get_type(mid_candidate)
-                output.append((1.0, {"id": mid_candidate, "type": (types[0] if types else "")}))
+                meta = self._mid_meta(mid_candidate)
+                output.append((1.0, meta))
                 if len(output) >= k:
                     return output
 
@@ -88,8 +116,8 @@ class FreebaseRetriever:
             if mid_candidate in seen:
                 continue
             seen.add(mid_candidate)
-            types = self.gfunc.get_type(mid_candidate)
-            output.append((1.0, {"id": mid_candidate, "type": (types[0] if types else "")}))
+            meta = self._mid_meta(mid_candidate)
+            output.append((1.0, meta))
             if len(output) >= k:
                 return output
 
@@ -97,8 +125,8 @@ class FreebaseRetriever:
             if mid_candidate in seen:
                 continue
             seen.add(mid_candidate)
-            types = self.gfunc.get_type(mid_candidate)
-            output.append((1.0, {"id": mid_candidate, "type": (types[0] if types else "")}))
+            meta = self._mid_meta(mid_candidate)
+            output.append((1.0, meta))
             if len(output) >= k:
                 break
 

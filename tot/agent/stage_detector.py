@@ -713,7 +713,19 @@ class StageDetectorSteps:
                 f"You are on step {next_idx}: Next **{kind}**"
                 f" | requires: {requires} | produces: {produces} | uid={uid}"
             )
-        return "\n".join(plan_lines + ["", now_line])
+        reminders: List[str] = [
+            'Action JSON reminder: output {"name":"...","args":{...}} as a single line.'
+        ]
+        if kind == "hop":
+            rel = (nxt.get("hop") or {}).get("rel", "")
+            reminders.append(
+                "Literal attributes (dates/numbers/strings) should be read with NodeFeature after the hop, not by hopping on the attribute itself."
+            )
+            if rel in {"sports.mascot.team", "sports.sports_team.team_mascot"}:
+                reminders.append(
+                    'Mascot ↔ Team pair: use sports.mascot.team with reverse=false when starting from the mascot, and sports.sports_team.team_mascot with reverse=false when starting from the team.'
+                )
+        return "\n".join(plan_lines + ["", now_line] + [""] + reminders)
 
     # ---------- 自用辅助 ----------
     def current_step(self) -> Optional[Dict[str, Any]]:

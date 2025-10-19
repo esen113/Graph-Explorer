@@ -398,7 +398,19 @@ class FBGraphFuncs:
     def list_relations_with_counts(self, node_id: str) -> Dict[str, int]:
         info = self._get_node_data(node_id) or {}
         nbrs = info.get("neighbors", {})
-        return {r: len(v or []) for r, v in nbrs.items()}
+
+        def _count(val):
+            if val is None:
+                return 0
+            if isinstance(val, (list, tuple, set)):
+                return len(val)
+            if isinstance(val, dict):
+                return len(val)
+            if isinstance(val, int):
+                return val
+            return 0
+
+        return {r: _count(v) for r, v in (nbrs.items() if isinstance(nbrs, dict) else [])}
 
     def list_features(self, node_id: str) -> List[str]:
         info = self._get_node_data(node_id) or {}
