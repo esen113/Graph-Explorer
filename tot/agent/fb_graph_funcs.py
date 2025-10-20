@@ -374,10 +374,16 @@ class FBGraphFuncs:
                 neighbors.setdefault(rel, []).append(oid)
             else:
                 val = o_str
-                if val.endswith("@en"):
-                    val = val[:-3]
+                lang = None
+                if "@" in val:
+                    m = re.search(r"@([A-Za-z\-]+)$", val)
+                    if m:
+                        lang = m.group(1)
+                        val = val[: -(len(lang) + 1)]
                 val = re.sub(r"(-|\+)\d\d:\d\d$", "", val)
                 features[rel] = val
+                if lang:
+                    features[f"{rel}_lang"] = lang
 
         if "type.object.name" in features and "name" not in features:
             features["name"] = features["type.object.name"]
@@ -685,6 +691,9 @@ class FBGraphFuncs:
     def intersect(self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]):
         return self.set_intersect(a, b)
 
+    def diff(self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]):
+        return self.set_diff(a, b)
+
     def set_union(
         self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]
     ) -> Union[Set[str], List[Dict[str, Any]]]:
@@ -718,6 +727,24 @@ class FBGraphFuncs:
                     kept.append(rec)
             return kept
         return set(set(map(str, a)) & set(map(str, b)))
+
+    def set_diff(
+        self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]
+    ) -> Union[Set[str], List[Dict[str, Any]]]:
+        if isinstance(a, list) and a and isinstance(a[0], dict):
+            remove: Set[str] = set()
+            if isinstance(b, list):
+                for rec in b:
+                    key = str(rec.get("to") or rec.get("mid") or rec.get("src") or "")
+                    if key:
+                        remove.add(key)
+            kept: List[Dict[str, Any]] = []
+            for rec in a:
+                key = str(rec.get("to") or rec.get("mid") or rec.get("src") or "")
+                if key and key not in remove:
+                    kept.append(rec)
+            return kept
+        return set(set(map(str, a)) - set(map(str, b)))
 
     # 7) Node Feature（与最小原语同名）
     def node_feature(self, items: Union[Iterable[str], List[Dict[str, Any]]], attr: str, scope: str = "to") -> List[str]:
@@ -796,6 +823,15 @@ class FBGraphFuncs:
             if v is not None:
                 out.append(v)
         return out
+
+
+    # 暴露首字母大写的别名，便于 GraphAgent 动态分发
+    Filter = filter_value
+    OrderBy = order_by
+    TopK = topk
+    Union = union
+    Intersect = intersect
+    Diff = diff
 
 
 __all__ = ["FBGraphFuncs"]

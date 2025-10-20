@@ -759,7 +759,7 @@ class GraphAgent:
             )
             meta_patch["members"] = members
             meta_patch["requires"] = [str(from_set)]
-        elif fn in {"Union", "Intersect"}:
+        elif fn in {"Union", "Intersect", "Diff"}:
             sets = args_local.get("sets") or args_local.get("requires") or []
             if not isinstance(sets, (list, tuple)) or len(sets) < 2:
                 st["last_err_code"] = "invalid_args"
@@ -769,7 +769,8 @@ class GraphAgent:
                 next_members = self._members_of_set(sets_meta, str(name))
                 accum = handler(accum, next_members)
             members = self._normalize_members(accum)
-            if not members:
+            allow_empty = fn == "Diff"
+            if not members and not allow_empty:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])
             actual.update({"sets": [str(s) for s in sets], "members": members})
@@ -888,7 +889,7 @@ class GraphAgent:
                     "System: PLAN COMPLETE — output exactly ONE Finish JSON now.\n"
                     "No other actions. No 'Thought:' line. No extra text."
                 )
-            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Finish"
+            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
             return (
                 "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.\n"
                 "[CONTRACT–ACTION]\n"
@@ -963,7 +964,7 @@ class GraphAgent:
             return base + "\n\nThought: "
 
         if phase == "reflection_action":
-            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Finish"
+            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
             base = (
                 "System: Output exactly ONE corrected Action JSON on a single line.\n"
                 "[CONTRACT–REFLECTION–ACTION]\n"
@@ -1181,11 +1182,14 @@ class GraphAgent:
         elif fn == "TopK":
             a["from_set"] = str(a.get("from_set", "")).strip()
             a["k"] = int(a.get("k", 1))
-        elif fn in {"Union", "Intersect"}:
+        elif fn in {"Union", "Intersect", "Diff"}:
             sets = a.get("sets", []) or a.get("requires", [])
             if not isinstance(sets, (list, tuple)):
                 sets = [sets]
-            a["sets"] = sorted(str(x) for x in sets)
+            if fn == "Diff":
+                a["sets"] = [str(x) for x in sets]
+            else:
+                a["sets"] = sorted(str(x) for x in sets)
             a.pop("requires", None)
         return f"{fn}:{json.dumps(a, sort_keys=True, ensure_ascii=False)}"
 
@@ -2432,12 +2436,13 @@ class GraphAgent:
                 '{"name":"TopK","args":{"from_set":"<set>","k":1}}',
                 '{"name":"Union","args":{"sets":["<set-a>","<set-b>"]}}',
                 '{"name":"Intersect","args":{"sets":["<set-a>","<set-b>"]}}',
+                '{"name":"Diff","args":{"sets":["<set-a>","<set-b>"]}}',
                 '{"name":"Finish","args":{"final answer":"<your final answer>"}}',
                 "",
                 "Rules:",
                 "- Output exactly one JSON object on a single line (no code fences, no extra prose).",
                 '- Use double quotes only; "args" must be an object.',
-                "- Allowed names: RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Finish.",
+                "- Allowed names: RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish.",
                 "- Make the smallest change needed; do not repeat a previous action signature.",
             ]
             return "\n".join(lines)
@@ -2463,7 +2468,7 @@ class GraphAgent:
             f"1) Reflection (\u2264 {self.REASON_MAX} tokens): summarize what you did + why the last action failed + what to do next. No JSON here.\n"
             f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} tokens), minified, single line, no code fences. Use exactly one of:\n"
             "   [What you CAN do next]\n"
-            "   • Allowed actions: Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | {retr_clause} | Finish\n"
+            "   • Allowed actions: Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | {retr_clause} | Finish\n"
             "   • Hop: k=1; prefer relations with count>0.\n"
             "   • NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
             "   • Do NOT repeat any past action signature.\n"
