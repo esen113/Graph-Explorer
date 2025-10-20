@@ -511,6 +511,9 @@ class StageDetectorSteps:
             if kd == "intersect":
                 sets = stp.get("intersect", {}).get("sets", [])
                 return f"[{uid}] intersect({', '.join(map(str, sets))}) ⇒ {stp.get('produces','')}"
+            if kd == "diff":
+                sets = stp.get("diff", {}).get("sets", [])
+                return f"[{uid}] diff({', '.join(map(str, sets))}) ⇒ {stp.get('produces','')}"
             if kd == "node_feature":
                 nf = stp.get("node_feature", {}) or {}
                 nid = nf.get("id") or "?"
@@ -599,6 +602,11 @@ class StageDetectorSteps:
             sets = st.get("intersect", {}).get("sets") or st.get("requires") or []
             out = (
                 f"{i}. Intersect({self._fmt_sources_for_step(st, sets)}) → {self._fmt_produces(st)}"
+            )
+        elif k == "diff":
+            sets = st.get("diff", {}).get("sets") or st.get("requires") or []
+            out = (
+                f"{i}. Diff({self._fmt_sources_for_step(st, sets)}) → {self._fmt_produces(st)}"
             )
         elif k == "node_feature":
             nf = st.get("node_feature", {}) or {}
@@ -700,6 +708,12 @@ class StageDetectorSteps:
             sets = nxt.get("union", {}).get("sets") or requires
             now_line = (
                 f"You are on step {next_idx}: Next **Union**"
+                f" | sets: {self._fmt_sources_for_step(nxt, sets)} | produces: {produces} | uid={uid}"
+            )
+        elif kind == "diff":
+            sets = nxt.get("diff", {}).get("sets") or requires
+            now_line = (
+                f"You are on step {next_idx}: Next **Diff**"
                 f" | sets: {self._fmt_sources_for_step(nxt, sets)} | produces: {produces} | uid={uid}"
             )
         elif kind == "intersect":
@@ -908,14 +922,23 @@ def _value_from_meta(meta: Dict[str, Any]) -> Any:
 def _recompute_set_operation(kind: str, requires: List[str], sets_meta: Dict[str, Any]) -> Optional[List[Any]]:
     if not kind or not requires:
         return None
+    def _as_id_set(members: Any) -> Optional[Set[Any]]:
+        if members is None:
+            return set()
+        if not isinstance(members, list):
+            return None
+        if any(isinstance(x, dict) for x in members):
+            return None
+        return set(members)
+
     pools: List[Set[Any]] = []
     for name in requires:
         src_meta = (sets_meta or {}).get(name) or {}
         members = _members_from_meta(src_meta)
-        if not members:
-            pools.append(set())
-        else:
-            pools.append(set(members))
+        normalized = _as_id_set(members)
+        if normalized is None:
+            return None
+        pools.append(normalized)
     if not pools:
         return None
     kind_norm = str(kind).lower()
@@ -925,6 +948,10 @@ def _recompute_set_operation(kind: str, requires: List[str], sets_meta: Dict[str
         res = set(pools[0])
         for pool in pools[1:]:
             res &= set(pool)
+    elif kind_norm in {"diff", "difference"}:
+        res = set(pools[0])
+        for pool in pools[1:]:
+            res -= set(pool)
     else:
         return None
     return sorted(res)
@@ -1002,11 +1029,11 @@ def _evaluate_meta(
         if bind_key and not _bind_from_aligned(bind_key, ids, sets_meta):
             return _fail("bind_from_mismatch")
 
-    elif kind in {"union", "intersect"}:
+    elif kind in {"union", "intersect", "diff"}:
         requires = list(step.get(kind, {}).get("sets") or step.get("requires", []) or [])
         if requires and not all(r in sets_meta for r in requires):
             return _fail("requires_missing")
-        if not members_list:
+        if not members_list and kind != "diff":
             return _fail("empty_members")
         recomputed = _recompute_set_operation(kind, requires, sets_meta)
         if recomputed is not None and sorted(members_list) != recomputed:

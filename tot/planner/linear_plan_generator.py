@@ -48,8 +48,19 @@ TRIPLE_RE = re.compile(
 )
 
 ORDER_RE = re.compile(
-    r"ORDER\s+BY\s+(?P<dir>DESC|ASC)?\s*\(?\s*(?:xsd:(?:dateTime|datetime|float)\()?(?P<var>\?[A-Za-z0-9_]+)\)?\s*\)?",
+    r"ORDER\s+BY\s+(?P<dir>DESC|ASC)?\s*\(?\s*(?:xsd:[A-Za-z_]+\()?(?P<var>\?[A-Za-z0-9_]+)\)?\s*\)?",
     re.I
+)
+ORDER_LIST_RE = re.compile(r"ORDER\s+BY\s+(?P<body>.+)$", re.I | re.S)
+ORDER_KEY_RE = re.compile(
+    r"""
+    (?:
+      (DESC|ASC)\s*\(\s*(?:xsd:[A-Za-z_]+\()?(\?[A-Za-z0-9_]+)\s*\)?
+      |
+      (\?[A-Za-z0-9_]+)
+    )
+    """,
+    re.I | re.X
 )
 LIMIT_RE = re.compile(r"LIMIT\s+(?P<n>\d+)", re.I)
 
@@ -67,11 +78,79 @@ NUM_CMP_RE = re.compile(
     r"FILTER\s*\(\s*(?P<v>\?[A-Za-z0-9_]+)\s*(?P<op><=|>=|<|>|=)\s*\"(?P<lit>.*?)\"\^\^xsd:(?P<dtype>[A-Za-z:]+)\s*\)",
     re.I
 )
+VAR_EQ_RE = re.compile(r"FILTER\s*\(\s*(\?[A-Za-z0-9_]+)\s*=\s*(\?[A-Za-z0-9_]+)\s*\)", re.I)
+VAR_NEQ_RE = re.compile(r"FILTER\s*\(\s*(\?[A-Za-z0-9_]+)\s*!=\s*(\?[A-Za-z0-9_]+)\s*\)", re.I)
+EXISTS_RE = re.compile(r"FILTER\s*\(\s*EXISTS\s*\{", re.I)
+NOT_EXISTS_RE = re.compile(r"FILTER\s*\(\s*NOT\s+EXISTS\s*\{", re.I)
+
+
+def _split_union_groups(body: str) -> Optional[List[Tuple[str, int, int]]]:
+    groups: List[Tuple[str, int, int]] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        c = body[i]
+        if c == "{":
+            depth += 1
+            i += 1
+            continue
+        if c == "}":
+            depth = max(depth - 1, 0)
+            i += 1
+            continue
+        if depth == 0 and body[i:].upper().startswith("UNION"):
+            segment = body[start:i]
+            segment_stripped = segment.strip()
+            if segment_stripped:
+                offset = segment.find(segment_stripped)
+                seg_start = start + (offset if offset >= 0 else 0)
+                seg_end = seg_start + len(segment_stripped)
+                groups.append((segment_stripped, seg_start, seg_end))
+            i += len("UNION")
+            while i < n and body[i].isspace():
+                i += 1
+            start = i
+            continue
+        i += 1
+    tail = body[start:]
+    tail_stripped = tail.strip()
+    if tail_stripped:
+        offset = tail.find(tail_stripped)
+        seg_start = start + (offset if offset >= 0 else 0)
+        seg_end = seg_start + len(tail_stripped)
+        groups.append((tail_stripped, seg_start, seg_end))
+    if len(groups) > 1:
+        return groups
+    return None
+
+
+def _strip_braces(block: str) -> str:
+    s = block.strip()
+    if s.startswith("{") and s.endswith("}"):
+        return s[1:-1].strip()
+    return s
+
+
+def parse_order_keys(sparql: str) -> List[Tuple[str, str]]:
+    m = ORDER_LIST_RE.search(sparql)
+    if not m:
+        return []
+    body = m.group("body")
+    pairs: List[Tuple[str, str]] = []
+    for km in ORDER_KEY_RE.finditer(body):
+        dir_ = (km.group(1) or "ASC").upper()
+        var = km.group(2) or km.group(3)
+        if var:
+            pairs.append((var, dir_))
+    return pairs
 
 def extract_where_block(sparql: str) -> str:
-    i = sparql.find("WHERE")
-    if i < 0: return ""
-    j = sparql.find("{", i)
+    m = re.search(r"\bWHERE\b", sparql, re.I)
+    if not m:
+        return ""
+    j = sparql.find("{", m.end())
     if j < 0: return ""
     depth = 0
     out = []
@@ -89,10 +168,56 @@ def extract_where_block(sparql: str) -> str:
             out.append(c)
     return "".join(out)
 
+
+def replace_where_body(sparql: str, new_body: str) -> str:
+    m = re.search(r"\bWHERE\b", sparql, re.I)
+    if not m:
+        return sparql
+    start = sparql.find("{", m.end())
+    if start < 0:
+        return sparql
+    depth = 0
+    end = None
+    for k in range(start, len(sparql)):
+        if sparql[k] == "{":
+            depth += 1
+        elif sparql[k] == "}":
+            depth -= 1
+            if depth == 0:
+                end = k
+                break
+    if end is None:
+        return sparql
+    prefix = sparql[: start + 1]
+    suffix = sparql[end:]
+    body = "\n" + new_body.strip() + "\n"
+    return prefix + body + suffix
+
+
+def extract_filter_block(filter_expr: str) -> str:
+    start = filter_expr.find("{")
+    if start < 0:
+        return ""
+    depth = 1
+    i = start + 1
+    while i < len(filter_expr) and depth > 0:
+        if filter_expr[i] == "{":
+            depth += 1
+        elif filter_expr[i] == "}":
+            depth -= 1
+        i += 1
+    end = i - 1
+    if end <= start:
+        return ""
+    return filter_expr[start + 1:end].strip()
+
 def parse_sparql(sparql: str) -> Dict[str, Any]:
     body = extract_where_block(sparql)
     order_m = ORDER_RE.search(sparql)
     limit_m = LIMIT_RE.search(sparql)
+    order_keys = parse_order_keys(sparql)
+    union_groups_info = _split_union_groups(body)
+    union_ranges = [(start, end) for _, start, end in union_groups_info] if union_groups_info else []
 
     triples_top: List[Tuple[str,str,str]] = []
     triples_nested: List[Tuple[str,str,str]] = []
@@ -118,6 +243,8 @@ def parse_sparql(sparql: str) -> Dict[str, Any]:
     for tm in TRIPLE_RE.finditer(body):
         s, p, o = tm.group("s", "p", "o")
         span = tm.span()
+        if union_ranges and any(a <= span[0] and span[1] <= b for a, b in union_ranges):
+            continue
         in_nested = any(a <= span[0] and span[1] <= b for (a,b) in nested_ranges)
         if in_nested:
             triples_nested.append((s, unprefix(p), o))
@@ -125,6 +252,9 @@ def parse_sparql(sparql: str) -> Dict[str, Any]:
             triples_top.append((s, unprefix(p), o))
 
     for fl in re.finditer(r"FILTER\s*\(.*?\)", body, re.S | re.I):
+        span = fl.span()
+        if union_ranges and any(a <= span[0] and span[1] <= b for a, b in union_ranges):
+            continue
         filters.append(fl.group(0))
 
     order = None
@@ -137,7 +267,9 @@ def parse_sparql(sparql: str) -> Dict[str, Any]:
         "triples_nested": triples_nested,
         "filters": filters,
         "order": order,
-        "limit": limit
+        "order_keys": order_keys,
+        "limit": limit,
+        "union_groups": [_strip_braces(g) for g, _, _ in union_groups_info] if union_groups_info else None
     }
 
 # ============================== 计划构建（最小原语） ==============================
@@ -149,7 +281,8 @@ class PlanBuilder:
     """
     def __init__(self, item: Dict[str, Any]):
         self.item = item
-        self.ast = parse_sparql(item.get("sparql",""))
+        self.original_sparql = item.get("sparql", "")
+        self.ast = parse_sparql(self.original_sparql)
         self.text_steps: List[str] = []
         self.struct_steps: List[Dict[str, Any]] = []
         self.var_alias: Dict[str, str] = {}    # ?x -> S#
@@ -177,6 +310,13 @@ class PlanBuilder:
                     o_name not in self.subject_vars and o_name not in self.non_literal_vars
                 ):
                     self.literal_object_vars.add(o_name)
+        self.deferred_hops: Dict[str, Tuple[str, str, bool]] = {}
+        self.order_keys: List[Tuple[str, str]] = list(self.ast.get("order_keys") or [])
+        self.order_owner_var: Optional[str] = None
+        for ok_var, _ in self.order_keys:
+            if ok_var in self.prop_of_var:
+                self.order_owner_var = self.prop_of_var[ok_var][0]
+                break
 
     # ---------- helpers ----------
     @staticmethod
@@ -204,8 +344,14 @@ class PlanBuilder:
                 return f"{args['k']}"
             if op == "RETRIEVE":
                 return f"\"{args['mid']}\""
-            if op in ("UNION","INTERSECT"):
-                return f"{args['a']}, {args['b']}"
+            if op in ("UNION", "INTERSECT"):
+                sets = args.get("sets") or [args.get("a"), args.get("b")]
+                sets = [s for s in sets if s]
+                return ", ".join(sets)
+            if op == "DIFF":
+                sets = args.get("sets") or [args.get("a"), args.get("b")]
+                sets = [s for s in sets if s]
+                return ", ".join(sets)
             if op == "NODE_FEATURE":
                 return f"\"{args['attr']}\", scope={args['scope']}"
             if op == "FILTER":
@@ -252,26 +398,128 @@ class PlanBuilder:
         self._emit("FILTER", {"attr": attr, "op": op, "value": lit}, out, [on_alias])
         return out
 
+    def _emit_order(self, on_alias: str, attr: str, dir_: str) -> str:
+        out = self._new_set()
+        self._emit("ORDER_BY", {"attr": attr, "dir": dir_.upper()}, out, [on_alias])
+        return out
+
+    def _emit_topk_only(self, on_alias: str, top_k: int) -> str:
+        out = self._new_set()
+        self._emit("TOPK", {"k": int(top_k)}, out, [on_alias])
+        return out
+
     def _emit_filter_overlap(self, on_alias: str, from_prop: str, to_prop: str, w_from: str, w_to: str) -> str:
         out = self._new_set()
         self._emit("FILTER", {"attr":"overlap", "op":"", "value": (from_prop, to_prop, w_from, w_to)}, out, [on_alias])
         return out
-
-    def _emit_order_topk(self, on_alias: str, attr: str, dir_: str, top_k: int) -> str:
-        s1 = self._new_set()
-        self._emit("ORDER_BY", {"attr": attr, "dir": dir_.upper()}, s1, [on_alias])
-        s2 = self._new_set()
-        self._emit("TOPK", {"k": int(top_k)}, s2, [s1])
-        return s2
 
     def _emit_union(self, a_alias: str, b_alias: str) -> str:
         out = self._new_set()
         self._emit("UNION", {"a": a_alias, "b": b_alias}, out, [a_alias, b_alias])
         return out
 
+    def _emit_union_sets(self, set_aliases: List[str]) -> str:
+        sets = [s for s in set_aliases if s]
+        if not sets:
+            return self._new_set()
+        if len(sets) == 1:
+            return sets[0]
+        out = self._new_set()
+        self._emit("UNION", {"sets": sets}, out, sets)
+        return out
+
+    def _emit_intersect_sets(self, set_aliases: List[str]) -> Optional[str]:
+        sets = [s for s in set_aliases if s]
+        if not sets:
+            return None
+        if len(sets) == 1:
+            return sets[0]
+        out = self._new_set()
+        self._emit("INTERSECT", {"sets": sets}, out, sets)
+        return out
+
+    def _emit_diff_sets(self, set_aliases: List[str]) -> Optional[str]:
+        sets = [s for s in set_aliases if s]
+        if not sets:
+            return None
+        if len(sets) == 1:
+            return sets[0]
+        out = self._new_set()
+        self._emit("DIFF", {"sets": sets}, out, sets)
+        return out
+
     def _emit_node_feature(self, on_alias: str, attr: str, scope: str = "to"):
         self._emit("NODE_FEATURE", {"attr": attr, "scope": scope}, "Ans", [on_alias])
         self._emit("FINISH", {}, None, ["Ans"])
+
+    def _should_defer_hop(self, subj: str, obj: str) -> bool:
+        if not self.order_owner_var or self.ast.get("limit") is None:
+            return False
+        subj_name = self._var_name(subj)
+        if subj_name != self._var_name(self.order_owner_var):
+            return False
+        obj_name = self._var_name(obj)
+        if obj_name in self.literal_object_vars:
+            return False
+        return True
+
+    def _resolve_deferred_hops(self, cur_alias_by_var: Dict[str, str]):
+        if not self.deferred_hops:
+            return
+        progressed = True
+        while progressed and self.deferred_hops:
+            progressed = False
+            for var, (subj, pred, rev) in list(self.deferred_hops.items()):
+                subj_alias = cur_alias_by_var.get(subj) or self.var_alias.get(subj)
+                if not subj_alias:
+                    continue
+                out = self._emit_hop(subj_alias, pred, rev, var)
+                cur_alias_by_var[var] = out
+                self.var_alias[var] = out
+                del self.deferred_hops[var]
+                progressed = True
+
+    def _make_subquery_sparql(self, body: str) -> str:
+        return replace_where_body(self.original_sparql, body)
+
+    def _remap_aliases_in_value(self, val: Any, alias_map: Dict[str, str]):
+        if isinstance(val, str):
+            return alias_map.get(val, val)
+        if isinstance(val, list):
+            return [self._remap_aliases_in_value(v, alias_map) for v in val]
+        if isinstance(val, dict):
+            return {k: self._remap_aliases_in_value(v, alias_map) for k, v in val.items()}
+        return val
+
+    def _replay_subplan(self, sub_steps: List[Dict[str, Any]]) -> Tuple[Dict[str, str], Optional[str]]:
+        alias_map: Dict[str, str] = {}
+        last_alias: Optional[str] = None
+        for st in sub_steps:
+            op = st.get("op")
+            if op in ("FINISH", "NODE_FEATURE"):
+                continue
+            produces = st.get("produces")
+            new_alias = None
+            if produces and produces not in ("Ans", None):
+                new_alias = self._new_set()
+                alias_map[produces] = new_alias
+            args = dict(st.get("args") or {})
+            args = {k: self._remap_aliases_in_value(v, alias_map) for k, v in args.items()}
+            requires = [alias_map.get(r, r) for r in st.get("requires", [])]
+            self._emit(op, args, new_alias, requires)
+            if new_alias:
+                last_alias = new_alias
+        if last_alias:
+            return alias_map, last_alias
+        # 若未直接生产集合，尝试从 NODE_FEATURE 的输入找
+        for st in reversed(sub_steps):
+            if st.get("op") == "NODE_FEATURE":
+                reqs = st.get("requires") or []
+                for r in reversed(reqs):
+                    mapped = alias_map.get(r)
+                    if mapped:
+                        return alias_map, mapped
+        return alias_map, None
 
     # ---------- 主流程 ----------
     def build(self) -> Tuple[str, List[Dict[str, Any]]]:
@@ -322,6 +570,9 @@ class PlanBuilder:
                     sa = cur_alias_by_var.get(s) or self.var_alias.get(s)
                     oa = cur_alias_by_var.get(o) or self.var_alias.get(o)
                     if sa and not oa:
+                        if self._should_defer_hop(s, o):
+                            self.deferred_hops[o] = (s, p, False)
+                            used_triples.add(idx); progressed = True; continue
                         out = self._emit_hop(sa, p, False, o)
                         cur_alias_by_var[o] = out
                         used_triples.add(idx); progressed = True; continue
@@ -337,20 +588,106 @@ class PlanBuilder:
                         cur_alias_by_var[s] = out
                         used_triples.add(idx); progressed = True
 
-        # 3) ORDER/LIMIT → ORDER_BY + TOPK
-        if self.ast["order"] and self.ast["limit"] == 1:
-            order_var = self.ast["order"]["var"]
-            direction = self.ast["order"]["dir"]
-            if order_var in self.prop_of_var:
-                subj_var, prop = self.prop_of_var[order_var]
-                subj_alias = cur_alias_by_var.get(subj_var) or self.var_alias.get(subj_var)
-                if subj_alias:
-                    out_alias = self._emit_order_topk(subj_alias, prop, direction, 1)
-                    cur_alias_by_var[subj_var] = out_alias
-                    if prop.startswith("time.event."):
-                        self.project_override = ("prop", out_alias, prop)
+        # 3) ORDER/LIMIT → ORDER_BY + TOPK（支持多键）
+        limit = self.ast.get("limit")
+        limit_applied = False
+        resolved_order: List[Tuple[str, str, str]] = []  # [(owner, prop, dir)]
+        for var, dir_ in self.order_keys:
+            if var in self.prop_of_var:
+                owner, prop = self.prop_of_var[var]
+                resolved_order.append((owner, prop, dir_))
+        if resolved_order:
+            owner_var = resolved_order[0][0]
+            owner_alias = cur_alias_by_var.get(owner_var) or self.var_alias.get(owner_var)
+            if owner_alias:
+                base_alias = owner_alias
+                for _, prop, dir_ in reversed(resolved_order):
+                    base_alias = self._emit_order(base_alias, prop, dir_)
+                if limit:
+                    base_alias = self._emit_topk_only(base_alias, limit)
+                    limit_applied = True
+                cur_alias_by_var[owner_var] = base_alias
+                self.var_alias[owner_var] = base_alias
+                first_prop = resolved_order[0][1]
+                if isinstance(first_prop, str) and first_prop.startswith("time.event."):
+                    self.project_override = ("prop", base_alias, first_prop)
 
-        # 4) 字面量比较
+        # 排序后处理延迟 HOP
+        self._resolve_deferred_hops(cur_alias_by_var)
+
+        # 4) 变量-变量比较（= / ≠）
+        for fl in filters:
+            m = VAR_EQ_RE.search(fl)
+            if not m:
+                continue
+            v1, v2 = m.group(1), m.group(2)
+            a = cur_alias_by_var.get(v1) or self.var_alias.get(v1)
+            b = cur_alias_by_var.get(v2) or self.var_alias.get(v2)
+            if a and b:
+                out = self._emit_intersect_sets([a, b])
+                if out:
+                    cur_alias_by_var[v1] = out
+                    cur_alias_by_var[v2] = out
+                    self.var_alias[v1] = out
+                    self.var_alias[v2] = out
+        for fl in filters:
+            m = VAR_NEQ_RE.search(fl)
+            if not m:
+                continue
+            v1, v2 = m.group(1), m.group(2)
+            a = cur_alias_by_var.get(v1) or self.var_alias.get(v1)
+            b = cur_alias_by_var.get(v2) or self.var_alias.get(v2)
+            if a and b:
+                out = self._emit_diff_sets([a, b])
+                if out:
+                    cur_alias_by_var[v1] = out
+                    self.var_alias[v1] = out
+
+        # EXISTS / NOT EXISTS
+        for fl in filters:
+            block = ""
+            is_not_exists = False
+            if EXISTS_RE.search(fl):
+                block = extract_filter_block(fl)
+            elif NOT_EXISTS_RE.search(fl):
+                block = extract_filter_block(fl)
+                is_not_exists = True
+            if not block:
+                continue
+            sub_query = self._make_subquery_sparql(block)
+            sub_builder = PlanBuilder({"sparql": sub_query, "question": self.item.get("question", "")})
+            _, sub_struct = sub_builder.build()
+            alias_map, branch_alias = self._replay_subplan(sub_struct)
+            if not alias_map and not branch_alias:
+                continue
+            join_candidates: List[Tuple[str, str, str]] = []
+            for var, alias in sub_builder.var_alias.items():
+                mapped = alias_map.get(alias)
+                if not mapped:
+                    continue
+                host_alias = cur_alias_by_var.get(var) or self.var_alias.get(var)
+                if host_alias:
+                    join_candidates.append((var, host_alias, mapped))
+            if not join_candidates and branch_alias:
+                # fallback：若子 plan 仅产出 branch_alias，则尝试与 SELECT 变量对齐
+                sel = re.search(r"SELECT\s+DISTINCT\s+(?P<v>\?[A-Za-z0-9_]+)", sub_query, re.I)
+                if sel:
+                    var = sel.group("v")
+                    host_alias = cur_alias_by_var.get(var) or self.var_alias.get(var)
+                    if host_alias and branch_alias:
+                        join_candidates.append((var, host_alias, branch_alias))
+            if not join_candidates:
+                continue
+            target_var, host_alias, mapped_alias = join_candidates[0]
+            if is_not_exists:
+                result_alias = self._emit_diff_sets([host_alias, mapped_alias])
+            else:
+                result_alias = self._emit_intersect_sets([host_alias, mapped_alias])
+            if result_alias:
+                cur_alias_by_var[target_var] = result_alias
+                self.var_alias[target_var] = result_alias
+
+        # 5) 字面量比较
         for fl in filters:
             m = STR_EQ_RE.search(fl)
             if m and m.group("v") in self.prop_of_var:
@@ -368,7 +705,7 @@ class PlanBuilder:
                     out = self._emit_filter_literal(sa, prop, m.group("op"), m.group("lit"))
                     cur_alias_by_var[subj] = out
 
-        # 5) 时间窗重叠
+        # 6) 时间窗重叠
         from_prop = to_prop = from_owner = to_owner = None
         for s,p,o in self.ast["triples_nested"]:
             if is_var(s) and is_var(o):
@@ -386,13 +723,42 @@ class PlanBuilder:
                 out = self._emit_filter_overlap(owner_alias, from_prop, to_prop, w_from, w_to)
                 cur_alias_by_var[from_owner] = out
 
-        # 6) UNION/INTERSECT（如需：可在此添加专项启发式）
-        # （CWQ 常见贸易伙伴 UNION，略）
+        union_result_alias: Optional[str] = None
+        union_groups = self.ast.get("union_groups") or []
+        if union_groups:
+            branch_aliases: List[str] = []
+            question = self.item.get("question", "")
+            for group in union_groups:
+                sub_query = self._make_subquery_sparql(group)
+                sub_builder = PlanBuilder({"sparql": sub_query, "question": question})
+                _, sub_struct = sub_builder.build()
+                alias_map, branch_alias = self._replay_subplan(sub_struct)
+                if alias_map:
+                    for var, alias in sub_builder.var_alias.items():
+                        mapped = alias_map.get(alias)
+                        if mapped:
+                            self.var_alias[var] = mapped
+                            cur_alias_by_var[var] = mapped
+                if branch_alias:
+                    branch_aliases.append(branch_alias)
+            if branch_aliases:
+                union_result_alias = self._emit_union_sets(branch_aliases)
 
-        # 7) 末尾投影
+        # 8) 末尾投影
         sel_var = None
         msel = re.search(r"SELECT\s+DISTINCT\s+(?P<v>\?[A-Za-z0-9_]+)", self.item.get("sparql",""), re.I)
         if msel: sel_var = msel.group("v")
+
+        if union_result_alias and sel_var:
+            cur_alias_by_var[sel_var] = union_result_alias
+            self.var_alias[sel_var] = union_result_alias
+
+        if limit and not limit_applied and sel_var:
+            base_alias = cur_alias_by_var.get(sel_var) or self.var_alias.get(sel_var)
+            if base_alias:
+                base_alias = self._emit_topk_only(base_alias, limit)
+                cur_alias_by_var[sel_var] = base_alias
+                self.var_alias[sel_var] = base_alias
 
         if self.project_override and self.project_override[0] == "prop":
             base_alias, prop = self.project_override[1], self.project_override[2]
@@ -526,6 +892,16 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces_type": produces_type,
                 "requires": requires,
                 "intersect": {"sets": [s for s in sets if s]},
+            })
+        elif op == "DIFF":
+            sets = args.get("sets") or [args.get("a"), args.get("b")]
+            stage_steps.append({
+                "uid": uid,
+                "kind": "diff",
+                "produces": produces,
+                "produces_type": produces_type,
+                "requires": requires,
+                "diff": {"sets": [s for s in sets if s]},
             })
         elif op == "NODE_FEATURE":
             stage_steps.append({
