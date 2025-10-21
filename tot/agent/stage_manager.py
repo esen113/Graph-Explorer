@@ -524,4 +524,5 @@ class StageManager:
                 )
             branches.append(node)
 
+        # Fallback to the stage entry node when branch generation fails.
         return branches or [stage.ventry_node]
