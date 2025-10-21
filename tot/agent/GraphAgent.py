@@ -17,7 +17,7 @@ try:
     from tot.prompts.graph_prompts import GRAPH_DEFINITION, EXAMPLES as BASE_EXAMPLES
 except ImportError:
     GRAPH_DEFINITION = {}
-    EXAMPLES = {}
+    BASE_EXAMPLES = {}
 
 from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
 
