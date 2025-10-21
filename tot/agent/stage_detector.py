@@ -839,7 +839,23 @@ class StageDetectorSteps:
 
 
 # ---- helpers for strict alignment ----
-def _bind_from_aligned(expect_from: str, used_ids: List[str], sets_meta: Dict[str, Any]) -> bool:
+def _is_record_list(lst: Any) -> bool:
+    return isinstance(lst, list) and len(lst) > 0 and isinstance(lst[0], dict)
+
+
+def _sig(item: Any) -> str:
+    if isinstance(item, dict):
+        for key in ("to", "mid", "src", "id"):
+            val = item.get(key)
+            if val is not None:
+                return str(val)
+        return ""
+    if item is None:
+        return ""
+    return str(item)
+
+
+def _bind_from_aligned(expect_from: str, used_ids: List[Any], sets_meta: Dict[str, Any]) -> bool:
     if not expect_from:
         return True
     if expect_from.startswith("ret:"):
@@ -847,10 +863,16 @@ def _bind_from_aligned(expect_from: str, used_ids: List[str], sets_meta: Dict[st
         return bool(used_ids) and all(str(x) == target for x in (used_ids or []))
     meta = (sets_meta or {}).get(expect_from) or {}
     actual = meta.get("actual") or {}
-    members = set(actual.get("members") or meta.get("members") or [])
-    if not members:
+    raw = (actual.get("members") or meta.get("members") or [])
+    if not raw:
         return False
-    return bool(used_ids) and set(used_ids).issubset(members)
+    if _is_record_list(raw):
+        base = {sig for sig in (_sig(x) for x in raw) if sig}
+        used = {sig for sig in (_sig(u) for u in (used_ids or [])) if sig}
+        return bool(used) and used.issubset(base)
+    base = {str(x) for x in raw}
+    used = {str(u) for u in (used_ids or [])}
+    return bool(used) and used.issubset(base)
 
 
 def _type_chain_ok(type_chain: List[Any], src_ids: List[str], dst_ids: List[str], agent) -> bool:
@@ -1069,8 +1091,14 @@ def _evaluate_meta(
             return _fail("bind_from_mismatch")
         if from_key:
             base_meta = (sets_meta or {}).get(from_key) or {}
-            base_members = set(_members_from_meta(base_meta))
-            if base_members and any(m not in base_members for m in members_list):
+            base_raw = _members_from_meta(base_meta)
+            if base_raw and _is_record_list(base_raw):
+                base = {sig for sig in (_sig(x) for x in base_raw) if sig}
+                cur = {sig for sig in (_sig(x) for x in (members_list or [])) if sig}
+            else:
+                base = {str(x) for x in base_raw}
+                cur = {str(x) for x in (members_list or [])}
+            if base and cur and not cur.issubset(base):
                 return _fail("members_not_subset")
         if kind == "topk":
             k = spec.get("k")

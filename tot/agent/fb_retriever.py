@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 import os
+import re
 from typing import List, Tuple, Dict, Optional
 
 
@@ -47,12 +48,13 @@ class FreebaseRetriever:
         return mids
 
     def _query_by_name_regex(self, name: str) -> List[str]:
-        low = name.lower().replace('"', r'\"')
+        low = (name or "").lower()
+        pat = re.escape(low).replace('"', r'\"')
         query = (
             "PREFIX fb: <http://rdf.freebase.com/ns/>\n"
             "SELECT DISTINCT ?e WHERE { "
             "?e fb:type.object.name ?n . "
-            f'FILTER ( regex(lcase(str(?n)), "^{low}$") ) '
+            f'FILTER ( regex(lcase(str(?n)), "^{pat}$") ) '
             "} LIMIT 50"
         )
         rows = self.gfunc._sparql_rows(query)

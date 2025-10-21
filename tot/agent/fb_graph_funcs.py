@@ -190,6 +190,9 @@ def _get_from_record_or_node(
     - 节点：读取该节点 features[predicate]。
     """
     if isinstance(item, dict):
+        if predicate in ("edge", "pred"):
+            val = item.get(predicate)
+            return None if val is None else str(val)
         mf = (item.get("mid_features") or {})
         if predicate in mf:
             return mf.get(predicate)
@@ -679,6 +682,7 @@ class FBGraphFuncs:
                                 "mid": mid,
                                 "to": to,
                                 "pred": pred,
+                                "edge": rname,
                                 "mid_features": dict(mid_feats),
                                 "to_features": None,
                             }
