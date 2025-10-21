@@ -639,27 +639,76 @@ class GraphAgent:
         return [members]
 
     @staticmethod
-    def _first_members(members: List[Any], limit: int = 8) -> List[str]:
-        return [str(x) for x in members[:limit]]
+    def _record_signature(item: Any) -> Optional[str]:
+        if isinstance(item, dict):
+            for key in ("to", "mid", "src", "id"):
+                val = item.get(key)
+                if val is not None:
+                    return str(val)
+            return None
+        if item is None:
+            return None
+        return str(item)
 
     @staticmethod
-    def _normalize_members(result: Any) -> List[str]:
+    def _first_ids(members: List[Any], limit: int = 8) -> List[str]:
+        out: List[str] = []
+        for item in (members or [])[:limit]:
+            sig = GraphAgent._record_signature(item)
+            if sig:
+                out.append(sig)
+        return out
+
+    @staticmethod
+    def _format_preview_member(item: Any) -> str:
+        if isinstance(item, dict):
+            pieces: List[str] = []
+            src = item.get("src")
+            if src:
+                pieces.append(f"src={src}")
+            mid = item.get("mid")
+            if mid:
+                pieces.append(f"mid={mid}")
+            to_val = item.get("to")
+            if to_val:
+                label = None
+                feats = item.get("to_features")
+                if isinstance(feats, dict):
+                    for key in ("name", "fb:type.object.name"):
+                        cand = feats.get(key)
+                        if isinstance(cand, (list, tuple)) and cand:
+                            cand = cand[0]
+                        if isinstance(cand, dict) and "value" in cand:
+                            cand = cand.get("value")
+                        if isinstance(cand, str) and cand.strip():
+                            label = cand.strip()
+                            break
+                if label:
+                    pieces.append(f"to={to_val}({label})")
+                else:
+                    pieces.append(f"to={to_val}")
+            edge = item.get("edge") or item.get("pred")
+            if edge:
+                pieces.append(f"edge={edge}")
+            if pieces:
+                return " ".join(pieces)
+        return str(item)
+
+    @staticmethod
+    def _normalize_members(result: Any) -> List[Any]:
         if result is None:
             return []
         if isinstance(result, set):
             return [str(x) for x in sorted(result)]
-        if isinstance(result, (list, tuple)):
-            out: List[str] = []
-            for item in result:
-                if isinstance(item, dict):
-                    for key in ("to", "mid", "src", "id"):
-                        val = item.get(key)
-                        if val:
-                            out.append(str(val))
-                            break
-                else:
-                    out.append(str(item))
-            return out
+        if isinstance(result, list):
+            if any(isinstance(item, dict) for item in result):
+                return result
+            return [str(x) for x in result]
+        if isinstance(result, tuple):
+            seq = list(result)
+            if any(isinstance(item, dict) for item in seq):
+                return seq
+            return [str(x) for x in seq]
         return [str(result)]
 
     def _exec_dynamic(
@@ -674,38 +723,24 @@ class GraphAgent:
         if gfunc is None or not hasattr(gfunc, fn):
             return None
         handler = getattr(gfunc, fn)
-        try:
-            result = handler(**args_local)
-        except Exception as exc:  # pragma: no cover - runtime safety
-            st["last_err_code"] = "dynamic_exec_fail"
-            obs_text = f"ERROR: {fn} failed: {exc}"
-            return (obs_text, False, None, 0, False, [])
-
-        if not isinstance(result, dict):
-            st["last_err_code"] = "dynamic_invalid_result"
-            obs_text = f"ERROR: {fn} returned invalid result"
-            return (obs_text, False, None, 0, False, [])
-
-        members = result.get("members")
-        if isinstance(members, tuple):
-            members = list(members)
-        if members is None:
-            members = []
-        if not isinstance(members, list):
-            members = list(members) if members else []
-
-        value_present = isinstance(result, dict) and "value" in result
-        value = result.get("value") if isinstance(result, dict) else None
-
         sets_meta = st.setdefault("sets_meta", {})
         kind_lower = fn.lower()
         meta_patch: Dict[str, Any] = {"op": kind_lower}
         actual: Dict[str, Any] = {"kind": kind_lower}
 
+        members: List[Any] = []
+        value_present = False
+        value = None
+
         if fn == "Filter":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
-            filtered = handler(base_members, args_local.get("attr"), args_local.get("op"), args_local.get("value"))
+            filtered = handler(
+                base_members,
+                args_local.get("attr"),
+                args_local.get("op"),
+                args_local.get("value"),
+            )
             members = self._normalize_members(filtered)
             if not members:
                 st["last_err_code"] = "no_effect"
@@ -716,7 +751,7 @@ class GraphAgent:
                     "attr": args_local.get("attr"),
                     "op": args_local.get("op"),
                     "value": args_local.get("value"),
-                    "src_ids": self._first_members(base_members),
+                    "src_ids": self._first_ids(base_members),
                     "members": members,
                 }
             )
@@ -735,7 +770,7 @@ class GraphAgent:
                     "from_set": from_set,
                     "attr": args_local.get("attr"),
                     "dir": (args_local.get("dir") or "ASC").upper(),
-                    "src_ids": self._first_members(base_members),
+                    "src_ids": self._first_ids(base_members),
                     "members": members,
                 }
             )
@@ -753,7 +788,7 @@ class GraphAgent:
                 {
                     "from_set": from_set,
                     "k": int(args_local.get("k", 1)),
-                    "src_ids": self._first_members(base_members),
+                    "src_ids": self._first_ids(base_members),
                     "members": members,
                 }
             )
@@ -777,7 +812,23 @@ class GraphAgent:
             meta_patch["members"] = members
             meta_patch["requires"] = [str(s) for s in sets]
         else:
-            members = self._normalize_members(result)
+            try:
+                result = handler(**args_local)
+            except Exception as exc:  # pragma: no cover - runtime safety
+                st["last_err_code"] = "dynamic_exec_fail"
+                obs_text = f"ERROR: {fn} failed: {exc}"
+                return (obs_text, False, None, 0, False, [])
+
+            if not isinstance(result, dict):
+                st["last_err_code"] = "dynamic_invalid_result"
+                obs_text = f"ERROR: {fn} returned invalid result"
+                return (obs_text, False, None, 0, False, [])
+
+            members_raw = result.get("members")
+            members = self._normalize_members(members_raw)
+            value_present = "value" in result
+            value = result.get("value") if value_present else None
+
             if not members and not value_present:
                 st["last_err_code"] = "no_effect"
                 obs_text = f"ERROR: {fn} produced no_effect"
@@ -788,6 +839,11 @@ class GraphAgent:
             if value_present:
                 actual["value"] = value
                 meta_patch["value"] = value
+
+        if members and "members" not in actual:
+            actual["members"] = members
+        if value_present and "value" not in actual:
+            actual["value"] = value
 
         meta_patch["actual"] = actual
 
@@ -806,7 +862,7 @@ class GraphAgent:
                     return ("ERROR: strict_gate", False, None, 0, False, [])
 
         members_list = meta_patch.get("members") or []
-        preview_members = ", ".join(members_list[:8]) if members_list else ""
+        preview_members = ", ".join(self._format_preview_member(m) for m in members_list[:8]) if members_list else ""
         if members_list and len(members_list) > 8:
             preview_members += " …"
         obs_lines = [f"{fn} results:"]
