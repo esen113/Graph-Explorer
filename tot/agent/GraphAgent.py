@@ -252,6 +252,9 @@ class GraphAgent:
         # ---------- Stage ----------
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None
+        # 固定头部缓存（system + examples + graph_def + question）。
+        # 仅缓存到 PHASE_TAIL 占位符为止，真实合同由 _prompt() 注入。
+        self._fixed_head_cache: Dict[str, str] = {}
 
         self.REASON_MAX = getattr(args, "reason_max", 70)
         self.JSON_MAX = getattr(args, "json_max", 80)
@@ -1075,6 +1078,12 @@ class GraphAgent:
         else:
             self.stage_mgr = StageManager(self)
 
+        # 不同 phase 的固定头部缓存，需在新题开始时重置
+        try:
+            self._fixed_head_cache.clear()
+        except Exception:
+            self._fixed_head_cache = {}
+
     def _hard_reset(self):
         """
         Wipe ALL mutable runtime state created during one QA session.
@@ -1369,6 +1378,35 @@ class GraphAgent:
                 stage.executed_thoughts = set(self.executed_thoughts)
 
     # ---------------- Prompt构造 ----------------
+    def _build_fixed_head(self, phase: str) -> str:
+        """返回缓存的固定头部（system/examples/definition/question），末尾保留合同占位符。"""
+        cached = self._fixed_head_cache.get(phase)
+        if isinstance(cached, str) and cached:
+            return cached
+
+        sentinel = "<<__CTX__>>"
+        msgs = self.agent_prompt.format_prompt(
+            system_prompt=getattr(self, "system_prompt", "GraphAgent"),
+            examples=self.examples,
+            question=self.question,
+            graph_definition=self.graph_def,
+            scratchpad=sentinel,
+        ).to_messages()
+        joined = "\n\n".join(str(m.content) for m in msgs) if msgs else ""
+        head, _, _ = joined.partition(sentinel)
+
+        head = _prepend_question(head, self.question)
+
+        ph = getattr(self, "phase_tail_placeholder", "{{PHASE_TAIL}}")
+        if ph not in head:
+            if head:
+                suffix = "\n" if head.endswith("\n") else "\n\n"
+                head = head + suffix + ph
+            else:
+                head = ph
+        self._fixed_head_cache[phase] = head
+        return head
+
     def _render_prompt(
         self,
         backbone_log: str,
@@ -1376,18 +1414,12 @@ class GraphAgent:
         phase: str = "",
         st: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """组装: Q + (few-shot+graph定义+scratch)"""
-        scratch = backbone_log + delta_chain
-        # 证据摘要与 ban_edges 统计已不再用于 prompt；如需，可转入 debug 日志。
-        system_prompt = getattr(self, "system_prompt", "GraphAgent")
-        msgs = self.agent_prompt.format_prompt(
-            system_prompt=system_prompt,
-            examples=self.examples,
-            question=self.question,
-            graph_definition=self.graph_def,
-            scratchpad=scratch,
-        ).to_messages()
-        base_text = str(msgs[-1].content) if msgs else ""
+        """组装固定头部（占位符之前）+ 各类提示 + 动态链路。"""
+        phase = phase or ""
+        base_ctx = (backbone_log or "") + (delta_chain or "")
+        fixed_head = self._build_fixed_head(phase)
+        ph = getattr(self, "phase_tail_placeholder", "{{PHASE_TAIL}}")
+        head_prefix, _, _ = fixed_head.partition(ph)
 
         # ---------- Suggested-Path ----------
         if self.best_path_hint:
@@ -1408,9 +1440,9 @@ class GraphAgent:
         else:
             ent_block = ""
 
-        stage_block = ""
-        if self.detector and self.detector.enabled:
-            stage_block = self.detector.hint()
+        stage_block = (
+            self.detector.hint() if (self.detector and self.detector.enabled) else ""
+        )
 
         # --- 在 stage_block 之后插入可选分支 Hint ---
         hop_hint_block = ""
@@ -1423,13 +1455,14 @@ class GraphAgent:
         # --- \u6539\u52d8 2\uff1a\u8c03\u6574\u987a\u5e8f\u5e76\u79fb\u9664 ev_header ---
         # System \u884c\u7531 _prompt() \u8ffd\u52a0\uff1b\u6b64\u5904\u76f4\u63a5\u4ece Question \u5f00\u59cb
         body = (
-            hint_block  # Suggested-Path
-            + ent_block  # Entity-Mapping
-            + stage_block  # Stage detector hint
-            + hop_hint_block  # 分支提示
-            + base_text  # few-shot + graph_def + scratchpad (already included)
+            head_prefix
+            + hint_block
+            + ent_block
+            + stage_block
+            + hop_hint_block
+            + (base_ctx or "")
         )
-        return _prepend_question(body, self.question)
+        return body
 
     def _prompt(
         self, scratch: str, phase: str, st=None, *, append_sys_hint: bool = True
@@ -2646,6 +2679,11 @@ class GraphAgent:
     def run(self, question: str, answer: str):
         # —— 每次新样本必须把 score 归零，否则异常/跳题会把上一次分值带过来 —— #
         self.score = 0.0
+        # 新问题开始前，清空固定头部缓存以便重新渲染最新上下文
+        try:
+            self._fixed_head_cache.clear()
+        except Exception:
+            self._fixed_head_cache = {}
 
         print(
             f">>> [GraphAgent.run] start. question={question!r}, gt_answer={answer!r}"

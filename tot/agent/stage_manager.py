@@ -259,7 +259,15 @@ class StageManager:
         k = len(self.stack)
         if k == 0 and hasattr(self.agent, "llm") and hasattr(self.agent, "agent_prompt"):
             try:
-                base_head_prompt = self.agent._render_prompt("", "", phase="thought")
+                if hasattr(self.agent, "_build_fixed_head"):
+                    base_head_prompt = self.agent._build_fixed_head("thought")
+                    ph = getattr(self.agent, "phase_tail_placeholder", "{{PHASE_TAIL}}")
+                    if ph in base_head_prompt:
+                        base_head_prompt = base_head_prompt.replace(
+                            ph, self.agent._compose_phase_tail("thought")
+                        )
+                else:
+                    base_head_prompt = self.agent._render_prompt("", "", phase="thought")
                 base_tokens = len(self.agent.llm.enc.encode(base_head_prompt))
             except Exception:
                 base_head_prompt = ""
