@@ -29,11 +29,17 @@ from typing import Dict, List, Set, Optional, Union, Iterable, Tuple, Any
 from datetime import datetime
 
 import pyodbc
+try:
+    from requests import Timeout as _HTTPTimeout  # type: ignore
+except Exception:  # 可选依赖
+    _HTTPTimeout = Exception  # type: ignore
 
 try:
     import requests
+    _REQUESTS_CONN_ERROR = requests.ConnectionError
 except Exception:  # 可选依赖
     requests = None
+    _REQUESTS_CONN_ERROR = Exception
 
 NS = "http://rdf.freebase.com/ns/"
 PREFIX = "PREFIX fb: <http://rdf.freebase.com/ns/>\n"
@@ -194,13 +200,29 @@ def _get_from_record_or_node(
             item["to_features"] = tf
         if predicate in (tf or {}):
             return tf.get(predicate)
+        # 懒加载：目标字段不在缓存时按需取值
+        if "to" in item:
+            g._ensure_feature(str(item["to"]), predicate)
+            data = g._get_node_data(str(item["to"])) or {}
+            tf2 = (data.get("features") or {})
+            if predicate == "name" and "name" not in tf2:
+                g._ensure_feature(str(item["to"]), "name")
+                tf2 = (g._get_node_data(str(item["to"])) or {}).get("features", {}) or {}
+            return tf2.get(predicate)
         if "src" in item:
             df = g._get_node_data(str(item["src"])) or {}
+            if predicate not in (df.get("features") or {}):
+                g._ensure_feature(str(item["src"]), predicate)
+                df = g._get_node_data(str(item["src"])) or {}
             return (df.get("features") or {}).get(predicate)
         return None
     else:
         data = g._get_node_data(str(item)) or {}
-        return (data.get("features") or {}).get(predicate)
+        feats = (data.get("features") or {})
+        if predicate not in feats:
+            g._ensure_feature(str(item), predicate)
+            feats = (g._get_node_data(str(item)) or {}).get("features", {}) or {}
+        return feats.get(predicate)
 
 
 # ------------------ 主类 ------------------
@@ -220,12 +242,27 @@ class FBGraphFuncs:
         ontology_dir: str = "tot/ontology",
     ) -> None:
         # 1) 读环境或参数
+        # --- 新增：集中读取/挂载环境变量（一次性） ---
+        # ODBC/HTTP 超时与重试
+        self._odbc_timeout_s = int(os.getenv("FREEBASE_ODBC_TIMEOUT", "10"))
+        self._http_timeout = int(os.getenv("FREEBASE_HTTP_TIMEOUT", "12"))
+        # 语义：1 = 最多再试一次；0 = 不重试
+        self._http_max_retry = int(os.getenv("FREEBASE_HTTP_MAX_RETRY", "1"))
+        # 节点三元组上限（_get_node_data）
+        self._node_triple_limit = int(os.getenv("FB_MAX_TRIPLES_PER_NODE", "800"))
+        # hop 每跳 LIMIT
+        self._hop_limit = int(os.getenv("FB_HOP_PER_STEP_LIMIT", "500"))
+        # 角色边穿透总开关/最大展开上限
+        self._role_penetration = bool(int(os.getenv("FB_ROLE_PENETRATION", "0")))
+        self._role_penetration_max = int(os.getenv("FB_ROLE_PENETRATION_MAX", "100"))
+        # list_* 谓词数量上限
+        self._list_pred_limit = int(os.getenv("FB_LIST_PRED_LIMIT", "2000"))
+
         odbc_dsn = odbc_dsn or os.getenv("FREEBASE_ODBC_DSN")
         odbc_host = odbc_host or os.getenv("FREEBASE_SQL_HOST", "localhost")
         odbc_port = int(odbc_port or os.getenv("FREEBASE_SQL_PORT", "1111"))
         odbc_user = (odbc_user or os.getenv("FREEBASE_DBA_USER") or "dba")
         odbc_pwd = (odbc_pwd or os.getenv("FREEBASE_DBA_PASSWORD") or "dba")
-        self.sparql_url = sparql_url or os.getenv("FREEBASE_SPARQL_URL")
 
         # 2) 连接 ODBC（单例）
         if not hasattr(FBGraphFuncs, "_ODBC"):
@@ -245,6 +282,10 @@ class FBGraphFuncs:
             FBGraphFuncs._ODBC = conn
         self._conn = FBGraphFuncs._ODBC
         self._cur = self._conn.cursor()
+
+        # 1) ODBC 超时（秒）
+        try: self._cur.timeout = self._odbc_timeout_s
+        except Exception: pass
 
         # 3) 读本体/映射（可选）
         roles_rows = _read_tsv_any(
@@ -283,6 +324,14 @@ class FBGraphFuncs:
 
         # 6) 可选：类型对齐词表
         self._type_vocab: Set[str] = set()
+
+        # 2) HTTP 会话（可选，存在 URL 且安装 requests 时启用）
+        self.sparql_url = sparql_url or os.getenv("FREEBASE_SPARQL_URL")
+        self._http = None
+        if requests and self.sparql_url:
+            sess = requests.Session()
+            sess.headers.update({"Accept": "application/sparql-results+json"})
+            self._http = sess
 
     # ---------- 兼容方法 ----------
     def _normalize_type_key(self, k: str) -> str:
@@ -333,20 +382,39 @@ class FBGraphFuncs:
         try:
             self._cur.execute("SPARQL " + query)
             return self._cur.fetchall()
-        except Exception:
-            if not self.sparql_url or not requests:
+        except Exception as _odbc_exc:
+            # ODBC 失败才走 HTTP fallback
+            if not self._http or not self.sparql_url:
                 raise
-            headers = {"Accept": "application/sparql-results+json"}
-            response = requests.get(
-                self.sparql_url, params={"query": query}, headers=headers, timeout=120,
-            )
-            response.raise_for_status()
-            data = response.json()
-            rows = []
-            varnames = data.get("head", {}).get("vars", [])
-            for b in data.get("results", {}).get("bindings", []):
-                rows.append(tuple(b[v]["value"] for v in varnames))
-            return rows
+            # HTTP：最多一次重试（仅在超时/连接错误时）
+            attempts = 1 + (1 if self._http_max_retry > 0 else 0)
+            last_exc = None
+            for i in range(attempts):
+                try:
+                    resp = self._http.get(
+                        self.sparql_url,
+                        params={"query": query},
+                        timeout=self._http_timeout,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    rows = []
+                    varnames = data.get("head", {}).get("vars", [])
+                    for b in data.get("results", {}).get("bindings", []):
+                        rows.append(tuple(b[v]["value"] for v in varnames))
+                    return rows
+                except (_REQUESTS_CONN_ERROR, _HTTPTimeout) as e:
+                    last_exc = e
+                    if i + 1 >= attempts:
+                        raise
+                    # 否则仅重试一次
+                    continue
+                except Exception:
+                    raise
+            # 正常不达此处
+            if last_exc:
+                raise last_exc
+            raise
 
     # ---------- 节点全量三元组 ----------
     def _get_node_data(self, node_id: str) -> Optional[Dict[str, Dict]]:
@@ -354,7 +422,7 @@ class FBGraphFuncs:
         if nid in self._node_cache:
             return self._node_cache[nid]
 
-        limit = int(os.getenv("FB_MAX_TRIPLES_PER_NODE", "4000"))
+        limit = self._node_triple_limit
         q = PREFIX + f"SELECT ?p ?o WHERE {{ fb:{nid} ?p ?o }} LIMIT {limit}"
         try:
             rows = self._sparql_rows(q)
@@ -396,10 +464,56 @@ class FBGraphFuncs:
         self._node_cache[nid] = info
         return info
 
+    # ---------- 按需取值：仅取指定字面量谓词 ----------
+    def _ensure_feature(self, node_id: str, pred: str) -> None:
+        """
+        若缓存里没有指定字面量谓词的值，则发一条轻量查询补齐：
+          SELECT ?o WHERE { fb:<mid> fb:<pred> ?o . FILTER(isLiteral(?o)) } LIMIT 2
+        仅写入第一条值（与原先 features[str]->str 的单值语义一致）。
+        """
+        nid = str(node_id)
+        info = self._node_cache.get(nid)
+        if info is None:
+            info = self._get_node_data(nid) or {"neighbors": {}, "features": {}}
+        feats: Dict[str, str] = info.setdefault("features", {})  # type: ignore[assignment]
+        # 特判：attr = "name" 走 type.object.name
+        actual_pred = "type.object.name" if pred == "name" else pred
+        if actual_pred in feats:
+            # 若用户请求的是 "name" 而缓存只有 type.object.name，则同步一次 name
+            if pred == "name" and "name" not in feats:
+                feats["name"] = feats.get(actual_pred, "")
+            return
+        q = (
+            PREFIX
+            + f"SELECT ?o WHERE {{ fb:{nid} fb:{actual_pred} ?o . FILTER(isLiteral(?o)) }} LIMIT 2"
+        )
+        try:
+            rows = self._sparql_rows(q) or []
+        except Exception:
+            rows = []
+        if rows:
+            val = str(rows[0][0])
+            # 去掉时区后缀，保持与 _get_node_data 处理一致
+            val = re.sub(r"(-|\+)\d\d:\d\d$", "", val)
+            feats[actual_pred] = val
+            if actual_pred == "type.object.name" and "name" not in feats:
+                feats["name"] = val
+        # 将更新写回缓存
+        self._node_cache[nid] = info
+
     # ---------- 已有 API ----------
     def list_relations(self, node_id: str) -> List[str]:
-        info = self._get_node_data(node_id)
-        return sorted((info or {}).get("neighbors", {}).keys())
+        mid = str(node_id)
+        q = (
+            PREFIX
+            + f"SELECT DISTINCT ?p WHERE {{ fb:{mid} ?p ?o . FILTER(isIRI(?o)) }} "
+            + f"LIMIT {self._list_pred_limit}"
+        )
+        try:
+            rows = self._sparql_rows(q) or []
+        except Exception:
+            rows = []
+        return sorted(_strip_ns(r[0]) for r in rows)
 
     def list_relations_with_counts(self, node_id: str) -> Dict[str, int]:
         info = self._get_node_data(node_id) or {}
@@ -419,13 +533,29 @@ class FBGraphFuncs:
         return {r: _count(v) for r, v in (nbrs.items() if isinstance(nbrs, dict) else [])}
 
     def list_features(self, node_id: str) -> List[str]:
-        info = self._get_node_data(node_id) or {}
-        feats = info.get("features", {})
-        return sorted(list(feats.keys()))
+        mid = str(node_id)
+        q = (
+            PREFIX
+            + f"SELECT DISTINCT ?p WHERE {{ fb:{mid} ?p ?o . FILTER(isLiteral(?o)) }} "
+            + f"LIMIT {self._list_pred_limit}"
+        )
+        try:
+            rows = self._sparql_rows(q) or []
+        except Exception:
+            rows = []
+        # 保持“仅返回键名”的语义，去前缀
+        keys = sorted(_strip_ns(r[0]) for r in rows)
+        return keys
 
     def get_feature(self, node_id: str, feat: str):
-        info = self._get_node_data(node_id) or {}
-        return (info.get("features") or {}).get(feat)
+        nid = str(node_id)
+        info = self._get_node_data(nid) or {}
+        feats = (info.get("features") or {})
+        if feat not in feats:
+            # 按需补齐；"name" → "type.object.name"
+            self._ensure_feature(nid, feat)
+            feats = (self._node_cache.get(nid, {}) or {}).get("features", {}) or {}
+        return feats.get(feat)
 
     def hop_k(self, ids: List[str], rel: str, k: int = 1, reverse: bool = False) -> Set[str]:
         """保留：兼容早期 API 的纯节点 hop（role 边自动“穿透”到非中介节点）。"""
@@ -436,10 +566,18 @@ class FBGraphFuncs:
                 break
             vals = " ".join(f"fb:{nid}" for nid in cur)
             if reverse:
-                query = PREFIX + f"SELECT DISTINCT ?src WHERE {{ ?src fb:{rel} ?o . VALUES ?o {{ {vals} }} }}"
+                query = (
+                    PREFIX
+                    + f"SELECT DISTINCT ?src WHERE {{ ?src fb:{rel} ?o . VALUES ?o {{ {vals} }} }} "
+                    + f"LIMIT {self._hop_limit}"
+                )
                 var = 0
             else:
-                query = PREFIX + f"SELECT DISTINCT ?tgt WHERE {{ VALUES ?s {{ {vals} }} . ?s fb:{rel} ?tgt }}"
+                query = (
+                    PREFIX
+                    + f"SELECT DISTINCT ?tgt WHERE {{ VALUES ?s {{ {vals} }} . ?s fb:{rel} ?tgt }} "
+                    + f"LIMIT {self._hop_limit}"
+                )
                 var = 0
             try:
                 rows = self._sparql_rows(query)
@@ -448,8 +586,8 @@ class FBGraphFuncs:
 
             nxt = {_strip_ns(r[var]) for r in rows}
 
-            # role 边“穿透”，不保留中介记录（兼容旧逻辑）
-            if rel in self.roles and nxt:
+            # 角色边“穿透”受开关与上限控制（默认关闭）
+            if self._role_penetration and rel in self.roles and nxt:
                 expanded: Set[str] = set()
                 for mid in nxt:
                     data = self._get_node_data(mid) or {}
@@ -457,7 +595,12 @@ class FBGraphFuncs:
                     for rname, lst in nbrs.items():
                         if rname == rel:
                             continue
-                        expanded.update(lst or [])
+                        for x in (lst or []):
+                            if len(expanded) >= self._role_penetration_max:
+                                break
+                            expanded.add(x)
+                        if len(expanded) >= self._role_penetration_max:
+                            break
                 nxt = expanded
 
             cur = nxt
@@ -544,13 +687,23 @@ class FBGraphFuncs:
 
     # 3) 类型/边存在过滤（保留）
     def filter_has_type(self, nodes: Iterable[str], type_id: str) -> Set[str]:
-        out: Set[str] = set()
+        cand = set(map(str, nodes))
+        if not cand:
+            return set()
         t = str(type_id)
-        for nid in set(map(str, nodes)):
-            types = self.get_type(nid)
-            if t in types:
-                out.add(nid)
-        return out
+        vals = " ".join(f"fb:{nid}" for nid in cand)
+        q = (
+            PREFIX
+            + "SELECT DISTINCT ?s WHERE { "
+            + f"VALUES ?s {{ {vals} }} "
+            + f"?s fb:type.object.type fb:{t} "
+            + "}"
+        )
+        try:
+            rows = self._sparql_rows(q) or []
+        except Exception:
+            rows = []
+        return {_strip_ns(r[0]) for r in rows}
 
     def filter_has_edge(
         self,
@@ -755,22 +908,43 @@ class FBGraphFuncs:
         if isinstance(items[0], dict):
             for rec in items:
                 if scope == "mid":
-                    out.append((rec.get("mid_features") or {}).get(attr))
+                    v = (rec.get("mid_features") or {}).get(attr)
+                    if v is None and rec.get("mid"):
+                        self._ensure_feature(str(rec["mid"]), attr)
+                        mf = (self._get_node_data(str(rec["mid"])) or {}).get("features", {}) or {}
+                        v = mf.get(attr)
+                    out.append(v)
                 elif scope == "src":
                     data = self._get_node_data(str(rec.get("src",""))) or {}
-                    out.append((data.get("features") or {}).get(attr))
+                    feats = (data.get("features") or {})
+                    v = feats.get(attr)
+                    if v is None and rec.get("src"):
+                        self._ensure_feature(str(rec["src"]), attr)
+                        feats = (self._get_node_data(str(rec["src"])) or {}).get("features", {}) or {}
+                        v = feats.get(attr)
+                    out.append(v)
                 else:
                     tf = rec.get("to_features")
                     if tf is None and rec.get("to"):
                         data = self._get_node_data(str(rec["to"])) or {}
                         tf = data.get("features") or {}
                         rec["to_features"] = tf
-                    out.append((tf or {}).get(attr))
+                    v = (tf or {}).get(attr)
+                    if v is None and rec.get("to"):
+                        self._ensure_feature(str(rec["to"]), attr)
+                        data2 = self._get_node_data(str(rec["to"])) or {}
+                        v = (data2.get("features") or {}).get(attr)
+                    out.append(v)
             return [x for x in out if x is not None]
         else:
             for nid in items:
                 data = self._get_node_data(str(nid)) or {}
-                val = (data.get("features") or {}).get(attr)
+                feats = (data.get("features") or {})
+                val = feats.get(attr)
+                if val is None:
+                    self._ensure_feature(str(nid), attr)
+                    feats = (self._get_node_data(str(nid)) or {}).get("features", {}) or {}
+                    val = feats.get(attr)
                 if val is not None:
                     out.append(val)
             return out
