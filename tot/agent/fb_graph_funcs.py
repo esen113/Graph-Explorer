@@ -634,6 +634,12 @@ class FBGraphFuncs:
             return [] if (return_records or (predicate in self.roles and return_records is not False)) else set()
 
         pred = str(predicate)
+        direction = (direction or "fwd").lower()
+        if direction == "rev":
+            inv = self.reverse_map.get(pred)
+            if isinstance(inv, str) and inv:
+                direction = "fwd"
+                pred = inv
         vals = " ".join(f"fb:{nid}" for nid in subj_set)
 
         # 首跳：拿到对端节点（可能是中介）
@@ -883,6 +889,20 @@ class FBGraphFuncs:
                 if key and key in bs:
                     kept.append(rec)
             return kept
+        # a 是普通“节点列表”（可能已排序），需保序交集
+        if isinstance(a, list):
+            bs: Set[str] = set()
+            if isinstance(b, list) and b:
+                if isinstance(b[0], dict):
+                    for rec in b:
+                        key = str(rec.get("to") or rec.get("mid") or rec.get("src") or "")
+                        if key:
+                            bs.add(key)
+                else:
+                    bs = set(map(str, b))
+            else:
+                bs = set(map(str, b))
+            return [x for x in a if str(x) in bs]
         return set(set(map(str, a)) & set(map(str, b)))
 
     def set_diff(
@@ -901,6 +921,19 @@ class FBGraphFuncs:
                 if key and key not in remove:
                     kept.append(rec)
             return kept
+        if isinstance(a, list):
+            remove: Set[str] = set()
+            if isinstance(b, list) and b:
+                if isinstance(b[0], dict):
+                    for rec in b:
+                        key = str(rec.get("to") or rec.get("mid") or rec.get("src") or "")
+                        if key:
+                            remove.add(key)
+                else:
+                    remove = set(map(str, b))
+            else:
+                remove = set(map(str, b))
+            return [x for x in a if str(x) not in remove]
         return set(set(map(str, a)) - set(map(str, b)))
 
     # 7) Node Feature（与最小原语同名）

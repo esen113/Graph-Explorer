@@ -18,6 +18,7 @@ CWQ → Linear Plan（最小原语）+ 结构化 steps（无损对齐）
 """
 import argparse
 import json
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -26,6 +27,45 @@ from typing import Dict, List, Tuple, Optional, Any, Set
 # ============================== 解析工具 ==============================
 
 NS = "ns:"
+
+
+REV_PROP_CANDIDATES = [
+    Path(__file__).resolve().parent.parent / "ontology" / "reverse_properties.tsv",
+    Path(__file__).resolve().parent.parent / "ontology" / "reverse_properties.txt",
+    Path(__file__).resolve().parent.parent / "ontology" / "reverse_properties",
+]
+
+
+@lru_cache(maxsize=1)
+def _load_reverse_map() -> Dict[str, str]:
+    mapping: Dict[str, str] = {}
+    for path in REV_PROP_CANDIDATES:
+        if not path.exists():
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    cols = line.split("\t") if "\t" in line else re.split(r"\s+", line)
+                    if len(cols) >= 2:
+                        a, b = cols[0].strip(), cols[1].strip()
+                        if a and b:
+                            mapping[a] = b
+                            mapping[b] = a
+        except OSError:
+            continue
+        if mapping:
+            break
+    return mapping
+
+
+@lru_cache(maxsize=1)
+def _projection_prefix_whitelist() -> List[str]:
+    raw = os.getenv("PLAN_PROJECT_PREFIX_WHITELIST", "time.event.")
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return parts or ["time.event."]
 
 def unprefix(term: str) -> str:
     term = term.strip()
@@ -283,12 +323,12 @@ class PlanBuilder:
         self.item = item
         self.original_sparql = item.get("sparql", "")
         self.ast = parse_sparql(self.original_sparql)
-        self.text_steps: List[str] = []
         self.struct_steps: List[Dict[str, Any]] = []
         self.var_alias: Dict[str, str] = {}    # ?x -> S#
         self.const_alias: Dict[str, str] = {}  # m.xxx -> S#
         self.sid = 0
-        self.project_override = None
+        # 仅保存候选投影属性，最终从 SELECT 变量最新别名出发
+        self.project_attr_override: Optional[str] = None
         # 值变量来源：?sk0 ← (?y, prop)
         self.prop_of_var: Dict[str, Tuple[str,str]] = {}
         for s,p,o in self.ast["triples_top"] + self.ast["triples_nested"]:
@@ -317,6 +357,10 @@ class PlanBuilder:
             if ok_var in self.prop_of_var:
                 self.order_owner_var = self.prop_of_var[ok_var][0]
                 break
+        # 集合类型签名追踪（用于 Diff 相容性）
+        self.alias_type: Dict[str, Optional[str]] = {}
+        self.alias_type_chain: Dict[str, List[str]] = {}
+        self.reverse_map = _load_reverse_map()
 
     # ---------- helpers ----------
     @staticmethod
@@ -330,47 +374,56 @@ class PlanBuilder:
         alias = f"S{self.sid}"; self.sid += 1; return alias
 
     def _emit(self, op: str, args: Dict[str, Any], produces: Optional[str], requires: List[str]):
-        idx = len(self.text_steps)
-        # 文本格式化（仅显示名做 ForwardHop / ReverseHop；结构化 steps 仍写 HOP）
-        display_op = op
-        if op == "HOP":
-            display_op = "ForwardHop" if args.get("direction") == "fwd" else "ReverseHop"
-
-        def fmt_args(op:str, args:Dict[str,Any]) -> str:
-            if op == "HOP":
-                # 文本展示不再显式打印 direction
-                return f"{args['pred']}"
-            if op == "FILTER" and args.get("attr") == "overlap":
-                a,b,c,d = args["value"]
-                return f"overlap(\"{a}\", \"{b}\", [\"{c}\", \"{d}\"])"
-            if op == "ORDER_BY":
-                return f"\"{args['attr']}\", {args['dir']}"
-            if op == "TOPK":
-                return f"{args['k']}"
-            if op == "RETRIEVE":
-                return f"\"{args['mid']}\""
-            if op in ("UNION", "INTERSECT"):
-                sets = args.get("sets") or [args.get("a"), args.get("b")]
-                sets = [s for s in sets if s]
-                return ", ".join(sets)
-            if op == "DIFF":
-                sets = args.get("sets") or [args.get("a"), args.get("b")]
-                sets = [s for s in sets if s]
-                return ", ".join(sets)
-            if op == "NODE_FEATURE":
-                return f"\"{args['attr']}\", scope={args['scope']}"
-            if op == "FILTER":
-                v = str(args["value"]).replace('"','\\"')
-                return f"\"{args['attr']}\", \"{args['op']}\", \"{v}\""
-            return ", ".join([f"{k}={v}" for k,v in args.items()])
-        line = f"{idx}. {display_op}({fmt_args(op, args)})"
-        if produces:
-            line += f" → {produces}"
-        self.text_steps.append(line)
-        # 结构化
         self.struct_steps.append({
-            "uid": f"s{idx}", "op": op, "args": args, "produces": produces, "requires": list(requires or [])
+            "uid": f"s{len(self.struct_steps)}",
+            "op": op,
+            "args": args,
+            "produces": produces,
+            "requires": list(requires or []),
         })
+
+    def _render_plan_text(self) -> str:
+        lines: List[str] = []
+        for i, st in enumerate(self.struct_steps):
+            op = st.get("op")
+            args = dict(st.get("args") or {})
+            produces = st.get("produces")
+            display_op = op
+            if op == "HOP":
+                pred = args.get("pred")
+                direction = (args.get("direction") or "fwd").lower()
+                if direction == "rev" and pred in self.reverse_map:
+                    pred = self.reverse_map[pred]
+                    direction = "fwd"
+                display_op = "ForwardHop" if direction == "fwd" else "ReverseHop"
+                arg_str = f"{pred}"
+            elif op == "FILTER" and args.get("attr") == "overlap":
+                a, b, c, d = args["value"]
+                arg_str = f"overlap(\"{a}\", \"{b}\", [\"{c}\", \"{d}\"])"
+            elif op == "ORDER_BY":
+                arg_str = f"\"{args['attr']}\", {args['dir']}"
+            elif op == "TOPK":
+                arg_str = f"{args['k']}"
+            elif op == "RETRIEVE":
+                arg_str = f"\"{args['mid']}\""
+            elif op in ("UNION", "INTERSECT", "DIFF"):
+                sets = args.get("sets") or [args.get("a"), args.get("b")]
+                sets = [s for s in sets if s]
+                arg_str = ", ".join(sets)
+            elif op == "NODE_FEATURE":
+                arg_str = f"\"{args['attr']}\", scope={args.get('scope', 'to')}"
+            elif op == "FILTER":
+                v = str(args["value"]).replace('"', '\\"')
+                arg_str = f"\"{args['attr']}\", \"{args['op']}\", \"{v}\""
+            else:
+                arg_str = ", ".join([f"{k}={v}" for k, v in args.items()])
+            line = f"{i}. {display_op}({arg_str})"
+            if produces:
+                line += f" → {produces}"
+            lines.append(line)
+        wid = self.item.get("webqsp_ID") or self.item.get("ID") or ""
+        head = [f"{wid}：", f"Q: {self.item.get('question','').strip()}", "Plan"]
+        return "\n".join(head + lines) + "\n"
 
     # ---------- emit 最小原语 ----------
     def _emit_retrieve(self, mid: str) -> str:
@@ -379,11 +432,23 @@ class PlanBuilder:
         out = self._new_set()
         self._emit("RETRIEVE", {"mid": mid}, out, [])
         self.const_alias[mid] = out
+        self.alias_type.setdefault(out, None)
+        self.alias_type_chain.setdefault(out, [])
         return out
 
     def _emit_hop(self, src_alias: str, pred: str, reverse: bool, bind_var: Optional[str]) -> str:
+        if reverse and pred in self.reverse_map:
+            pred = self.reverse_map[pred]
+            reverse = False
         out = self._new_set()
-        self._emit("HOP", {"pred": pred, "direction": ("rev" if reverse else "fwd")}, out, [src_alias])
+        target_t = _load_property_types().get(pred)
+        prev_chain = list(self.alias_type_chain.get(src_alias) or [])
+        new_chain = list(prev_chain)
+        if target_t:
+            new_chain.append(target_t)
+        self.alias_type[out] = target_t or self.alias_type.get(src_alias)
+        self.alias_type_chain[out] = new_chain
+        self._emit("HOP", {"pred": pred, "direction": ("rev" if reverse else "fwd"), "type_chain": list(new_chain)}, out, [src_alias])
         if bind_var:
             self.var_alias[bind_var] = out
         return out
@@ -391,31 +456,45 @@ class PlanBuilder:
     def _emit_filter_type(self, on_alias: str, type_mid: str) -> str:
         out = self._new_set()
         self._emit("FILTER", {"attr": "notable_types", "op": "==", "value": type_mid}, out, [on_alias])
+        prev_chain = list(self.alias_type_chain.get(on_alias) or [])
+        new_chain = prev_chain + [type_mid]
+        self.alias_type[out] = type_mid
+        self.alias_type_chain[out] = new_chain
         return out
 
     def _emit_filter_edge(self, on_alias: str, pred: str, mid: str) -> str:
         out = self._new_set()
         self._emit("FILTER", {"attr": pred, "op": "==", "value": mid}, out, [on_alias])
+        self.alias_type[out] = self.alias_type.get(on_alias)
+        self.alias_type_chain[out] = list(self.alias_type_chain.get(on_alias) or [])
         return out
 
     def _emit_filter_literal(self, on_alias: str, attr: str, op: str, lit: str) -> str:
         out = self._new_set()
         self._emit("FILTER", {"attr": attr, "op": op, "value": lit}, out, [on_alias])
+        self.alias_type[out] = self.alias_type.get(on_alias)
+        self.alias_type_chain[out] = list(self.alias_type_chain.get(on_alias) or [])
         return out
 
     def _emit_order(self, on_alias: str, attr: str, dir_: str) -> str:
         out = self._new_set()
         self._emit("ORDER_BY", {"attr": attr, "dir": dir_.upper()}, out, [on_alias])
+        self.alias_type[out] = self.alias_type.get(on_alias)
+        self.alias_type_chain[out] = list(self.alias_type_chain.get(on_alias) or [])
         return out
 
     def _emit_topk_only(self, on_alias: str, top_k: int) -> str:
         out = self._new_set()
         self._emit("TOPK", {"k": int(top_k)}, out, [on_alias])
+        self.alias_type[out] = self.alias_type.get(on_alias)
+        self.alias_type_chain[out] = list(self.alias_type_chain.get(on_alias) or [])
         return out
 
     def _emit_filter_overlap(self, on_alias: str, from_prop: str, to_prop: str, w_from: str, w_to: str) -> str:
         out = self._new_set()
         self._emit("FILTER", {"attr":"overlap", "op":"", "value": (from_prop, to_prop, w_from, w_to)}, out, [on_alias])
+        self.alias_type[out] = self.alias_type.get(on_alias)
+        self.alias_type_chain[out] = list(self.alias_type_chain.get(on_alias) or [])
         return out
 
     def _emit_union(self, a_alias: str, b_alias: str) -> str:
@@ -431,6 +510,12 @@ class PlanBuilder:
             return sets[0]
         out = self._new_set()
         self._emit("UNION", {"sets": sets}, out, sets)
+        types = {self.alias_type.get(s) for s in sets}
+        # 多路并集：仅在所有来源类型一致时继承类型，否则保守置为未知
+        self.alias_type[out] = list(types)[0] if len(types) == 1 else None
+        chains = {tuple(self.alias_type_chain.get(s) or []) for s in sets}
+        # 类型链同理：若完全一致则继承，否则记为空链（未知）
+        self.alias_type_chain[out] = list(next(iter(chains))) if len(chains) == 1 else []
         return out
 
     def _emit_intersect_sets(self, set_aliases: List[str]) -> Optional[str]:
@@ -441,6 +526,11 @@ class PlanBuilder:
             return sets[0]
         out = self._new_set()
         self._emit("INTERSECT", {"sets": sets}, out, sets)
+        types = {self.alias_type.get(s) for s in sets}
+        # 交集：若所有输入类型一致则继承，否则记为未知
+        self.alias_type[out] = list(types)[0] if len(types) == 1 else None
+        chains = {tuple(self.alias_type_chain.get(s) or []) for s in sets}
+        self.alias_type_chain[out] = list(next(iter(chains))) if len(chains) == 1 else []
         return out
 
     def _emit_diff_sets(self, set_aliases: List[str]) -> Optional[str]:
@@ -451,6 +541,9 @@ class PlanBuilder:
             return sets[0]
         out = self._new_set()
         self._emit("DIFF", {"sets": sets}, out, sets)
+        # 差集：沿用被减集合的类型信息
+        self.alias_type[out] = self.alias_type.get(sets[0])
+        self.alias_type_chain[out] = list(self.alias_type_chain.get(sets[0]) or [])
         return out
 
     def _emit_node_feature(self, on_alias: str, attr: str, scope: str = "to"):
@@ -526,10 +619,42 @@ class PlanBuilder:
                         return alias_map, mapped
         return alias_map, None
 
+    def _infer_question_bias(self) -> Optional[str]:
+        q = (self.item.get("question") or "").lower()
+        if any(w in q for w in [" when ", " what year", " what date", "什么时候", "哪一年", "日期"]):
+            return "date"
+        if any(w in q for w in [" where ", " 哪里", " 哪座", " 哪个地方"]):
+            return "place"
+        if any(w in q for w in [" who ", " 谁"]):
+            return "person"
+        return None
+
+    def _looks_like_date_prop(self, prop: str) -> bool:
+        s = (prop or "").lower()
+        return ("date" in s) or any(s.startswith(pref.lower()) for pref in _projection_prefix_whitelist())
+
+    def _maybe_pick_projection_attr(self, sel_var: Optional[str], order_triplets: List[Tuple[str, str, str]]):
+        if not sel_var or not order_triplets:
+            return
+        owner, first_prop, _ = order_triplets[0]
+        if owner == sel_var and (_is_literal_property_name(first_prop) or self._looks_like_date_prop(first_prop)):
+            self.project_attr_override = first_prop
+            return
+        bias = self._infer_question_bias()
+        if bias == "date":
+            for _, prop, _ in order_triplets:
+                if self._looks_like_date_prop(prop):
+                    self.project_attr_override = prop
+                    return
+
     # ---------- 主流程 ----------
     def build(self) -> Tuple[str, List[Dict[str, Any]]]:
         triples = list(self.ast["triples_top"])
         filters = list(self.ast["filters"])
+        sel_var: Optional[str] = None
+        msel = re.search(r"SELECT\s+DISTINCT\s+(?P<v>\?[A-Za-z0-9_]+)", self.item.get("sparql", ""), re.I)
+        if msel:
+            sel_var = msel.group("v")
 
         # 1) 首个常量 RETRIEVE
         consts: List[str] = []
@@ -593,10 +718,10 @@ class PlanBuilder:
                         cur_alias_by_var[s] = out
                         used_triples.add(idx); progressed = True
 
-        # 3) ORDER/LIMIT → ORDER_BY + TOPK（支持多键）
+        # 3) ORDER（支持多键）；LIMIT 延后应用
         limit = self.ast.get("limit")
         limit_applied = False
-        resolved_order: List[Tuple[str, str, str]] = []  # [(owner, prop, dir)]
+        resolved_order: List[Tuple[str, str, str]] = []
         for var, dir_ in self.order_keys:
             if var in self.prop_of_var:
                 owner, prop = self.prop_of_var[var]
@@ -608,14 +733,9 @@ class PlanBuilder:
                 base_alias = owner_alias
                 for _, prop, dir_ in reversed(resolved_order):
                     base_alias = self._emit_order(base_alias, prop, dir_)
-                if limit:
-                    base_alias = self._emit_topk_only(base_alias, limit)
-                    limit_applied = True
                 cur_alias_by_var[owner_var] = base_alias
                 self.var_alias[owner_var] = base_alias
-                first_prop = resolved_order[0][1]
-                if isinstance(first_prop, str) and first_prop.startswith("time.event."):
-                    self.project_override = ("prop", base_alias, first_prop)
+                self._maybe_pick_projection_attr(sel_var, resolved_order)
 
         # 排序后处理延迟 HOP
         self._resolve_deferred_hops(cur_alias_by_var)
@@ -643,10 +763,20 @@ class PlanBuilder:
             a = cur_alias_by_var.get(v1) or self.var_alias.get(v1)
             b = cur_alias_by_var.get(v2) or self.var_alias.get(v2)
             if a and b:
-                out = self._emit_diff_sets([a, b])
-                if out:
-                    cur_alias_by_var[v1] = out
-                    self.var_alias[v1] = out
+                ta, tb = self.alias_type.get(a), self.alias_type.get(b)
+                ca = tuple(self.alias_type_chain.get(a) or [])
+                cb = tuple(self.alias_type_chain.get(b) or [])
+                compatible = True
+                if ta is not None and tb is not None and ta != tb:
+                    compatible = False
+                if compatible and ca and cb and ca != cb and not (set(ca) & set(cb)):
+                    # 类型链完全不相交时可判定集合不会重叠（即便尾类型缺失也跳过差集）
+                    compatible = False
+                if compatible:
+                    out = self._emit_diff_sets([a, b])
+                    if out:
+                        cur_alias_by_var[v1] = out
+                        self.var_alias[v1] = out
 
         # EXISTS / NOT EXISTS
         for fl in filters:
@@ -749,42 +879,71 @@ class PlanBuilder:
             if branch_aliases:
                 union_result_alias = self._emit_union_sets(branch_aliases)
 
-        # 8) 末尾投影
-        sel_var = None
-        msel = re.search(r"SELECT\s+DISTINCT\s+(?P<v>\?[A-Za-z0-9_]+)", self.item.get("sparql",""), re.I)
-        if msel: sel_var = msel.group("v")
-
+        # 7) 合并/TopK 延后执行
         if union_result_alias and sel_var:
             cur_alias_by_var[sel_var] = union_result_alias
             self.var_alias[sel_var] = union_result_alias
 
+        if limit and not limit_applied:
+            owner_var = self.order_owner_var
+            if owner_var:
+                owner_alias = cur_alias_by_var.get(owner_var) or self.var_alias.get(owner_var)
+                if owner_alias:
+                    owner_alias = self._emit_topk_only(owner_alias, limit)
+                    cur_alias_by_var[owner_var] = owner_alias
+                    self.var_alias[owner_var] = owner_alias
+                    limit_applied = True
         if limit and not limit_applied and sel_var:
             base_alias = cur_alias_by_var.get(sel_var) or self.var_alias.get(sel_var)
             if base_alias:
                 base_alias = self._emit_topk_only(base_alias, limit)
                 cur_alias_by_var[sel_var] = base_alias
                 self.var_alias[sel_var] = base_alias
+                limit_applied = True
 
-        if self.project_override and self.project_override[0] == "prop":
-            base_alias, prop = self.project_override[1], self.project_override[2]
-            self._emit_node_feature(base_alias, prop, scope="to")
-        elif sel_var and (sel_var in cur_alias_by_var or sel_var in self.var_alias):
+        # 8) 末尾投影
+        if sel_var and (sel_var in cur_alias_by_var or sel_var in self.var_alias):
             base = cur_alias_by_var.get(sel_var) or self.var_alias.get(sel_var)
-            self._emit_node_feature(base, "name", scope="to")
+            proj_attr = self.project_attr_override or "name"
+            self._emit_node_feature(base, proj_attr, scope="to")
         else:
-            # 兜底：若做过排序，直接输出排序属性，否则 name
-            if self.project_override and self.project_override[0] == "prop":
-                base_alias, prop = self.project_override[1], self.project_override[2]
-                self._emit_node_feature(base_alias, prop, scope="to")
-            else:
-                base = cur_alias_by_var.get(sel_var) or self.var_alias.get(sel_var) or self._new_set()
-                self._emit_node_feature(base, "name", scope="to")
+            base = cur_alias_by_var.get(sel_var) or self.var_alias.get(sel_var) or self._new_set()
+            proj_attr = self.project_attr_override or "name"
+            self._emit_node_feature(base, proj_attr, scope="to")
 
-        # 汇总
-        wid = self.item.get("webqsp_ID") or self.item.get("ID") or ""
-        head = [f"{wid}：", f"Q: {self.item.get('question','').strip()}", "Plan"]
-        plan_text = "\n".join(head + self.text_steps) + "\n"
+        # 9) DCE + 文本渲染
+        self._apply_dce()
+        plan_text = self._render_plan_text()
         return plan_text, self.struct_steps
+
+    def _apply_dce(self):
+        if not self.struct_steps:
+            return
+        need: Set[str] = set()
+        need.add("Ans")
+        keep_flags = [False] * len(self.struct_steps)
+        for i in range(len(self.struct_steps) - 1, -1, -1):
+            st = self.struct_steps[i]
+            produces = st.get("produces")
+            requires = list(st.get("requires") or [])
+            op = st.get("op") or ""
+            if produces and produces in need:
+                keep_flags[i] = True
+                need.discard(produces)
+                for r in requires:
+                    if r:
+                        need.add(r)
+            elif op in ("NODE_FEATURE", "FINISH"):
+                keep_flags[i] = True
+                for r in requires:
+                    if r:
+                        need.add(r)
+        new_steps: List[Dict[str, Any]] = []
+        for k, st in enumerate([s for i, s in enumerate(self.struct_steps) if keep_flags[i]]):
+            st = dict(st)
+            st["uid"] = f"s{k}"
+            new_steps.append(st)
+        self.struct_steps = new_steps
 
 
 def generate_minimal_steps_from_sparql(sparql: str, question: Optional[str]=None):
