@@ -84,8 +84,8 @@ LockFile        = virtuoso.lck
 TransactionFile = virtuoso.trx
 [Parameters]
 ServerPort      = ${SQL_PORT}
-NumberOfBuffers = 1000000
-MaxDirtyBuffers = 750000
+NumberOfBuffers = 12582912
+MaxDirtyBuffers = 8808038
 DirsAllowed     = ., ${STAGE}, /tmp
 [HTTPServer]
 ServerPort      = ${HTTP_PORT}
