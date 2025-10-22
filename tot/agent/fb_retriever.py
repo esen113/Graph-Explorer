@@ -50,6 +50,7 @@ class FreebaseRetriever:
     def _query_by_name_regex(self, name: str) -> List[str]:
         low = (name or "").lower()
         pat = re.escape(low).replace('"', r'\"')
+        pat = pat.replace("\\", r"\\")
         query = (
             "PREFIX fb: <http://rdf.freebase.com/ns/>\n"
             "SELECT DISTINCT ?e WHERE { "

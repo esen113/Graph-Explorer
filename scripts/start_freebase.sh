@@ -32,11 +32,22 @@ ok "/workspace + DB 就绪；系统盘空间充足"
 # ---------- 基础依赖 + ODBC 运行时 ----------
 echo "[STEP] 1) 安装构建依赖 + ODBC 运行时/开发头 + Virtuoso ODBC 驱动"
 apt-get update -y >/dev/null
+
+# 按优先级挑选可用的 libodbc 运行时包（兼容不同 Ubuntu 版本）
+ODBC_LIB_PKG=""
+for candidate in libodbc2 libodbc1; do
+  if apt-cache show "$candidate" >/dev/null 2>&1; then
+    ODBC_LIB_PKG="$candidate"
+    break
+  fi
+done
+[[ -n "$ODBC_LIB_PKG" ]] || fail "未找到可用的 libodbc* 包（请检查 apt 源）"
+
 apt-get install -y \
   build-essential git automake autoconf libtool \
   flex bison gperf gawk m4 pkg-config libreadline-dev zlib1g-dev \
   ca-certificates rsync iproute2 jq curl \
-  unixodbc unixodbc-dev libodbc2 libvirtodbc0 \
+  unixodbc unixodbc-dev "$ODBC_LIB_PKG" libvirtodbc0 \
   libgnutls28-dev libssl-dev \
   >/dev/null
 
@@ -72,7 +83,20 @@ VROOT="$PREFIX"
 # ---------- 从卷同步 DB 到系统盘 ----------
 echo "[STEP] 4) 从卷同步到系统盘（避免在 FUSE 卷 /workspace 上跑 DB）"
 pkill -f virtuoso-t >/dev/null 2>&1 || true
-rsync -a --info=progress2 "$VOL/" "$STAGE/"
+SRC_DB="$VOL/virtuoso.db"
+DEST_DB="$STAGE/virtuoso.db"
+if [[ -f "$DEST_DB" ]]; then
+  SRC_SZ="$(stat -c '%s' "$SRC_DB")"
+  DEST_SZ="$(stat -c '%s' "$DEST_DB")"
+  if [[ "$DEST_SZ" -eq "$SRC_SZ" ]]; then
+    ok "检测到本地副本已存在（$(numfmt --to=iec "$DEST_SZ" 2>/dev/null || echo "$DEST_SZ")），跳过 rsync"
+  else
+    echo "[SYNC] 本地副本尺寸与源不一致，重新同步"
+    rsync -a --info=progress2 "$VOL/" "$STAGE/"
+  fi
+else
+  rsync -a --info=progress2 "$VOL/" "$STAGE/"
+fi
 
 # ---------- 写 ini ----------
 echo "[STEP] 5) 生成最小 virtuoso.ini（HTTP=$HTTP_PORT，SQL=$SQL_PORT）"
@@ -116,7 +140,7 @@ curl -s "$SPARQL_URL" -H 'Accept: application/sparql-results+json' \
 
 # ---------- 注册 ODBC 驱动并校验 pyodbc ----------
 echo "[STEP] 7) 注册 ODBC 驱动 + 为 python3/python 分别安装/校验 pyodbc"
-DRV_SO="$(ls /usr/lib/*/odbc/virtodbc*.so 2>/dev/null | head -n1 || true)"
+DRV_SO="$(find /usr/lib -maxdepth 3 -path '*/odbc/virtodbc*.so' -print 2>/dev/null | head -n1 || true)"
 [[ -n "${DRV_SO}" ]] || fail "没找到 Virtuoso ODBC 驱动库（virtodbc*.so）"
 
 cat >/etc/odbcinst.ini <<INI

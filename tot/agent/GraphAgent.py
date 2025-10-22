@@ -248,13 +248,22 @@ class GraphAgent:
 
     def __init__(self, llm, args, prompt_tmpl):
         self.max_steps = getattr(args, "max_steps", 200)
+        backend = getattr(args, "kg_backend", "json").lower().strip()
         # few-shot & definition
         ex_map = dict(BASE_EXAMPLES)
         # augment with Freebase few-shot example when applicable
-        if getattr(args, "kg_backend", "json").lower().strip() == "freebase_sparql":
+        if backend == "freebase_sparql":
             ex_map["freebase"] = FREEBASE_ONE_SHOT_EXAMPLE
-        dataset_key = args.dataset or ""
+        dataset_key = (args.dataset or "").strip()
         self.examples = ex_map.get(dataset_key, "")
+        if backend == "freebase_sparql":
+            fb_example = FREEBASE_ONE_SHOT_EXAMPLE.strip("\n")
+            if fb_example:
+                if self.examples:
+                    if fb_example not in self.examples:
+                        self.examples = self.examples.rstrip() + "\n\n" + fb_example
+                else:
+                    self.examples = fb_example
         self.graph_def = GRAPH_DEFINITION.get(args.dataset, "")
 
         self.agent_prompt = prompt_tmpl
@@ -298,8 +307,7 @@ class GraphAgent:
         # Optional: gate writing by_step/members only when aligned with plan
         self.strict_write = os.getenv("TOT_STRICT_BYSTEP_WRITE", "0") == "1"
 
-        # 加载图 / 选择后端
-        backend = getattr(args, "kg_backend", "json").lower().strip()
+        # 加载图 / 选择后端（backend 已在前面标准化）
         # schema 校验模式：json 默认 strict；freebase 默认 light
         schema_override = getattr(args, "schema_mode", None)
         if not schema_override:
