@@ -584,9 +584,9 @@ class StageDetectorSteps:
             src_disp = self._fmt_sources_for_step(st, frm)
             rel = hp.get("rel") or "?"
             reverse = hp.get("reverse", False)
-            reverse_note = " (reverse)" if reverse else ""
+            hop_label = "ReverseHop" if reverse else "ForwardHop"
             out = (
-                f"{i}. Hop: {src_disp} --{rel}{reverse_note}→ {self._fmt_produces(st)}"
+                f"{i}. {hop_label}: {src_disp} --{rel}→ {self._fmt_produces(st)}"
             )
         elif k == "filter":
             flt = st.get("filter", {}) or {}
