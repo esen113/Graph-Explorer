@@ -16,7 +16,8 @@ FREEBASE_SYSTEM_PROMPT = (
     "\n"
     "Available actions (use these exact JSON shapes):\n"
     "{\"name\":\"RetrieveNode\",\"args\":{\"keyword\":\"<text>\"}}\n"
-    "{\"name\":\"Hop\",\"args\":{\"src\":[\"<mid>\"],\"rel\":\"domain.type.property\",\"k\":1,\"reverse\":false}}\n"
+    "{\"name\":\"ForwardHop\",\"args\":{\"src\":[\"<mid>\"],\"rel\":\"domain.type.property\",\"k\":1}}\n"
+    "{\"name\":\"ReverseHop\",\"args\":{\"src\":[\"<mid>\"],\"rel\":\"domain.type.property\",\"k\":1}}\n"
     "{\"name\":\"NodeFeature\",\"args\":{\"ids\":[\"<mid>\"],\"attr\":\"domain.type.property\"}}\n"
     "{\"name\":\"Filter\",\"args\":{\"from_set\":\"<set>\",\"attr\":\"<attr>\",\"op\":\"==\",\"value\":\"<value>\"}}\n"
     "{\"name\":\"OrderBy\",\"args\":{\"from_set\":\"<set>\",\"attr\":\"<attr>\",\"dir\":\"ASC|DESC\"}}\n"
@@ -26,21 +27,21 @@ FREEBASE_SYSTEM_PROMPT = (
     "{\"name\":\"Finish\",\"args\":{\"final answer\":\"<text>\"}}\n"
     "\n"
     "Direction tips for inverse relations:\n"
-    "- Follow the predicate exactly as it appears in the observation with `reverse:false`.\n"
-    "- To traverse the opposite direction, either toggle `reverse:true` or call the explicit inverse predicate from the observation.\n"
-    "- If a hop returns empty and the predicate has a known inverse, retry once with `reverse` toggled.\n"
+    "- Use **ForwardHop** to follow a relation exactly as it appears in the observation.\n"
+    "- Use **ReverseHop** to traverse the opposite direction (or use an explicitly listed inverse predicate if available).\n"
+    "- If a ForwardHop returns empty and the relation has a known inverse, retry once with ReverseHop.\n"
     "\n"
     "Observation rules:\n"
     "- Each node prints as two lines: [MID] node_type=... relations=[rel1(count1), rel2(count2), ...]\n"
     "  followed by features=[name:\"...\", node_type:\"...\", other_feature_keys]\n"
     "- NodeFeature may only read feature keys that appeared in the LATEST observation for that node.\n"
-    "- Literal properties (dates/numbers/strings) are retrieved with NodeFeature or set operators, never by Hop.\n"
+    "- Literal properties (dates/numbers/strings) are retrieved with NodeFeature or set operators, never by ForwardHop/ReverseHop.\n"
     "\n"
     "Workflow checklist:\n"
     "- Always begin with RetrieveNode to ground the subject of the question.\n"
     "- Inspect node_type and relation counts to decide the next predicate.\n"
-    "- Keep every Hop k=1 and only reference IDs from the latest observation.\n"
-    "- After RetrieveNode, the very next action must be Hop or NodeFeature.\n"
+    "- Keep every ForwardHop/ReverseHop k=1 and only reference IDs from the latest observation.\n"
+    "- After RetrieveNode, the very next action must be ForwardHop (or ReverseHop) or NodeFeature.\n"
     "- Use Filter/OrderBy/TopK on sets when ranking or narrowing candidates.\n"
     "- As soon as the answer is known, call Finish with a concise statement.\n"
     "- Thoughts stay plain text; Actions are single-line JSON per the format above.\n"
@@ -58,8 +59,8 @@ Observation: Candidates:
 [m.03_dwn] node_type=Mascot relations=[sports.mascot.team(1)]
            features=[name:"Lou Seal", node_type:"Mascot", type.object.name]
 
-Thought: Hop forward from the mascot to its team via sports.mascot.team (reverse=false).
-Action: {"name":"Hop","args":{"src":["m.03_dwn"],"rel":"sports.mascot.team","k":1,"reverse":false}}
+Thought: Use ForwardHop from the mascot to its team via sports.mascot.team.
+Action: {"name":"ForwardHop","args":{"src":["m.03_dwn"],"rel":"sports.mascot.team","k":1}}
 
 Observation:
 Hop results via sports.mascot.team (reverse=false) → 1 hit
@@ -67,8 +68,8 @@ Union:
 [m.04hvw] node_type=Sports_Team relations=[sports.sports_team.championships(3), sports.sports_team.team_mascot(1), type.object.name(1)]
          features=[name:"San Francisco Giants", node_type:"Sports_Team"]
 
-Thought: From the team, hop forward to its sports.sports_team.championships events.
-Action: {"name":"Hop","args":{"src":["m.04hvw"],"rel":"sports.sports_team.championships","k":1,"reverse":false}}
+Thought: From the team, use ForwardHop via sports.sports_team.championships to reach the events.
+Action: {"name":"ForwardHop","args":{"src":["m.04hvw"],"rel":"sports.sports_team.championships","k":1}}
 
 Observation:
 Hop results via sports.sports_team.championships (reverse=false) → 3 hits

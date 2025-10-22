@@ -35,11 +35,11 @@ _ERROR_MESSAGES = {
     "no_such_neighbor": "no neighbor found for that relation from the node",
     "rel_unknown": "rel_unknown: The relation is undefined in the whole graph.",
     # 自定义
-    "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed": "You must pick exactly ONE source node (the most relevant) for Hop.",
-    "maybe_you_need_reverse": "ERROR: maybe_you_need_reverse: Forward direction is invalid, but reverse might work. Try reverse=true.",
+    "only_choose_most_relevance_node_id_relate_to_question_to_hope_only_one_src_allowed": "You must pick exactly ONE source node (the most relevant) for a Hop (ForwardHop/ReverseHop).",
+    "maybe_you_need_reverse": "ERROR: maybe_you_need_reverse: Forward direction is invalid, but reverse might work. Try ReverseHop.",
     "MIXED_TYPE_SRC_HOP": "multi-source hop requires all src nodes to share the same node_type",
-    "need_hop_after_retrieve": "ERROR: need_hop_after_retrieve: You must Hop or NodeFeature right after a RetrieveNode.",
-    "need_hop_chain": "ERROR: need_hop_chain: After a Hop, you may only call Hop, NodeFeature, Filter, OrderBy, TopK, Union, Intersect, or Finish.",
+    "need_hop_after_retrieve": "ERROR: need_hop_after_retrieve: You must ForwardHop (or ReverseHop) or NodeFeature right after a RetrieveNode.",
+    "need_hop_chain": "ERROR: need_hop_chain: After a Hop (ForwardHop/ReverseHop), you may only call ForwardHop, ReverseHop, NodeFeature, Filter, OrderBy, TopK, Union, Intersect, or Finish.",
     "repeated_retrieve": "Consecutive RetrieveNode calls are not allowed.",
     "nodetype_keyword": "you can only retrieve entity not nodetype",
     "repeated_keyword": "repeated_keyword: The keyword was already used.",
@@ -51,11 +51,31 @@ _ERROR_MESSAGES = {
 
 # ---- Validation helper copy (English) ----
 _TIPS_EN = {
-    "need_hop_after_retrieve": "Next step must be Hop or NodeFeature: pick one ID from the last Observation.",
-    "need_hop_chain": "After Hop you may only Hop, NodeFeature, Filter, OrderBy, TopK, Union, Intersect, or Finish. One extra Retrieve is allowed right after the first successful Hop.",
+    "need_hop_after_retrieve": "Next step must be ForwardHop (or ReverseHop) or NodeFeature: pick one ID from the last Observation.",
+    "need_hop_chain": "After a Hop (ForwardHop/ReverseHop) you may only call ForwardHop, ReverseHop, NodeFeature, Filter, OrderBy, TopK, Union, Intersect, or Finish. One extra Retrieve is allowed right after the first successful Hop.",
     "repeated_retrieve": "Consecutive Retrieve calls are forbidden.",
     "retr_budget_exhausted": "Extra Retrieve already used for this Hop-chain.",
 }
+
+
+# Alias mapping for Hop directions
+HOP_ALIAS = {
+    "ForwardHop": ("Hop", False),
+    "ReverseHop": ("Hop", True),
+}
+
+
+def _canon_action(act: dict) -> dict:
+    """Map ForwardHop/ReverseHop to base Hop with proper reverse flag."""
+    if not isinstance(act, dict):
+        return act
+    name = (act.get("name") or "").strip()
+    args = dict(act.get("args") or {})
+    if name in HOP_ALIAS:
+        base, forced_rev = HOP_ALIAS[name]
+        args["reverse"] = bool(forced_rev)
+        name = base
+    return {"name": name, "args": args}
 
 
 def _norm(s: Any) -> str:
@@ -878,6 +898,7 @@ class GraphAgent:
         st.pop("last_err_code", None)
         st["last_valid_obs"] = obs_text
         st["last_action"] = action
+        st["last_action_echo"] = action_orig_for_echo
         self.executed_actions.add(sig_for_dedupe)
         if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
             self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
@@ -948,7 +969,7 @@ class GraphAgent:
                     "System: PLAN COMPLETE — output exactly ONE Finish JSON now.\n"
                     "No other actions. No 'Thought:' line. No extra text."
                 )
-            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
+            allowed = "RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
             return (
                 "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.\n"
                 "[CONTRACT–ACTION]\n"
@@ -1023,7 +1044,7 @@ class GraphAgent:
             return base + "\n\nThought: "
 
         if phase == "reflection_action":
-            allowed = "RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
+            allowed = "RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
             base = (
                 "System: Output exactly ONE corrected Action JSON on a single line.\n"
                 "[CONTRACT–REFLECTION–ACTION]\n"
@@ -1448,9 +1469,14 @@ class GraphAgent:
         hop_hint_block = ""
         if st and st.get("next_hop_hint") and phase == "thought":
             h = st["next_hop_hint"]
-            hop_hint_block = (
-                f"NextHop-Hint: rel={h['rel']}, reverse={h['reverse']}, k={h['k']}\n\n"
-            )
+            rel = str(h.get("rel", ""))
+            reverse = bool(h.get("reverse", False))
+            action_hint = "ReverseHop" if reverse else "ForwardHop"
+            hop_hint_block = f"NextHop-Hint: use {action_hint} via {rel}"
+            k = h.get("k")
+            if k not in (None, 1):
+                hop_hint_block += f" (k={k})"
+            hop_hint_block += "\n\n"
 
         # --- \u6539\u52d8 2\uff1a\u8c03\u6574\u987a\u5e8f\u5e76\u79fb\u9664 ev_header ---
         # System \u884c\u7531 _prompt() \u8ffd\u52a0\uff1b\u6b64\u5904\u76f4\u63a5\u4ece Question \u5f00\u59cb
@@ -1643,12 +1669,15 @@ class GraphAgent:
             allowed = {
                 "RetrieveNode",
                 "Hop",
+                "ForwardHop",
+                "ReverseHop",
                 "NodeFeature",
                 "Filter",
                 "OrderBy",
                 "TopK",
                 "Union",
                 "Intersect",
+                "Diff",
                 "Finish",
             }
             if k in allowed and isinstance(v, dict):
@@ -1953,6 +1982,9 @@ class GraphAgent:
             self._step_no = 0
         self._step_no += 1
 
+        action_orig_for_echo = copy.deepcopy(action)
+        action = _canon_action(action)
+        fn = action.get("name", "")
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args", {}))
         if fn == "NodeFeature":
@@ -1978,13 +2010,14 @@ class GraphAgent:
         # 记录“显示用”的原样 JSON（与正常输出完全一致的键顺序与紧凑分隔）
         try:
             pretty_action = json.dumps(
-                {"name": fn, "args": action.get("args", {})},
+                action_orig_for_echo,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            self._sig2pretty[sig_for_dedupe] = pretty_action
         except Exception:
-            pass
+            pretty_action = str(action_orig_for_echo)
+        if pretty_action:
+            self._sig2pretty[sig_for_dedupe] = pretty_action
 
         # --- ② 重复检测（仅拦截“曾经成功过”的动作） ---
         if sig_for_dedupe in self.executed_actions:
@@ -2110,6 +2143,7 @@ class GraphAgent:
             progress = new_total > old_total
             if progress:
                 st["last_action"] = action
+                st["last_action_echo"] = action_orig_for_echo
                 self._log(
                     "action",
                     f'step={self._step_no} Retrieve "{kw}" +{len(newly_added_ids)} nodes',
@@ -2304,6 +2338,7 @@ class GraphAgent:
             progress = new_total > old_total
             if progress:
                 st["last_action"] = action
+                st["last_action_echo"] = action_orig_for_echo
                 self._log(
                     "action",
                     f"step={self._step_no} Hop {rel} rev={rev} +{len(union_results)} nodes",
@@ -2389,6 +2424,7 @@ class GraphAgent:
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
+            st["last_action_echo"] = action_orig_for_echo
             # ---- 事实记录 +（可选）严格写入 gate ----
             if self.detector and getattr(self.detector, "current_step", None):
                 cur_step = self.detector.current_step()
@@ -2424,6 +2460,7 @@ class GraphAgent:
             obs_text = f"Finish: {args_local.get('final answer','')}"
             st.pop("last_err_code", None)
             st["last_action"] = action
+            st["last_action_echo"] = action_orig_for_echo
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
@@ -2442,7 +2479,8 @@ class GraphAgent:
         """反思（上半步）：只要 Thought 一行。主体信息沿用旧版。"""
         last_choices = node.state.get("last_valid_obs", "")
         last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
-        last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
+        last_rec = node.state.get("last_action_echo") or node.state.get("last_action", {})
+        last_valid = json.dumps(last_rec, ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
 
         header = (
@@ -2476,13 +2514,15 @@ class GraphAgent:
         """反思（下半步）：只要 JSON，一行。把上一条反思 Thought 拼进上下文。"""
         last_choices = node.state.get("last_valid_obs", "")
         last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
-        last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
+        last_rec = node.state.get("last_action_echo") or node.state.get("last_action", {})
+        last_valid = json.dumps(last_rec, ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
 
         json_cheatsheet = (
             "JSON Quick Reference (single-line only):\n"
             '{"name":"RetrieveNode","args":{"keyword":"<keyword>"}}\n'
-            '{"name":"Hop","args":{"src":["<id>"],"rel":"<relation>","k":1,"reverse":false}}\n'
+            '{"name":"ForwardHop","args":{"src":["<id>"],"rel":"<relation>","k":1}}\n'
+            '{"name":"ReverseHop","args":{"src":["<id>"],"rel":"<relation>","k":1}}\n'
             '{"name":"NodeFeature","args":{"ids":["<id>"],"attr":"<feature-name>"}}\n'
             '{"name":"Finish","args":{"final answer":"<your final answer>"}}\n'
         )
@@ -2518,7 +2558,8 @@ class GraphAgent:
             lines = [
                 "JSON Quick Reference (single-line only):",
                 '{"name":"RetrieveNode","args":{"keyword":"<keyword>"}}',
-                '{"name":"Hop","args":{"src":["<id>"],"rel":"<relation>","k":1,"reverse":false}}',
+                '{"name":"ForwardHop","args":{"src":["<id>"],"rel":"<relation>","k":1}}',
+                '{"name":"ReverseHop","args":{"src":["<id>"],"rel":"<relation>","k":1}}',
                 '{"name":"NodeFeature","args":{"ids":["<id>"],"attr":"<feature-name>"}}',
                 '{"name":"Filter","args":{"from_set":"<set>","attr":"<attr>","op":"==","value":"<value>"}}',
                 '{"name":"OrderBy","args":{"from_set":"<set>","attr":"<attr>","dir":"ASC"}}',
@@ -2531,14 +2572,15 @@ class GraphAgent:
                 "Rules:",
                 "- Output exactly one JSON object on a single line (no code fences, no extra prose).",
                 '- Use double quotes only; "args" must be an object.',
-                "- Allowed names: RetrieveNode | Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish.",
+                "- Allowed names: RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish.",
                 "- Make the smallest change needed; do not repeat a previous action signature.",
             ]
             return "\n".join(lines)
 
         last_choices = node.state.get("last_valid_obs", "")
         last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
-        last_valid = json.dumps(node.state.get("last_action", {}), ensure_ascii=False)
+        last_rec = node.state.get("last_action_echo") or node.state.get("last_action", {})
+        last_valid = json.dumps(last_rec, ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
 
         _is_parse_err = (
@@ -2557,8 +2599,8 @@ class GraphAgent:
             f"1) Reflection (\u2264 {self.REASON_MAX} tokens): summarize what you did + why the last action failed + what to do next. No JSON here.\n"
             f"2) ONE corrected Action JSON (\u2264 {self.JSON_MAX} tokens), minified, single line, no code fences. Use exactly one of:\n"
             "   [What you CAN do next]\n"
-            "   • Allowed actions: Hop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | {retr_clause} | Finish\n"
-            "   • Hop: k=1; prefer relations with count>0.\n"
+            "   • Allowed actions: ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | {retr_clause} | Finish\n"
+            "   • ForwardHop/ReverseHop: k=1; prefer relations with count>0.\n"
             "   • NodeFeature: attr must be one of these keys for the chosen id(s): {feature_keys_by_id_compact}\n"
             "   • Do NOT repeat any past action signature.\n"
             "   • if you can call finish, call finish\n"

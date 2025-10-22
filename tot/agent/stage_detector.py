@@ -192,6 +192,26 @@ def _norm_step(s: Any) -> str:
     return " ".join(str(s).strip().split()).lower()
 
 
+# ---- Action normalization helpers ----
+
+def _normalize_actual_hop(actual: dict) -> dict:
+    """Convert ForwardHop/ReverseHop metadata to canonical Hop form."""
+    if not isinstance(actual, dict):
+        return actual
+    name = str(actual.get("name") or "").strip()
+    if name == "ForwardHop":
+        new_actual = dict(actual)
+        new_actual["name"] = "Hop"
+        new_actual["reverse"] = False
+        return new_actual
+    if name == "ReverseHop":
+        new_actual = dict(actual)
+        new_actual["name"] = "Hop"
+        new_actual["reverse"] = True
+        return new_actual
+    return actual
+
+
 # -------- Stage-key helpers ---------
 
 def _norm_id_sig(x: Any) -> Any:
@@ -991,6 +1011,8 @@ def _evaluate_meta(
     actual = meta.get("actual")
     if not isinstance(actual, dict):
         actual = {}
+    else:
+        actual = _normalize_actual_hop(actual)
     kind_raw = actual.get("kind") or step.get("kind") or ""
     kind = str(kind_raw).lower()
     members = meta.get("members")

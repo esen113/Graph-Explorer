@@ -66,20 +66,23 @@ At each step, follow the **Phase‑Contract** appended at the end of the prompt:
 • **ACTION** → output exactly **one** JSON object on a single line.
 • **REFLECTION** → output exactly two lines: `Reflection: ...` (≤2 sentences) + **one** corrected Action JSON.
 
-Currently you can use **Four** graph functions
+Currently you can use **Five** graph actions
 
 1. RetrieveNode{"keyword":"..."}
    ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
 
-2. Hop{"src":[ids], "rel":"REL", "k":1, "reverse":false}
-     if "reverse":true, it tries the inverse direction
+2. ForwardHop{"src":[ids], "rel":"REL", "k":1}
+   ↔ follow REL exactly as printed in the Observation (forward direction).
 
-3. NodeFeature{"id":"...","attr":"<feature_key>"} or NodeFeature{"ids":[...],"attr":"<feature_key>"}
+3. ReverseHop{"src":[ids], "rel":"REL", "k":1}
+   ↔ traverse the opposite direction of REL (use when you need the inverse, or after a maybe_you_need_reverse hint).
+
+4. NodeFeature{"id":"...","attr":"<feature_key>"} or NodeFeature{"ids":[...],"attr":"<feature_key>"}
    ↔ return the value of that feature for the node(s).
    When multiple ids are provided, the Observation prints:
    `NodeFeature results:\n[ID] <feature_key>: <value>` (missing values show as `<MISSING>`).
 
-4. Finish{"final answer":"..."}
+5. Finish{"final answer":"..."}
    ↔ output the answer and stop.
 
 Observation format:
@@ -95,11 +98,11 @@ Observation format:
 2. Inspect the Observation (relations & features) that came back.  
 3. **Decide** your next step:  
 
-   • Explore neighbours with `Hop{…}` or extract feature with NodeFeature{}.  
+   • Explore neighbours with `ForwardHop{…}` or `ReverseHop{…}` or extract a feature with NodeFeature{}.
    • If the Observation begins with  
-   `ERROR: maybe_you_need_reverse`  
-   → immediately retry the *same* Hop, toggling `"reverse"`.  
-   • After the **first successful Hop** you may do *one* extra `RetrieveNode` (e.g. to switch keywords) **before** hopping again.  
+   `ERROR: maybe_you_need_reverse`
+   → immediately retry the *same* relation using `ReverseHop`.
+   • After the **first successful ForwardHop/ReverseHop** you may do *one* extra `RetrieveNode` (e.g. to switch keywords) **before** hopping again.
 
 4. When you are sure of the answer, call `Finish{…}`.
 
@@ -108,16 +111,16 @@ Observation format:
 ### Rules & Tips
 
  1. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
- 2. After a `RetrieveNode`, the **very next Action** must be a `Hop` **or** `NodeFeature`. Two consecutive retrieves are forbidden 
- 5. `Hop{"k":…}` must be 1
+ 2. After a `RetrieveNode`, the **very next Action** must be a `ForwardHop` (or `ReverseHop`) **or** `NodeFeature`. Two consecutive retrieves are forbidden
+ 5. `ForwardHop`/`ReverseHop` must keep `"k" = 1`
  6. **Honor the Phase‑Contract at the end of the prompt.** Thought lines are plain text (no `{` or `}`); Action is single‑line JSON only.  
  7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** (≤ 2 sentences) and propose **one** new Action JSON to fix it.  
  Always give real IDs, not placeholders like `"id of X"`.
  If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.
  Keep Thoughts concise; reserve JSON only for Action lines.
- Every `Hop`’s **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
- – If the requested target appears under **Features** for the node → **do NOT Hop**; call **NodeFeature**.
- – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **Hop**.
+ Every `ForwardHop`/`ReverseHop` **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
+ – If the requested target appears under **Features** for the node → **do NOT ForwardHop/ReverseHop**; call **NodeFeature**.
+ – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **ForwardHop** or **ReverseHop**.
  - If the needed Feature value is already visible in the latest Observation (e.g., `name`), 
   do NOT call NodeFeature again for it.
 

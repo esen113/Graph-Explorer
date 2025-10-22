@@ -331,10 +331,15 @@ class PlanBuilder:
 
     def _emit(self, op: str, args: Dict[str, Any], produces: Optional[str], requires: List[str]):
         idx = len(self.text_steps)
-        # 文本格式化
+        # 文本格式化（仅显示名做 ForwardHop / ReverseHop；结构化 steps 仍写 HOP）
+        display_op = op
+        if op == "HOP":
+            display_op = "ForwardHop" if args.get("direction") == "fwd" else "ReverseHop"
+
         def fmt_args(op:str, args:Dict[str,Any]) -> str:
             if op == "HOP":
-                return f"{args['pred']}, {args['direction']}"
+                # 文本展示不再显式打印 direction
+                return f"{args['pred']}"
             if op == "FILTER" and args.get("attr") == "overlap":
                 a,b,c,d = args["value"]
                 return f"overlap(\"{a}\", \"{b}\", [\"{c}\", \"{d}\"])"
@@ -358,7 +363,7 @@ class PlanBuilder:
                 v = str(args["value"]).replace('"','\\"')
                 return f"\"{args['attr']}\", \"{args['op']}\", \"{v}\""
             return ", ".join([f"{k}={v}" for k,v in args.items()])
-        line = f"{idx}. {op}({fmt_args(op, args)})"
+        line = f"{idx}. {display_op}({fmt_args(op, args)})"
         if produces:
             line += f" → {produces}"
         self.text_steps.append(line)
