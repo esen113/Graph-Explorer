@@ -1,40 +1,49 @@
 # -*- coding: utf-8 -*-
 """
-sql2linear_pipeline.py — SPARQL 原生线性 Plan 输出版（L2 = 原生 SPARQL 线性 plan）
+sql2linear_pipeline.py — SPARQL 原生线性 plan + “极简 Gate” 可见 plan（8 原语）
 
-你会得到两种 plan：
-  L2_native_plan_text  —— “原生 SPARQL 线性 plan”（无语义改写，保真检查用）
-  plan_text            —— “可见 8 函数”简化展示（RETRIEVE/HOP/FILTER/...）
+你会得到两套 plan：
+  • L2_native_plan_text : 原生 SPARQL 线性 plan（无语义改写、保真核对）
+  • plan_text           : “可见 8 函数”plan（可执行/可读）
 
-依赖：Python 3.9+（无需额外安装）
+特性/规则：
+  - 支持 ns:m.* 与 ns:g.* 常量
+  - Property Path 的 ^ 与 / 静态展开；顶层 UNION + 后缀约束反分配
+  - EXISTS / NOT EXISTS → 半/反连接（不再 gate）
+  - 识别 “NOT EXISTS || EXISTS” 时间窗 → FILTER("overlap", (from,to,L,R))
+  - ORDER BY … LIMIT 支持跨跳键（BFS 到 owner 再回流）
+  - FILTER (?x != ns:CONST) → 合流后全局一次 DIFF（常量池复用）
+  - var!=var 默认不 gate（ignore_var_neq=True）；如需严格可置 False
+  - 仅对 Path 的 | ? * + gate（^ 与 / 已展开）
+  - 末尾带轻量 COUNT 标记（答案阶段渲染用；不引入新原语）
+
+依赖：Python 3.9+（无需第三方包）
 """
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Set
 import re
 import collections
 
 # ==============================
-# 0) 可选：图目录（只用于渲染友好）
+# 0) 目录/渲染辅助
 # ==============================
 @dataclass
 class GraphCatalog:
-    # 反向关系 → 正向关系 的可读性映射（渲染时把 ReverseHop 友好显示成 ForwardHop）
-    reverse_map: Dict[str, str] = field(default_factory=dict)
-    type_predicate: str = "common.topic.notable_types"  # 数据集中常见的类型谓词
+    reverse_map: Dict[str, str] = field(default_factory=dict)   # 渲染 ReverseHop → ForwardHop
+    type_predicate: str = "common.topic.notable_types"
     name_predicate: str = "type.object.name"
 
 # ==============================
-# 1) 轻量 SPARQL AST（覆盖 WebQSP 常见结构）
+# 1) 轻量 SPARQL AST（覆盖 WebQSP 常见结构 + 顶层 UNION）
 # ==============================
 SPARQL_VAR_RE = re.compile(r"\?[A-Za-z0-9_]+")
-
-# 三元组：支持（常量/变量）×（常量/变量）
+# 支持 ns:m.* 与 ns:g.*
 TRIPLE_RE = re.compile(
-    r"(?P<s>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+))\s+"
+    r"(?P<s>(?:\?[A-Za-z0-9_]+|ns:(?:m|g)\.[A-Za-z0-9_]+))\s+"
     r"(?P<p>ns:[A-Za-z0-9_.]+)\s+"
-    r"(?P<o>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+|\".*?\"(?:\^\^xsd:[A-Za-z:]+)?))\s*\."
+    r"(?P<o>(?:\?[A-Za-z0-9_]+|ns:(?:m|g)\.[A-Za-z0-9_]+|\".*?\"(?:@[A-Za-z\-]+|\^\^xsd:[A-Za-z:]+)?))\s*\."
 )
 
 @dataclass
@@ -50,66 +59,182 @@ class SparqlAST:
     binds: List[Tuple[str,str]]
     values: Dict[str, List[str]]
     filters: List[FilterAST]
-    order: List[Tuple[str,str]]   # [(" ?v ", "ASC|DESC")]
+    order: List[Tuple[str,str]]        # [(expr_text, "ASC|DESC")]
     limit: Optional[int]
     select_vars: List[str]
     distinct: bool
+    unions: List["SparqlAST"]          # 顶层 UNION 的各分支（若非 union，则为空）
 
-def _extract_block(body: str, start_idx: int) -> Tuple[str,int]:
-    """提取从 body[start_idx]=='{' 开始的 { ... } 块（含嵌套），返回 (inside, end_pos)"""
+def _extract_block(body: str, start_idx: int) -> Tuple[str, int]:
     assert body[start_idx] == "{"
-    depth, i, n = 1, start_idx+1, len(body)
-    out=[]
-    while i<n and depth>0:
-        c=body[i]
-        if c=="{": depth+=1
-        elif c=="}": depth-=1
-        if depth>0: out.append(c)
-        i+=1
+    depth, i, n = 1, start_idx + 1, len(body)
+    out = []
+    while i < n and depth > 0:
+        c = body[i]
+        if c == "{": depth += 1
+        elif c == "}": depth -= 1
+        if depth > 0: out.append(c)
+        i += 1
     return "".join(out), i
 
 def _extract_where_body(sparql: str) -> str:
     m = re.search(r"\bWHERE\b", sparql, re.I)
     if not m: return ""
     j = sparql.find("{", m.end())
-    if j<0: return ""
+    if j < 0: return ""
     inside, _ = _extract_block(sparql, j)
     return inside
 
+# ----- 顶层 UNION + 后缀约束反分配：({A} UNION {B}) ⋈ R => {A⋈R} UNION {B⋈R} -----
+def _desugar_union_join(where_body: str) -> str:
+    s = where_body
+    i, n = 0, len(s)
+    blocks = []
+    start = None
+    while i < n:
+        while i < n and s[i].isspace(): i += 1
+        if i >= n: break
+        if s[i] == "{":
+            if start is None: start = i
+            blk, j = _extract_block(s, i)
+            blocks.append(blk)
+            i = j
+            k = i
+            while k < n and s[k].isspace(): k += 1
+            if s[k:k+5].upper() == "UNION":
+                i = k + 5
+                continue
+            else:
+                blocks = []
+                break
+        else:
+            break
+    if len(blocks) >= 2:
+        rest = s[i:].strip()
+        rebuilt = " UNION ".join(["{ " + b + (" " + rest if rest else "") + " }" for b in blocks])
+        return rebuilt
+    return where_body
+
+# ----- Property Path（/^ 与 /）的最小静态展开 -----
+_TP_WITH_PATH = re.compile(
+    r"(?P<s>(?:\?[A-Za-z0-9_]+|ns:(?:m|g)\.[A-Za-z0-9_]+))\s+"
+    r"(?P<p>(?:\^?ns:[A-Za-z0-9_.]+)(?:/(?:\^?ns:[A-Za-z0-9_.]+))*)\s+"
+    r"(?P<o>(?:\?[A-Za-z0-9_]+|ns:(?:m|g)\.[A-Za-z0-9_]+|\".*?\"(?:@[A-Za-z\-]+|\^\^xsd:[A-Za-z:]+)?))\s*\."
+)
+
+def _expand_paths_basic(where_body: str) -> str:
+    counter = 0
+    out_lines = []
+    i = 0
+    n = len(where_body)
+    while i < n:
+        m = _TP_WITH_PATH.search(where_body, i)
+        if not m:
+            out_lines.append(where_body[i:])
+            break
+        out_lines.append(where_body[i:m.start()])
+        s = m.group("s").strip()
+        o = m.group("o").strip()
+        p = m.group("p").strip()
+        toks = p.split("/")
+        has_hat = any(t.startswith("^") for t in toks)
+        if len(toks) == 1 and not has_hat:
+            out_lines.append(m.group(0))
+            i = m.end()
+            continue
+        prev = s
+        for j, t in enumerate(toks):
+            is_last = (j == len(toks) - 1)
+            if t.startswith("^"):
+                pred = t[1:]
+                obj = o if is_last else f"?_pp{counter}"; counter += (0 if is_last else 1)
+                out_lines.append(f"{obj} {pred} {prev} . ")
+                prev = obj
+            else:
+                pred = t
+                obj = o if is_last else f"?_pp{counter}"; counter += (0 if is_last else 1)
+                out_lines.append(f"{prev} {pred} {obj} . ")
+                prev = obj
+        i = m.end()
+    return "".join(out_lines)
+
+def _split_union_blocks(where_body: str) -> List[str]:
+    blocks: List[str] = []
+    i, n = 0, len(where_body)
+    while i < n:
+        while i < n and where_body[i].isspace(): i += 1
+        if i >= n: break
+        if where_body[i] == "{":
+            blk, j = _extract_block(where_body, i); blocks.append(blk); i = j
+            k = i
+            while k < n and where_body[k].isspace(): k += 1
+            if where_body[k:k+5].upper() == "UNION": i = k + 5
+        else:
+            blocks = [where_body]; break
+    return blocks if len(blocks) >= 2 else [where_body]
+
 def parse_sparql(s: str) -> SparqlAST:
-    body = _extract_where_body(s)
-    triples=[]
-    for m in TRIPLE_RE.finditer(body):
+    where = _extract_where_body(s)
+    # 先把 /^ 与 / 做静态展开
+    where = _expand_paths_basic(where)
+    # 再把顶层 UNION + 后缀约束反分配，避免变量串腔
+    where = _desugar_union_join(where)
+    union_blocks = _split_union_blocks(where)
+
+    if len(union_blocks) >= 2:
+        branches = [parse_sparql(f"SELECT ?x WHERE {{{blk}}}") for blk in union_blocks]
+        order = []
+        mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I | re.S)
+        if mo:
+            tail = mo.group(1)
+            for k in re.finditer(r"(DESC|ASC)?\s*\(\s*(?P<inner>.+?)\s*\)", tail, re.I):
+                order.append((k.group("inner"), (k.group(1) or "ASC").upper()))
+        ml = re.search(r"LIMIT\s+(\d+)", s, re.I)
+        limit = int(ml.group(1)) if ml else None
+        msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
+        sel_vars = SPARQL_VAR_RE.findall(msel.group("vs") or "") if msel else []
+        distinct = bool(msel and msel.group(1))
+        return SparqlAST(
+            triples=[], optionals=[], minus=[], binds=[], values={}, filters=[],
+            order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct,
+            unions=branches
+        )
+
+    triples: List[Tuple[str,str,str]] = []
+    for m in TRIPLE_RE.finditer(where):
         triples.append((m.group("s"), m.group("p").replace("ns:",""), m.group("o")))
 
-    optionals=[]; minus=[]; binds=[]; values={}; filters=[]
-    i=0; n=len(body)
-    while i<n:
-        rest=body[i:]
-        U=rest.lstrip().upper()
+    optionals: List[SparqlAST] = []
+    minus: List[SparqlAST] = []
+    binds: List[Tuple[str,str]] = []
+    values: Dict[str, List[str]] = {}
+    filters: List[FilterAST] = []
+
+    i, n = 0, len(where)
+    while i < n:
+        rest = where[i:]; U = rest.lstrip().upper()
 
         if U.startswith("OPTIONAL"):
             j = i + rest.upper().find("{")
-            blk, k = _extract_block(body, j)
+            blk, k = _extract_block(where, j)
             optionals.append(parse_sparql(f"SELECT ?x WHERE {{{blk}}}"))
             i = k; continue
 
         if U.startswith("MINUS"):
             j = i + rest.upper().find("{")
-            blk, k = _extract_block(body, j)
+            blk, k = _extract_block(where, j)
             minus.append(parse_sparql(f"SELECT ?x WHERE {{{blk}}}"))
             i = k; continue
 
         if U.startswith("FILTER"):
-            open_p = body.find("(", i)
-            depth, k = 1, open_p+1
-            expr=[]
-            while k<n and depth>0:
-                c=body[k]
-                if c=="(": depth+=1
-                elif c==")": depth-=1
-                if depth>0: expr.append(c)
-                k+=1
+            open_p = where.find("(", i)
+            depth, k = 1, open_p+1; expr=[]
+            while k < n and depth > 0:
+                c = where[k]
+                if c == "(": depth += 1
+                elif c == ")": depth -= 1
+                if depth > 0: expr.append(c)
+                k += 1
             expr_txt = "".join(expr).strip()
             if re.match(r"NOT\s+EXISTS\s*\{", expr_txt, re.I):
                 j2 = expr_txt.upper().find("{")
@@ -128,7 +253,7 @@ def parse_sparql(s: str) -> SparqlAST:
             binds.append((m_bind.group(1).strip(), m_bind.group(2)))
             i += rest.find(m_bind.group(0)) + len(m_bind.group(0)); continue
 
-        m_vals = re.search(r"VALUES\s+(\?[A-Za-z0-9_]+)\s*\{(.*?)\}", rest, re.I|re.S)
+        m_vals = re.search(r"VALUES\s+(\?[A-Za-z0-9_]+)\s*\{(.*?)\}", rest, re.I | re.S)
         if m_vals:
             var = m_vals.group(1); vals = re.findall(r"\"(.*?)\"", m_vals.group(2))
             if vals: values[var] = vals
@@ -136,71 +261,61 @@ def parse_sparql(s: str) -> SparqlAST:
 
         i += 1
 
-    order=[]
-    mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I|re.S)
+    order = []
+    mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I | re.S)
     if mo:
         tail = mo.group(1)
-        for k in re.finditer(r"(DESC|ASC)?\s*\(\s*(\?[A-Za-z0-9_]+)\s*\)", tail, re.I):
-            order.append((k.group(2), (k.group(1) or "ASC").upper()))
+        for k in re.finditer(r"(DESC|ASC)?\s*\(\s*(?P<inner>.+?)\s*\)", tail, re.I):
+            order.append((k.group("inner"), (k.group(1) or "ASC").upper()))
     ml = re.search(r"LIMIT\s+(\d+)", s, re.I)
     limit = int(ml.group(1)) if ml else None
-
-    msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I|re.S)
+    msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
     sel_vars = SPARQL_VAR_RE.findall(msel.group("vs") or "") if msel else []
     distinct = bool(msel and msel.group(1))
 
     return SparqlAST(
-        triples=triples, optionals=optionals, minus=minus,
-        binds=binds, values=values, filters=filters,
-        order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct
+        triples=triples, optionals=optionals, minus=minus, binds=binds, values=values, filters=filters,
+        order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct, unions=[]
     )
 
 # ==============================
-# 2) L2：SPARQL 原生线性 Plan（无改写）
+# 2) L2：原生线性 plan（保真）
 # ==============================
 @dataclass
 class NativeStep:
-    op: str                 # TRIPLE / OPTIONAL / MINUS / FILTER / EXISTS / NOT_EXISTS / BIND / VALUES / UNION / DISTINCT / ORDER / LIMIT / PROJECT
-    args: Dict[str, Any]    # 参数（如 {s,p,o}、{expr}、{var,values}、{key,dir} 等）
+    op: str
+    args: Dict[str, Any]
     children: List["NativeStep"] = field(default_factory=list)
 
 def build_sparql_native_linear(sa: SparqlAST) -> List[NativeStep]:
     steps: List[NativeStep] = []
-
-    # 1) BGP：三元组逐条保留为 TRIPLE
-    for (s,p,o) in sa.triples:
-        steps.append(NativeStep("TRIPLE", {"s": s, "p": p, "o": o}))
-
-    # 2) OPTIONAL / MINUS：递归拉直，保留子块
-    for sub in sa.optionals:
-        steps.append(NativeStep("OPTIONAL", {}, children=build_sparql_native_linear(sub)))
-    for sub in sa.minus:
-        steps.append(NativeStep("MINUS", {}, children=build_sparql_native_linear(sub)))
-
-    # 3) FILTER（区分 exists/not_exists/raw）
-    for f in sa.filters:
-        if f.kind == "exists":
-            steps.append(NativeStep("EXISTS", {}, children=build_sparql_native_linear(f.payload)))
-        elif f.kind == "not_exists":
-            steps.append(NativeStep("NOT_EXISTS", {}, children=build_sparql_native_linear(f.payload)))
-        else:
-            steps.append(NativeStep("FILTER", {"expr": f.payload}))
-
-    # 4) BIND / VALUES
-    for (expr, var) in sa.binds:
-        steps.append(NativeStep("BIND", {"expr": expr, "var": var}))
-    if sa.values:
-        steps.append(NativeStep("VALUES", {"values": sa.values}))
-
-    # 5) DISTINCT / ORDER / LIMIT / PROJECT（显示需求）
+    if sa.unions:
+        ch = [build_sparql_native_linear(x) for x in sa.unions]
+        steps.append(NativeStep("UNION", {}, children=[NativeStep("BLOCK", {}, children=c) for c in ch]))
+    else:
+        for (s, p, o) in sa.triples:
+            steps.append(NativeStep("TRIPLE", {"s": s, "p": p, "o": o}))
+        for sub in sa.optionals:
+            steps.append(NativeStep("OPTIONAL", {}, children=build_sparql_native_linear(sub)))
+        for sub in sa.minus:
+            steps.append(NativeStep("MINUS", {}, children=build_sparql_native_linear(sub)))
+        for f in sa.filters:
+            if f.kind == "exists":
+                steps.append(NativeStep("EXISTS", {}, children=build_sparql_native_linear(f.payload)))
+            elif f.kind == "not_exists":
+                steps.append(NativeStep("NOT_EXISTS", {}, children=build_sparql_native_linear(f.payload)))
+            else:
+                steps.append(NativeStep("FILTER", {"expr": f.payload}))
+        for (expr, var) in sa.binds:
+            steps.append(NativeStep("BIND", {"expr": expr, "var": var}))
+        if sa.values:
+            steps.append(NativeStep("VALUES", {"values": sa.values}))
     if sa.distinct:
         steps.append(NativeStep("DISTINCT", {}))
-    for (v, dir_) in sa.order:
-        steps.append(NativeStep("ORDER", {"key": v, "dir": dir_}))
+    for (expr, dir_) in sa.order:
+        steps.append(NativeStep("ORDER", {"key": expr, "dir": dir_}))
     if sa.limit is not None:
         steps.append(NativeStep("LIMIT", {"k": sa.limit}))
-
-    # 6) PROJECT（保持 SELECT 变量）
     steps.append(NativeStep("PROJECT", {"vars": sa.select_vars or ["?x"]}))
     return steps
 
@@ -210,7 +325,7 @@ def render_native_plan_text(steps: List[NativeStep], indent: int = 0) -> str:
     for st in steps:
         if st.op == "TRIPLE":
             out.append(f"{pad}- TRIPLE  {st.args['s']}  {st.args['p']}  {st.args['o']}")
-        elif st.op in ("OPTIONAL", "MINUS", "EXISTS", "NOT_EXISTS"):
+        elif st.op in ("OPTIONAL","MINUS","EXISTS","NOT_EXISTS"):
             out.append(f"{pad}- {st.op}")
             out.append(render_native_plan_text(st.children, indent+1))
         elif st.op == "FILTER":
@@ -218,8 +333,12 @@ def render_native_plan_text(steps: List[NativeStep], indent: int = 0) -> str:
         elif st.op == "BIND":
             out.append(f"{pad}- BIND    ({st.args.get('expr')}) AS {st.args.get('var')}")
         elif st.op == "VALUES":
-            kv = " ".join([f"{k} {{ {', '.join(map(str,v))} }}" for k,v in st.args.get("values",{}).items()])
-            out.append(f"{pad}- VALUES  {kv}")
+            def _fmt_vals(d): return " ".join([f"{k} {{ {', '.join(v)} }}" for k,v in (d or {}).items()])
+            out.append(f"{pad}- VALUES  { _fmt_vals(st.args.get('values')) }")
+        elif st.op == "UNION":
+            out.append(f"{pad}- UNION")
+            for ch in st.children:
+                out.append(render_native_plan_text(ch.children, indent+1))
         elif st.op == "DISTINCT":
             out.append(f"{pad}- DISTINCT")
         elif st.op == "ORDER":
@@ -233,7 +352,30 @@ def render_native_plan_text(steps: List[NativeStep], indent: int = 0) -> str:
     return "\n".join(out)
 
 # ==============================
-# 3) L3b：可见 8 函数（演示；非强制）
+# 3) Gate 判定
+# ==============================
+@dataclass
+class GateDecision:
+    ok: bool
+    reasons: List[str]
+
+def _has_property_path(raw: str) -> bool:
+    # 仅对 | ? * + 的 Path 形式 Gate；^ 与 / 已静态展开
+    return bool(re.search(r"\sns:[^\s\)\}]+[\|\?\*\+]", raw))
+
+def decide_gate(sparql_text: str, sa: SparqlAST, *, check_property_path: bool = True, ignore_var_neq: bool = True) -> GateDecision:
+    reasons: List[str] = []
+    # 不再因 EXISTS/NOT_EXISTS gate —— 可见层已支持
+    if not ignore_var_neq:
+        raw_filters = [f.payload for f in sa.filters if f.kind == "raw"]
+        if any(re.search(r"\?[A-Za-z0-9_]+\s*!=\s*\?[A-Za-z0-9_]+", str(x)) for x in raw_filters):
+            reasons.append("var!=var")
+    if check_property_path and _has_property_path(sparql_text):
+        reasons.append("property_path")
+    return GateDecision(ok=(len(reasons)==0), reasons=reasons)
+
+# ==============================
+# 4) L3b：可见 8 原语 plan（常量池 + 全局 DIFF & 字面量半连接 & FILTER 解析）
 # ==============================
 @dataclass
 class Step:
@@ -243,133 +385,388 @@ class Step:
     requires: List[str]
 
 def _new_sid(counter: Dict[str,int]) -> str:
-    i=counter.get("i",0); counter["i"]=i+1; return f"S{i}"
+    i = counter.get("i", 0); counter["i"] = i+1; return f"S{i}"
 
-def _is_mid(x: str) -> bool: return isinstance(x,str) and x.startswith("ns:m.")
-def _mid_value(x: str) -> str: return x.replace("ns:","") if x.startswith("ns:") else x
-def _var(x: str) -> bool: return isinstance(x,str) and x.startswith("?")
+def _is_mid(x: str) -> bool: return isinstance(x,str) and (x.startswith("ns:m.") or x.startswith("ns:g."))
+def _mid_val(x: str) -> str: return x.replace("ns:","") if x.startswith("ns:") else x
+def _is_var(x: str) -> bool: return isinstance(x,str) and x.startswith("?")
+def _first_var_in_expr(expr: str) -> Optional[str]:
+    m = re.search(r"\?[A-Za-z0-9_]+", expr or ""); return m.group(0) if m else None
 
-def _bfs_path(var_edges: List[Tuple[str,str,str]], src: str, dst: str) -> Optional[List[Tuple[str,str]]]:
-    # 变量图上 BFS（只用于展示 HOP 路径）
-    adj=collections.defaultdict(list)
-    for u,p,v in var_edges:
-        adj[u].append((v,p,"fwd")); adj[v].append((u,p,"rev"))
-    q=collections.deque([src]); prev={src:None}; pe={}
-    while q:
-        u=q.popleft()
-        if u==dst: break
-        for (w,p,d) in adj.get(u,[]):
-            if w in prev: continue
-            prev[w]=u; pe[(u,w)]=(p,d); q.append(w)
-    if dst not in prev: return None
-    seq=[]; cur=dst
-    while prev[cur] is not None:
-        u=prev[cur]; p,d = pe[(u,cur)]
-        seq.append((p,d)); cur=u
-    return list(reversed(seq))
+_LIT_RE = re.compile(r'^"(.*?)"(?:@[A-Za-z\-]+|\^\^xsd:[A-Za-z:]+)?$')
+def _strip_literal(o: str) -> Optional[str]:
+    m = _LIT_RE.match(o or ""); return m.group(1) if m else None
 
-def visible_plan_from_sparql(sa: SparqlAST, catalog: GraphCatalog) -> List[Step]:
-    steps: List[Step] = []
-    counter={"i":0}
+# —— 从 FILTER 中抽取 “变量 vs 字面量” 比较（含 xsd:*()）——
+_VAR = r"\?[A-Za-z0-9_]+"
+_LIT = r'"[^"]*"(?:\^\^xsd:[A-Za-z:]+|@[A-Za-z\-]+)?'
+_CAST = r"xsd:[A-Za-z_]+\s*\(\s*(?P<var>%s)\s*\)" % _VAR
+
+def _extract_var_lit_filters(filters: List[FilterAST]) -> List[Tuple[str,str,str]]:
+    out: List[Tuple[str,str,str]] = []
+    for f in filters:
+        if getattr(f, "kind", "") != "raw": 
+            continue
+        expr = str(f.payload or "")
+        m = re.search(rf"({_CAST})\s*(=|!=|<=|>=|<|>)\s*({_LIT})", expr, re.I)
+        if m:
+            out.append((m.group("var"), m.group(2), m.group(3))); continue
+        m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*xsd:[A-Za-z_]+\(\s*({_LIT})\s*\)", expr, re.I)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3))); continue
+        m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*({_LIT})", expr, re.I)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3))); continue
+        m = re.search(rf"({_LIT})\s*(=|!=|<=|>=|<|>)\s*({_VAR})", expr, re.I)
+        if m:
+            op = m.group(2)
+            if op == "<": op = ">"
+            elif op == ">": op = "<"
+            elif op == "<=": op = ">="
+            elif op == ">=": op = "<="
+            out.append((m.group(3), op, m.group(1))); continue
+    return out
+
+@dataclass
+class BuildCtx:
+    counter: Dict[str,int]
+    steps: List[Step]
+    const_pool: Dict[str,str] = field(default_factory=dict)   # mid -> alias
+    post_diff_set: Set[str] = field(default_factory=set)      # mids（不带 ns:）
+
+    def get_const_alias(self, mid: str) -> str:
+        m = _mid_val(mid)
+        if m not in self.const_pool:
+            a = _new_sid(self.counter)
+            self.steps.append(Step("RETRIEVE", {"mid": m}, a, []))
+            self.const_pool[m] = a
+        return self.const_pool[m]
+
+def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
+                         time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None
+                         ) -> Tuple[Optional[str], Dict[str,str], List[Tuple[str,str,str]]]:
+
     target = (sa.select_vars[0] if sa.select_vars else "?x")
     triples = list(sa.triples)
+    steps = ctx.steps; counter = ctx.counter
 
-    anchors=[]   # (mid, pred, dir, bind_var)
-    var_edges=[]
+    anchors: List[Tuple[str,str,str,str]] = []      # (mid, pred, dir, bind_var)
+    var_edges: List[Tuple[str,str,str]] = []        # (u, pred, v)
+    var_from_pred: Dict[str,str] = {}               # ?x p ?v  ->  {?v: p}
+    literal_triples: List[Tuple[str,str,str]] = []  # (s, pred, lit_str)
+    value_to_owner: Dict[str, Tuple[str,str]] = {}  # ?valVar -> (ownerVar, ownerPred)
+
     for (s,p,o) in triples:
-        if _is_mid(s) and _var(o): anchors.append((s,p,"fwd",o))
-        elif _var(s) and _is_mid(o): anchors.append((o,p,"rev",s))
-        elif _var(s) and _var(o): var_edges.append((s,p,o))
+        if _is_mid(s) and _is_var(o):
+            anchors.append((s,p,"fwd",o))
+            if s == target: var_from_pred[o] = p
+        elif _is_var(s) and _is_mid(o):
+            anchors.append((o,p,"rev",s))
+        elif _is_var(s) and _is_var(o):
+            var_edges.append((s,p,o))
+            if s == target: var_from_pred[o] = p
+            value_to_owner[o] = (s,p)
+        elif o.startswith('"'):
+            literal_triples.append((s,p,o))
 
-    branch=[]
+    def bfs_path(src: str, dst: str) -> Optional[List[Tuple[str,str]]]:
+        adj = collections.defaultdict(list)
+        for u,pp,v in var_edges:
+            adj[u].append((v,pp,"fwd")); adj[v].append((u,pp,"rev"))
+        q = collections.deque([src]); prev={src:None}; pe={}
+        while q:
+            u=q.popleft()
+            if u==dst: break
+            for (w,pp,dd) in adj.get(u,[]):
+                if w in prev: continue
+                prev[w]=u; pe[(u,w)]=(pp,dd); q.append(w)
+        if dst not in prev: return None
+        seq=[]; cur=dst
+        while prev[cur] is not None:
+            u=prev[cur]; pp,dd=pe[(u,cur)]
+            seq.append((pp,dd)); cur=u
+        seq.reverse(); return seq
+
+    # 常量互斥收集（全部放到尾部一次 DIFF）
+    for f in sa.filters:
+        if f.kind == "raw":
+            m = re.search(r"\?x\s*!=\s*ns:(m\.[A-Za-z0-9_]+)", str(f.payload))
+            if m: ctx.post_diff_set.add(m.group(1))
+
+    # 生成锚分支（常量复用常量池）
+    branch_out_aliases: List[str] = []
     for (mid,pred,dir_,bind_v) in anchors:
-        a = _new_sid(counter); steps.append(Step("RETRIEVE", {"mid": _mid_value(mid)}, a, []))
-        b = _new_sid(counter); steps.append(Step("HOP", {"pred": pred, "direction": dir_}, b, [a]))
-        cur, cur_var = b, bind_v
+        a = ctx.get_const_alias(mid)
+        b = _new_sid(counter)
+        steps.append(Step("HOP", {"pred": pred, "direction": dir_}, b, [a]))
+        cur_alias = b; cur_var = bind_v
         if cur_var != target:
-            path = _bfs_path(var_edges, cur_var, target)
+            path = bfs_path(cur_var, target)
             if path:
                 for (pp,dd) in path:
-                    nb=_new_sid(counter); steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
-                    cur = nb
-                cur_var = target
-        branch.append(cur)
+                    nb = _new_sid(counter)
+                    steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur_alias]))
+                    cur_alias = nb
+        branch_out_aliases.append(cur_alias)
 
-    # 多锚合流（INTERSECT）
-    if len(branch) >= 2:
-        nb=_new_sid(counter); steps.append(Step("INTERSECT", {"sets": branch}, nb, branch))
-        out_alias = nb
-    elif len(branch)==1:
-        out_alias = branch[0]
+    # 若无锚，尝试 (?x p mid) 反向作为足迹
+    if not branch_out_aliases:
+        for (s,p,o) in triples:
+            if s==target and _is_mid(o):
+                an = ctx.get_const_alias(o)
+                bn = _new_sid(counter)
+                steps.append(Step("HOP", {"pred": p, "direction": "rev"}, bn, [an]))
+                branch_out_aliases.append(bn); break
+
+    # 合流
+    out_alias: Optional[str] = None
+    if len(branch_out_aliases) >= 2:
+        u = _new_sid(counter)
+        steps.append(Step("INTERSECT", {"sets": branch_out_aliases}, u, branch_out_aliases))
+        out_alias = u
+    elif len(branch_out_aliases) == 1:
+        out_alias = branch_out_aliases[0]
+
+    # —— 三元组对象字面量：半连接模板 / 直接 FILTER —— 
+    if out_alias:
+        for (s,q_pred,lit) in literal_triples:
+            lit_val = _strip_literal(lit)
+            if lit_val is None: continue
+            if s == target:
+                nf=_new_sid(counter)
+                steps.append(Step("FILTER", {"attr": q_pred, "op":"==", "value": lit_val}, nf, [out_alias]))
+                out_alias = nf
+            elif _is_var(s):
+                path = bfs_path(target, s)
+                if not path: continue
+                cur = out_alias
+                for (pp,dd) in path:
+                    nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+                nf=_new_sid(counter)
+                steps.append(Step("FILTER", {"attr": q_pred, "op":"==", "value": lit_val}, nf, [cur]))
+                back=nf
+                for (pp,dd) in reversed(path):
+                    nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                    steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+                ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
+                out_alias = ni
+
+    # —— FILTER 中 “变量 vs 字面量” 比较（含 xsd:*()） → 半连接模板 —— 
+    if out_alias:
+        for (v,op,lit) in _extract_var_lit_filters(sa.filters):
+            if v not in value_to_owner: continue
+            owner, q_pred = value_to_owner[v]
+            lit_val = _strip_literal(lit) or lit.strip('"')
+            if owner == target:
+                nf=_new_sid(counter)
+                steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
+                out_alias = nf
+            else:
+                path = bfs_path(target, owner)
+                if not path: continue
+                cur = out_alias
+                for (pp,dd) in path:
+                    nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+                nf=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [cur]))
+                back=nf
+                for (pp,dd) in reversed(path):
+                    nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                    steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+                ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
+                out_alias = ni
+
+    # ------- 时间窗（NOT EXISTS || EXISTS）→ overlap 半连接模板 -------
+    if out_alias and time_windows:
+        for (owner, base, start_pred, end_pred, L, R) in (time_windows or []):
+            if owner == target:
+                nf = _new_sid(counter)
+                steps.append(Step("FILTER", {"attr":"overlap", "op":"", "value": (start_pred, end_pred, L, R)}, nf, [out_alias]))
+                out_alias = nf
+            else:
+                path = bfs_path(target, owner)
+                if not path: continue
+                cur = out_alias
+                for (pp,dd) in path:
+                    nb = _new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur = nb
+                nf = _new_sid(counter)
+                steps.append(Step("FILTER", {"attr":"overlap", "op":"", "value": (start_pred, end_pred, L, R)}, nf, [cur]))
+                back = nf
+                for (pp,dd) in reversed(path):
+                    nb = _new_sid(counter); rev = "rev" if dd=="fwd" else "fwd"
+                    steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back = nb
+                ni = _new_sid(counter)
+                steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
+                out_alias = ni
+
+    # —— ORDER BY + TOPK（支持跨跳：一跳失败则走 owner 路径） —— 
+    if out_alias and sa.order and sa.limit:
+        expr, dir_ = sa.order[0]
+        var = _first_var_in_expr(expr or "")
+        attr = var_from_pred.get(var or "", None)
+        if attr:
+            s_ord=_new_sid(counter); steps.append(Step("ORDER_BY", {"attr": attr, "dir": dir_}, s_ord, [out_alias])); out_alias=s_ord
+            s_top=_new_sid(counter); steps.append(Step("TOPK", {"k": int(sa.limit)}, s_top, [out_alias])); out_alias=s_top
+        else:
+            if var and var in value_to_owner:
+                owner, owner_pred = value_to_owner[var]
+                path = bfs_path(target, owner)
+                if path:
+                    cur = out_alias
+                    for (pp,dd) in path:
+                        nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+                    so=_new_sid(counter); steps.append(Step("ORDER_BY", {"attr": owner_pred, "dir": dir_}, so, [cur]))
+                    back=so
+                    for (pp,dd) in reversed(path):
+                        nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                        steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+                    si=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, si, [out_alias, back])); out_alias=si
+                    st=_new_sid(counter); steps.append(Step("TOPK", {"k": int(sa.limit)}, st, [out_alias])); out_alias=st
+
+    return out_alias, var_from_pred, var_edges
+
+def build_visible_plan(sa: SparqlAST, catalog: GraphCatalog, *,
+                       time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None) -> List[Step]:
+    counter={"i":0}; steps: List[Step]=[]
+    ctx = BuildCtx(counter=counter, steps=steps)
+
+    if sa.unions:
+        branch_aliases: List[str] = []
+        for br in sa.unions:
+            tail, _, _ = _visible_from_branch(br, catalog, ctx=ctx, time_windows=time_windows)
+            if tail: branch_aliases.append(tail)
+        if len(branch_aliases) >= 2:
+            u=_new_sid(counter); steps.append(Step("UNION", {"sets": branch_aliases}, u, branch_aliases)); tail=u
+        elif len(branch_aliases) == 1:
+            tail = branch_aliases[0]
+        else:
+            tail = None
     else:
-        out_alias = None
+        tail, _, _ = _visible_from_branch(sa, catalog, ctx=ctx, time_windows=time_windows)
 
-    if out_alias is None:
-        # 极端兜底：无常量锚，仅挂一个 NodeFeature
-        out_alias = "S0"
+    # 处理 EXISTS / NOT EXISTS（半连接/反半连接）
+    if tail:
+        for f in getattr(sa, "filters", []):
+            if f.kind in ("exists","not_exists"):
+                sub_tail, _, _ = _visible_from_branch(f.payload, catalog, ctx=ctx, time_windows=time_windows)
+                if sub_tail:
+                    if f.kind == "exists":
+                        si=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[tail, sub_tail]}, si, [tail, sub_tail])); tail=si
+                    else:
+                        sd=_new_sid(counter); steps.append(Step("DIFF", {"sets":[tail, sub_tail]}, sd, [tail, sub_tail])); tail=sd
 
-    # 末尾展示
-    steps.append(Step("NODE_FEATURE", {"attr":"name","scope":"to"}, "Ans", [out_alias]))
+    # 全局一次化：?x != ns:CONST
+    if tail and ctx.post_diff_set:
+        const_aliases = [ctx.get_const_alias(m) for m in sorted(ctx.post_diff_set)]
+        if len(const_aliases) >= 2:
+            u=_new_sid(counter); steps.append(Step("UNION", {"sets": const_aliases}, u, const_aliases)); s_const=u
+        else:
+            s_const = const_aliases[0]
+        s_diff=_new_sid(counter); steps.append(Step("DIFF", {"sets":[tail, s_const]}, s_diff, [tail, s_const])); tail=s_diff
+
+    steps.append(Step("NODE_FEATURE", {"attr":"name","scope":"to"}, "Ans", [tail or "S0"]))
     return steps
 
 def render_visible_text(steps: List[Step], catalog: GraphCatalog) -> str:
     lines=[]
     for i,s in enumerate(steps):
-        if s.op=="RETRIEVE":
-            lines.append(f"{i}. RETRIEVE(\"{s.args['mid']}\") → {s.produces}")
+        if s.op=="RETRIEVE": lines.append(f'{i}. RETRIEVE("{s.args["mid"]}") → {s.produces}')
         elif s.op=="HOP":
             pred=s.args.get("pred"); direction=(s.args.get("direction") or "fwd").lower()
-            if direction=="rev" and pred in catalog.reverse_map:
-                pred=catalog.reverse_map[pred]; direction="fwd"
-            fn="ForwardHop" if direction=="fwd" else "ReverseHop"
-            lines.append(f"{i}. {fn}({pred}) → {s.produces}")
+            if direction=="rev" and pred in catalog.reverse_map: pred=catalog.reverse_map[pred]; direction="fwd"
+            fn="ForwardHop" if direction=="fwd" else "ReverseHop"; lines.append(f"{i}. {fn}({pred}) → {s.produces}")
         elif s.op in ("INTERSECT","UNION","DIFF"):
-            sets = ", ".join(s.args.get("sets") or [])
-            lines.append(f"{i}. {s.op}({sets}) → {s.produces}")
-        elif s.op=="NODE_FEATURE":
-            lines.append(f"{i}. NODE_FEATURE(\"{s.args['attr']}\", scope={s.args.get('scope','to')}) → Ans")
-        else:
-            lines.append(f"{i}. {s.op} {s.args} → {s.produces}")
+            sets=", ".join(s.args.get("sets") or []); lines.append(f"{i}. {s.op}({sets}) → {s.produces}")
+        elif s.op=="FILTER":
+            a,op,v=s.args.get("attr"), s.args.get("op"), s.args.get("value"); lines.append(f'{i}. FILTER("{a}", "{op}", "{v}") → {s.produces}')
+        elif s.op=="ORDER_BY":
+            lines.append(f'{i}. ORDER_BY("{s.args["attr"]}", {s.args.get("dir","ASC")}) → {s.produces}')
+        elif s.op=="TOPK": lines.append(f'{i}. TOPK({s.args["k"]}) → {s.produces}')
+        elif s.op=="NODE_FEATURE": lines.append(f'{i}. NODE_FEATURE("{s.args["attr"]}", scope={s.args.get("scope","to")}) → Ans')
+        else: lines.append(f"{i}. {s.op} {s.args} → {s.produces}")
     return "\n".join(lines)
 
 # ==============================
-# 4) 入口与输出容器
+# 5) 入口
 # ==============================
 @dataclass
 class PipelineOutput:
     L1_ast: Any
-    # 新增：L2 = 原生 SPARQL 线性 plan
     L2_native_steps: List[NativeStep]
     L2_native_plan_text: str
-    # 保留：L3b = 可见 plan（演示用）
     L3b_visible_steps: List[Step]
     plan_text: str
+    gated_reasons: List[str]
+    # 轻量聚合标记（答案阶段处理；不引入新原语）
+    answer_agg: Optional[str] = None
+    answer_agg_var: Optional[str] = None
 
-def compile_query(*, sparql: str, catalog: Optional[GraphCatalog]=None) -> PipelineOutput:
+def compile_query(*, sparql: str, catalog: Optional[GraphCatalog]=None,
+                  gate_property_path: bool=True, ignore_var_neq: bool=True) -> PipelineOutput:
     catalog = catalog or GraphCatalog()
     sa = parse_sparql(sparql or "SELECT ?x WHERE {}")
 
-    # L2：原生 SPARQL 线性 plan
     native = build_sparql_native_linear(sa)
     native_text = render_native_plan_text(native)
 
-    # L3b：可见 8 函数（便于对比；与 L2 独立）
-    visible = visible_plan_from_sparql(sa, catalog)
-    visible_text = render_visible_text(visible, catalog)
+    gd = decide_gate(sparql, sa, check_property_path=gate_property_path, ignore_var_neq=ignore_var_neq)
+    if not gd.ok:
+        return PipelineOutput(
+            L1_ast=sa,
+            L2_native_steps=native,
+            L2_native_plan_text=native_text,
+            L3b_visible_steps=[],
+            plan_text=f"(gated: {', '.join(gd.reasons)})",
+            gated_reasons=list(gd.reasons),
+            answer_agg=None, answer_agg_var=None,
+        )
+
+    # 时间窗提取（NOT EXISTS || EXISTS）
+    wins = _extract_time_windows(sparql)
+    vis = build_visible_plan(sa, catalog, time_windows=wins)
+    vis_text = render_visible_text(vis, catalog)
+
+    # 识别 COUNT
+    m_cnt = re.search(r"SELECT\s+.*COUNT\s*\(\s*(\?[A-Za-z0-9_]+|\*)\s*\)", sparql, re.I | re.S)
+    ans_agg = "count" if m_cnt else None
+    ans_var = (m_cnt.group(1) if m_cnt else None)
 
     return PipelineOutput(
-        L1_ast = sa,
-        L2_native_steps = native,
-        L2_native_plan_text = native_text,
-        L3b_visible_steps = visible,
-        plan_text = visible_text,
+        L1_ast=sa,
+        L2_native_steps=native,
+        L2_native_plan_text=native_text,
+        L3b_visible_steps=vis,
+        plan_text=vis_text,
+        gated_reasons=[],
+        answer_agg=ans_agg, answer_agg_var=ans_var,
     )
 
+# ----- 识别 “NOT EXISTS … || EXISTS …” 时间窗：更鲁棒的两阶段抽取 -----
+_RE_NE_FROM = re.compile(r"NOT\s+EXISTS\s*\{\s*(\?\w+)\s+ns:([A-Za-z0-9_.]+)\.from\s+\?\w+\s*\}", re.I | re.S)
+_RE_NE_TO   = re.compile(r"NOT\s+EXISTS\s*\{\s*(\?\w+)\s+ns:([A-Za-z0-9_.]+)\.to\s+\?\w+\s*\}",   re.I | re.S)
+_RE_EX_FROM = re.compile(r"EXISTS\s*\{\s*(\?\w+)\s+ns:([A-Za-z0-9_.]+)\.from\s+(\?\w+)\s*\.\s*FILTER\s*\(\s*xsd:(?:dateTime|datetime)\s*\(\s*\3\s*\)\s*<=\s*\"([0-9:T\-]+)\"", re.I | re.S)
+_RE_EX_TO   = re.compile(r"EXISTS\s*\{\s*(\?\w+)\s+ns:([A-Za-z0-9_.]+)\.to\s+(\?\w+)\s*\.\s*FILTER\s*\(\s*xsd:(?:dateTime|datetime)\s*\(\s*\3\s*\)\s*>=\s*\"([0-9:T\-]+)\"",   re.I | re.S)
+def _extract_time_windows(raw: str) -> List[Tuple[str,str,str,str,str]]:
+    ne_from = {(m.group(1), m.group(2)) for m in _RE_NE_FROM.finditer(raw)}
+    ne_to   = {(m.group(1), m.group(2)) for m in _RE_NE_TO.finditer(raw)}
+    ex_from = {}
+    for m in _RE_EX_FROM.finditer(raw):
+        ex_from[(m.group(1), m.group(2))] = m.group(4)
+    ex_to = {}
+    for m in _RE_EX_TO.finditer(raw):
+        ex_to[(m.group(1), m.group(2))] = m.group(4)
+    out = []
+    for k in (ne_from & set(ex_from.keys())) | (ne_to & set(ex_to.keys())):
+        L = ex_to.get(k, None); R = ex_from.get(k, None)
+        if L and R:
+            owner, base = k
+            out.append((owner, base, f"{base}.from", f"{base}.to", L, R))
+    return out
+
 # ==============================
-# 5) 自测（打印 L2 与 L3b）
+# 6) 自测（可本地运行）
 # ==============================
 if __name__ == "__main__":
-    sparql = '''
+    s = '''
     PREFIX ns: <http://rdf.freebase.com/ns/>
     SELECT DISTINCT ?x
     WHERE {
@@ -382,10 +779,10 @@ if __name__ == "__main__":
     ORDER BY DESC(xsd:datetime(?sk0))
     LIMIT 1
     '''
-    po = compile_query(sparql=sparql, catalog=GraphCatalog(
-        reverse_map={"location.location.adjoin_s":"location.adjoining_relationship.adjoins"}
-    ))
+    cat = GraphCatalog(reverse_map={"location.location.adjoin_s":"location.adjoining_relationship.adjoins"})
+    po = compile_query(sparql=s, catalog=cat)
     print("# L2 — 原生 SPARQL 线性 plan")
     print(po.L2_native_plan_text)
-    print("\n# L3b — 可见 8 函数 plan（演示）")
+    print("\n# L3b — 可见 8 函数 plan（若未 gated）")
     print(po.plan_text)
+
