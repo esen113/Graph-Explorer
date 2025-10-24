@@ -181,11 +181,15 @@ def parse_sparql(s: str) -> SparqlAST:
 
     if len(union_blocks) >= 2:
         order = []
-        mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I | re.S)
+        mo = re.search(r"ORDER\s+BY\s+(.*?)(?:\bLIMIT\b|$)", s, re.I | re.S)
         if mo:
             tail = mo.group(1)
+            # 1) 括号形式 DESC(xxx) / ASC(xxx)
             for k in re.finditer(r"(DESC|ASC)?\s*\(\s*(?P<inner>.+?)\s*\)", tail, re.I):
                 order.append((k.group("inner"), (k.group(1) or "ASC").upper()))
+            # 2) 裸变量形式  ASC ?v / ?v / DESC ?v
+            for k in re.finditer(r"(?:(DESC|ASC)\s+)?(?P<var>\?[A-Za-z0-9_]+)", tail, re.I):
+                order.append((k.group("var"), (k.group(1) or "ASC").upper()))
         ml = re.search(r"LIMIT\s+(\d+)", s, re.I)
         limit = int(ml.group(1)) if ml else None
         msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
@@ -260,11 +264,15 @@ def parse_sparql(s: str) -> SparqlAST:
         i += 1
 
     order = []
-    mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I | re.S)
+    mo = re.search(r"ORDER\s+BY\s+(.*?)(?:\bLIMIT\b|$)", s, re.I | re.S)
     if mo:
         tail = mo.group(1)
+        # 1) 括号形式 DESC(xxx) / ASC(xxx)
         for k in re.finditer(r"(DESC|ASC)?\s*\(\s*(?P<inner>.+?)\s*\)", tail, re.I):
             order.append((k.group("inner"), (k.group(1) or "ASC").upper()))
+        # 2) 裸变量形式  ASC ?v / ?v / DESC ?v
+        for k in re.finditer(r"(?:(DESC|ASC)\s+)?(?P<var>\?[A-Za-z0-9_]+)", tail, re.I):
+            order.append((k.group("var"), (k.group(1) or "ASC").upper()))
     ml = re.search(r"LIMIT\s+(\d+)", s, re.I)
     limit = int(ml.group(1)) if ml else None
     msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
