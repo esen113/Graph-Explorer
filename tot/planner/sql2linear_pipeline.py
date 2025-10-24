@@ -85,35 +85,47 @@ def _extract_where_body(sparql: str) -> str:
     inside, _ = _extract_block(sparql, j)
     return inside
 
-# ----- 顶层 UNION + 后缀约束反分配：({A} UNION {B}) ⋈ R => {A⋈R} UNION {B⋈R} -----
-def _desugar_union_join(where_body: str) -> str:
-    s = where_body
-    i, n = 0, len(s)
-    blocks = []
-    start = None
-    while i < n:
-        while i < n and s[i].isspace(): i += 1
-        if i >= n: break
-        if s[i] == "{":
-            if start is None: start = i
-            blk, j = _extract_block(s, i)
-            blocks.append(blk)
-            i = j
-            k = i
-            while k < n and s[k].isspace(): k += 1
-            if s[k:k+5].upper() == "UNION":
-                i = k + 5
-                continue
-            else:
-                blocks = []
-                break
-        else:
+# ----- 顶层 UNION 切分 + 尾随约束分发 -----
+def _split_union_sections(where_body: str) -> Tuple[List[str], str]:
+    """
+    检测顶层 {…} UNION {…} 模式，返回 (blocks, tail)。
+    若无顶层 UNION，则返回 ([], 原始 where_body)。
+    tail 表示最后一个分支后仍位于同一层级的约束，需要并入每个分支。
+    """
+    i, n = 0, len(where_body)
+    blocks: List[str] = []
+    saw_union = False
+
+    while True:
+        while i < n and where_body[i].isspace():
+            i += 1
+        if i >= n:
             break
-    if len(blocks) >= 2:
-        rest = s[i:].strip()
-        rebuilt = " UNION ".join(["{ " + b + (" " + rest if rest else "") + " }" for b in blocks])
-        return rebuilt
-    return where_body
+        if where_body[i] != "{":
+            return [], where_body
+
+        blk, j = _extract_block(where_body, i)
+        blocks.append(blk)
+        i = j
+
+        while i < n and where_body[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        if where_body[i:i+5].upper() == "UNION":
+            saw_union = True
+            i += 5
+            continue
+
+        tail = where_body[i:].strip()
+        return (blocks, tail) if saw_union and len(blocks) >= 2 else ([], where_body)
+
+    if saw_union and len(blocks) >= 2:
+        tail = where_body[i:].strip() if i < n else ""
+        return blocks, tail
+
+    return [], where_body
 
 # ----- Property Path（/^ 与 /）的最小静态展开 -----
 _TP_WITH_PATH = re.compile(
@@ -158,31 +170,16 @@ def _expand_paths_basic(where_body: str) -> str:
         i = m.end()
     return "".join(out_lines)
 
-def _split_union_blocks(where_body: str) -> List[str]:
-    blocks: List[str] = []
-    i, n = 0, len(where_body)
-    while i < n:
-        while i < n and where_body[i].isspace(): i += 1
-        if i >= n: break
-        if where_body[i] == "{":
-            blk, j = _extract_block(where_body, i); blocks.append(blk); i = j
-            k = i
-            while k < n and where_body[k].isspace(): k += 1
-            if where_body[k:k+5].upper() == "UNION": i = k + 5
-        else:
-            blocks = [where_body]; break
-    return blocks if len(blocks) >= 2 else [where_body]
+def parse_synthetic_where(inner: str) -> "SparqlAST":
+    return parse_sparql(f"SELECT ?x WHERE {{{inner}}}")
 
 def parse_sparql(s: str) -> SparqlAST:
     where = _extract_where_body(s)
     # 先把 /^ 与 / 做静态展开
     where = _expand_paths_basic(where)
-    # 再把顶层 UNION + 后缀约束反分配，避免变量串腔
-    where = _desugar_union_join(where)
-    union_blocks = _split_union_blocks(where)
+    union_blocks, union_tail = _split_union_sections(where)
 
     if len(union_blocks) >= 2:
-        branches = [parse_sparql(f"SELECT ?x WHERE {{{blk}}}") for blk in union_blocks]
         order = []
         mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I | re.S)
         if mo:
@@ -194,6 +191,7 @@ def parse_sparql(s: str) -> SparqlAST:
         msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
         sel_vars = SPARQL_VAR_RE.findall(msel.group("vs") or "") if msel else []
         distinct = bool(msel and msel.group(1))
+        branches = [parse_synthetic_where(f"{blk} {union_tail}".strip()) for blk in union_blocks]
         return SparqlAST(
             triples=[], optionals=[], minus=[], binds=[], values={}, filters=[],
             order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct,
