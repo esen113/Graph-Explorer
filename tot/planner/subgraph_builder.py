@@ -1,503 +1,697 @@
-# subgraph_builder.py  (v2.4: predicate‑agnostic + alias/singularization + multi-type disambiguation)
-# ===========================================================================================
-"""
-Turn extracted relations into a minimal, schema-valid subgraph JSON (predicate-agnostic).
-
-Enhancements in this version
-----------------------------
-1) Robust type-token detection:
-   - Use graph_cfg.NODETYPE_KEYWORDS (case-insensitive) to recognize type tokens
-     and normalize to canonical spelling in graph_cfg.NODE_TYPES.
-1.5) NEW (generic, no dataset hard-coding):
-   - Optional alias normalization via graph_cfg.NODETYPE_ALIASES (e.g., "books"->"book").
-   - Minimal English singularization for type tokens ("ies"->"y", trailing "s" drop) guarded
-     by the known canonical types and graph_cfg.INVARIANT_PLURALS (default {"series"}).
-2) Predicate-agnostic validation:
-   - We ignore the predicate string entirely when validating edges.
-   - An edge is accepted iff (src_type, dst_type) is a legal type pair
-     induced from graph_cfg.TYPE_CONSTRAINTS. Direction is treated as undirected.
-3) Multi-type entity disambiguation:
-   - entity_resolver(token) may return multiple candidate node types for the same constant.
-   - We try all type-combinations up to 'max_combo' (configurable), score each by
-     how many relations become valid, pick the best. If combinations explode, fall back
-     to a greedy local scoring that still prefers legal pairs with already-decided neighbors.
-4) Illegal edges never crash the batch:
-   - We log warnings and skip the specific edges.
-
-Inputs (caller must provide)
-----------------------------
-relations        : List[List[str]]   # [["Compound","treats","malaria"], ...]
-graph_cfg        : module/dict exposing NODE_TYPES, TYPE_CONSTRAINTS, NODETYPE_KEYWORDS (optional)
-type_classifier  : callable(keywords:list[str]) -> {"types":[...], "entities":[...]}
-entity_resolver  : callable(entity_tokens:list[str], retriever, question:str) -> {token:[node_type,...]}
-retriever        : any   (forwarded to entity_resolver)
-original_question: str   (optional, forwarded to entity_resolver)
-max_combo        : int   (optional, cap for exhaustive disambiguation; default 2048)
-
-Output
-------
-dict with keys:
-  {
-    "nodes":   [ {id, name, type, ...}, ... ],
-    "edges":   [ [src_id, dst_id, raw_predicate], ... ],
-    "anchors": [ node_id, ... ]
-  }
-"""
-
+# -*- coding: utf-8 -*-
 from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple, Set
 import re
-import unicodedata
-import logging
-import itertools
-from typing import Dict, List, Tuple, Set
+import collections
 
-logger = logging.getLogger("tot.planner.subgraph_builder")
+# ==============================
+# 0) 目录/渲染辅助
+# ==============================
+@dataclass
+class GraphCatalog:
+    reverse_map: Dict[str, str] = field(default_factory=dict)   # 渲染 ReverseHop → ForwardHop
+    type_predicate: str = "common.topic.notable_types"
+    name_predicate: str = "type.object.name"
 
+# ==============================
+# 1) 轻量 SPARQL AST（覆盖 WebQSP 常见结构 + 顶层 UNION）
+# ==============================
+SPARQL_VAR_RE = re.compile(r"\?[A-Za-z0-9_]+")
+TRIPLE_RE = re.compile(
+    r"(?P<s>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+))\s+"
+    r"(?P<p>ns:[A-Za-z0-9_.]+)\s+"
+    r"(?P<o>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+|\".*?\"(?:@[A-Za-z\-]+|\^\^xsd:[A-Za-z:]+)?))\s*\."
+)
 
-# ---------------- util -----------------
-def _slug(txt: str) -> str:
-    """Lower‑case snake slug; dataset‑agnostic."""
-    norm = unicodedata.normalize("NFKD", txt)
-    norm = re.sub(r"[^\w\s\-]", "", norm, flags=re.A)
-    return re.sub(r"\s+", "_", norm.strip().lower())
+@dataclass
+class FilterAST:
+    kind: str     # "exists" | "not_exists" | "raw"
+    payload: Any  # SparqlAST | str
 
+@dataclass
+class SparqlAST:
+    triples: List[Tuple[str,str,str]]
+    optionals: List["SparqlAST"]
+    minus: List["SparqlAST"]
+    binds: List[Tuple[str,str]]
+    values: Dict[str, List[str]]
+    filters: List[FilterAST]
+    order: List[Tuple[str,str]]        # [(expr_text, "ASC|DESC")]
+    limit: Optional[int]
+    select_vars: List[str]
+    distinct: bool
+    unions: List["SparqlAST"]          # 顶层 UNION 的各分支（若非 union，则为空）
 
-def _abbr(tp: str) -> str:
-    """Short prefix from a canonical node type: 'Compound' -> 'cmp', 'Biological Process' -> 'bp'."""
-    parts = tp.split()
-    return (parts[0][:3] if len(parts) == 1 else "".join(p[0] for p in parts)).lower()
+def _extract_block(body: str, start_idx: int) -> Tuple[str, int]:
+    assert body[start_idx] == "{"
+    depth, i, n = 1, start_idx + 1, len(body)
+    out = []
+    while i < n and depth > 0:
+        c = body[i]
+        if c == "{": depth += 1
+        elif c == "}": depth -= 1
+        if depth > 0: out.append(c)
+        i += 1
+    return "".join(out), i
 
+def _extract_where_body(sparql: str) -> str:
+    m = re.search(r"\bWHERE\b", sparql, re.I)
+    if not m: return ""
+    j = sparql.find("{", m.end())
+    if j < 0: return ""
+    inside, _ = _extract_block(sparql, j)
+    return inside
 
-def _build_legal_pairs_from_cfg(graph_cfg) -> Set[Tuple[str, str]]:
+# ----- Property Path（/^ 与 /）的最小静态展开 -----
+_TP_WITH_PATH = re.compile(
+    r"(?P<s>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+))\s+"
+    r"(?P<p>(?:\^?ns:[A-Za-z0-9_.]+)(?:/(?:\^?ns:[A-Za-z0-9_.]+))*)\s+"
+    r"(?P<o>(?:\?[A-Za-z0-9_]+|ns:m\.[A-Za-z0-9_]+|\".*?\"(?:@[A-Za-z\-]+|\^\^xsd:[A-Za-z:]+)?))\s*\."
+)
+
+def _expand_paths_basic(where_body: str) -> str:
     """
-    Build undirected legal type-pairs from graph_cfg, with these fallbacks:
-      1) TRIPLE_CONSTRAINTS: list/tuple of (src, rel, dst) 或 dict {"src":..,"rel":..,"dst":..}
-      2) TYPE_CONSTRAINTS: 值里是 *三段字符串* 如 'Book-author-Author'
-      3) TYPE_CONSTRAINTS + REVERSE_MAP: 值里是 *关系名*，从 REVERSE_MAP[rel]=(src,dst) 推
+    仅展开两类最常见 Path：
+      - ^ns:p   => 交换主客体  (?s ^p ?o)  ==  (?o p ?s)
+      - ns:p1/ns:p2/...  => 链式引入匿名变量
+    其余（|, ?, *, +）不处理（保留给 Gate）。
     """
-    pairs: Set[Tuple[str, str]] = set()
-
-    # (1) 显式三元组（优先）
-    triples = getattr(graph_cfg, "TRIPLE_CONSTRAINTS", None)
-    if triples:
-        for tri in triples:
-            try:
-                if isinstance(tri, dict):
-                    s, t = tri.get("src"), tri.get("dst")
-                else:
-                    s, _r, t = (list(tri) if not isinstance(tri, (list, tuple)) else tri)
-                if s and t:
-                    pairs.add((s, t)); pairs.add((t, s))
-            except Exception:
-                logger.warning("[subgraph_builder] Bad TRIPLE_CONSTRAINTS entry: %r", tri)
-
-    # Prepare TYPE_CONSTRAINTS for subsequent fallbacks
-    type_constraints = getattr(graph_cfg, "TYPE_CONSTRAINTS", {}) or {}
-
-    # (2) 旧格式：TYPE_CONSTRAINTS 中是 "Src-Rel-Dst" 字符串
-    if not pairs:
-        for _src, rel_set in type_constraints.items():
-            for rel in rel_set or []:
-                if isinstance(rel, str) and "-" in rel:
-                    try:
-                        a, _mid, b = rel.split("-", 2)
-                        pairs.add((a, b)); pairs.add((b, a))
-                    except Exception:
-                        logger.warning("[subgraph_builder] Malformed constraint triple: %r", rel)
-
-    # (3) 新格式：类型→关系名集合 + REVERSE_MAP 提供 (src,dst)
-    if not pairs:
-        rev = getattr(graph_cfg, "REVERSE_MAP", {}) or {}
-        if type_constraints and rev:
-            for _src, rel_set in type_constraints.items():
-                for rel in rel_set or []:
-                    sd = rev.get(rel)
-                    if isinstance(sd, (list, tuple)) and len(sd) == 2:
-                        a, b = sd
-                        pairs.add((a, b)); pairs.add((b, a))
-
-    # (4) 把特征边也视为合法类型对（忽略方向、忽略谓词）
-    fmap = getattr(graph_cfg, "FEATURE_EDGE_MAP", {}) or {}
-    for (owner_t, feat_t), _info in fmap.items():
-        if owner_t and feat_t:
-            pairs.add((owner_t, feat_t))
-            pairs.add((feat_t, owner_t))
-
-    if not pairs:
-        logger.warning("[subgraph_builder] No legal type-pairs induced from graph_cfg; "
-                       "all edges will be dropped. Provide TRIPLE_CONSTRAINTS or compatible TYPE_CONSTRAINTS.")
-
-    return pairs
-
-
-def _canon_token(x):
-    if x is None:
-        return ""
-    if isinstance(x, (list, tuple, set)):
-        return " ".join(map(str, x))
-    return str(x)
-
-
-# -------- type token normalization (generic) --------
-def _normalize_type_token(
-    tok: str,
-    *,
-    graph_cfg,
-    canon_by_lower: Dict[str, str],
-    node_kw: Set[str],
-    classifier_types_lower: Set[str] | None = None,
-    classifier_types_raw: Set[str] | None = None,
-) -> str | None:
-    """
-    Return the canonical type name for *tok* if it should be treated as a variable type,
-    otherwise return None (caller will treat it as an entity token).
-
-    Generic logic (no dataset hard-coding):
-      - alias map from graph_cfg.NODETYPE_ALIASES (optional)
-      - minimal singularization guarded by known canonical set and INVARIANT_PLURALS
-      - accept matches against:
-          * canonical names (canon_by_lower keys)
-          * declared NODETYPE_KEYWORDS
-          * classifier-reported types (case-insensitive)
-    """
-    if not isinstance(tok, str) or not tok.strip():
-        return None
-
-    # Canonicalization inputs
-    alias_map = getattr(graph_cfg, "NODETYPE_ALIASES", {}) or {}
-    invariant = getattr(graph_cfg, "INVARIANT_PLURALS", {"series"}) or {"series"}
-
-    low = tok.lower().strip()
-    # NEW: 兼容 'num_pages'、'publication-year' 等写法
-    low = re.sub(r"[_\-\u2011\u2013\u2014]+", " ", low)
-    low_alias = alias_map.get(low, low)
-
-    def _singularize(s: str) -> str:
-        if s in invariant:
-            return s
-        # "...ies" -> "...y"  (only if the result is a known canonical)
-        if s.endswith("ies"):
-            cand = s[:-3] + "y"
-            if cand in canon_by_lower:
-                return cand
-        # trailing 's' drop (only if the result is a known canonical)
-        if s.endswith("s"):
-            cand = s[:-1]
-            if cand in canon_by_lower:
-                return cand
-        return s
-
-    low_norm = _singularize(low_alias)
-
-    # 1) Exact canonical match (preferred)
-    if low_norm in canon_by_lower:
-        return canon_by_lower[low_norm]
-
-    # 2) Keyword match (e.g., feature/pseudo types may appear here)
-    if low_norm in node_kw:
-        # If keyword equals some canonical, map to canonical; otherwise keep original token as type tag.
-        return canon_by_lower.get(low_norm, tok)
-
-    # 3) Classifier hint (case-insensitive)
-    if classifier_types_lower:
-        if low_norm in classifier_types_lower:
-            # recover original casing from classifier_types_raw if possible
-            if classifier_types_raw:
-                for t in classifier_types_raw:
-                    if t.lower().strip() == low_norm:
-                        return t
-            return low_norm  # fallback
-
-    # 4) No evidence → treat as entity token
-    return None
-
-
-# ------------- main --------------------
-def build_subgraph(relations: List[List[str]],
-                   graph_cfg,
-                   type_classifier,
-                   entity_resolver,
-                   *,
-                   retriever=None,
-                   original_question: str = "",
-                   max_combo: int = 2048) -> Dict:
-    """
-    Build a subgraph with variable/anchor nodes and validated edges (predicate-agnostic),
-    disambiguating multi-typed constants by trying type combinations up to 'max_combo'.
-    """
-
-    # --- normalize relation triples to (str, str, str)
-    norm_relations = []
-    for t in relations:
-        if isinstance(t, dict):
-            s = t.get("s") or t.get("subj") or t.get("subject")
-            r = t.get("r") or t.get("rel") or t.get("predicate")
-            o = t.get("o") or t.get("obj") or t.get("object")
-        else:
-            if not isinstance(t, (list, tuple)) or len(t) != 3:
-                raise TypeError(f"Bad relation triple: {t!r}")
-            s, r, o = t
-        norm_relations.append((_canon_token(s), _canon_token(r), _canon_token(o)))
-    relations = norm_relations
-
-    # -- load config facets (module or dict-like) --------------------------------
-    real_types = list(getattr(graph_cfg, "NODE_TYPES", []))
-    feat_types = list(getattr(graph_cfg, "FEATURE_NODE_TYPES", set()) or set())
-    node_types_all = list(dict.fromkeys(real_types + feat_types))  # 实体+特征
-
-    # allow NODETYPE_KEYWORDS to be absent; derive from NODE_TYPES if needed
-    node_kw = getattr(graph_cfg, "NODETYPE_KEYWORDS",
-                      {t.lower() for t in node_types_all})
-    # lower -> canonical type name
-    canon_by_lower = {t.lower(): t for t in node_types_all}
-
-    # Precompute legal undirected pairs, predicate-agnostic
-    legal_pairs = _build_legal_pairs_from_cfg(graph_cfg)
-    logger.info("[subgraph_builder] legal_pairs=%d sample=%s",
-                len(legal_pairs), list(sorted(legal_pairs))[:8])
-
-    # 1) collect raw tokens (subjects & objects only; caller should have flattened list objects)
-    tokens: Set[str] = {
-        w for s, _, o in relations for w in (s, o)
-        if isinstance(w, str) and w and w.strip()
-    }
-
-    # 2) split into type tokens vs entity tokens (robust)
-    #    (A) classifier reports canonical type names present
-    kw_label = type_classifier(list(tokens)) or {}
-    classifier_type_set = set(kw_label.get("types", []))
-    classifier_types_lower = {str(t).lower().strip() for t in classifier_type_set}
-
-    #    (B) robust token->type mapping using aliases/singularization/keywords
-    tok2var_type: Dict[str, str] = {}   # token -> canonical (or keyword) type for variable nodes
-    entity_tokens: Set[str] = set()     # tokens not recognized as node-type names
-
-    for tok in tokens:
-        tp = _normalize_type_token(
-            tok,
-            graph_cfg=graph_cfg,
-            canon_by_lower=canon_by_lower,
-            node_kw=node_kw,
-            classifier_types_lower=classifier_types_lower or None,
-            classifier_types_raw=classifier_type_set or None,
-        )
-        if tp:
-            tok2var_type[tok] = tp
+    counter = 0
+    out_lines = []
+    i = 0
+    n = len(where_body)
+    while i < n:
+        m = _TP_WITH_PATH.search(where_body, i)
+        if not m:
+            out_lines.append(where_body[i:])
+            break
+        # 复制中间的非匹配文本
+        out_lines.append(where_body[i:m.start()])
+        s = m.group("s").strip()
+        o = m.group("o").strip()
+        p = m.group("p").strip()
+        # 拆分成 tokens（支持 token 前缀 ^）
+        toks = p.split("/")
+        # 如果压根没有 / 且没有 ^，让 TRIPLE_RE 去处理
+        has_hat = any(t.startswith("^") for t in toks)
+        if len(toks) == 1 and not has_hat:
+            out_lines.append(m.group(0))  # 原样
+            i = m.end()
             continue
-
-        # Fallback (kept for backward-compatibility with older configs)
-        low = tok.lower().strip()
-        if low in node_kw:
-            # normalize to canonical spelling from NODE_TYPES when possible
-            tp2 = canon_by_lower.get(low)
-            if not tp2:
-                logger.warning("[subgraph_builder] Type keyword '%s' not in canonical map; keeping raw token", tok)
-                tp2 = tok
-            tok2var_type[tok] = tp2
-        elif tok in classifier_type_set:
-            # token already equals a canonical type name reported by classifier
-            tok2var_type[tok] = tok
-        else:
-            entity_tokens.add(tok)
-
-    # 3) resolve entities → candidate types (constants will become anchors)
-    ent_meta = {}
-    if entity_tokens:
-        try:
-            ent_meta = entity_resolver(
-                list(entity_tokens),
-                retriever=retriever,
-                question=original_question,
-            ) or {}
-        except Exception as e:
-            logger.warning("[subgraph_builder] entity_resolver failed: %s; falling back to Unknown", e)
-            ent_meta = {}
-
-    def _pick_real_id(tok: str, chosen_type: str):
-        try:
-            cands = getattr(ent_meta, "by_type", {}).get(tok, {}).get(chosen_type, [])
-            return cands[0]["id"] if cands else None
-        except Exception:
-            return None
-
-    def _normalize_types(val) -> List[str]:
-        out: List[str] = []
-        if not val:
-            return out
-        if isinstance(val, list):
-            for r in val:
-                if isinstance(r, str):
-                    out.append(r)
-                elif isinstance(r, dict):
-                    if "type" in r and isinstance(r["type"], str):
-                        out.append(r["type"])
-                    elif "candidate_types" in r and isinstance(r["candidate_types"], (list, tuple)):
-                        out.extend([t for t in r["candidate_types"] if isinstance(t, str)])
-                    elif "types" in r and isinstance(r["types"], (list, tuple)):
-                        out.extend([t for t in r["types"] if isinstance(t, str)])
-        elif isinstance(val, dict):
-            if "types" in val and isinstance(val["types"], (list, tuple)):
-                out.extend([t for t in val["types"] if isinstance(t, str)])
-            if "candidate_types" in val and isinstance(val["candidate_types"], (list, tuple)):
-                out.extend([t for t in val["candidate_types"] if isinstance(t, str)])
-        seen = set(); res = []
-        for t in out:
-            key = t.lower()
-            if key in seen:
-                continue
-            seen.add(key); res.append(t)
-        return res
-
-    ent2types_all: Dict[str, List[str]] = {}
-    for tok in entity_tokens:
-        raw = ent_meta.get(tok)
-        cands = _normalize_types(raw) or ["Unknown"]
-        # keep canonical casing when possible
-        ent2types_all[tok] = [canon_by_lower.get(t.lower(), t) for t in cands]
-
-    # ==== 3.5) multi-type disambiguation (constants) ============================
-    # Split constants into fixed vs ambiguous
-    fixed_types_map: Dict[str, str] = {}         # token -> chosen type (single)
-    ambiguous_map: Dict[str, List[str]] = {}     # token -> list of candidate types
-
-    for tok, cands in ent2types_all.items():
-        uniq = list(dict.fromkeys(cands))  # de-dup, keep order
-        if len(uniq) <= 1:
-            fixed_types_map[tok] = uniq[0]
-        else:
-            ambiguous_map[tok] = uniq
-
-    # Helper: score a full assignment (fixed + choices for ambiguous) by
-    #         number of relations whose type-pair becomes legal.
-    def _score_assignment(assign_const_type: Dict[str, str]) -> int:
-        score = 0
-        for subj, _pred, obj in relations:
-            # decide src/dst types in this assignment
-            if subj in tok2var_type:   # variable token
-                s_tp = tok2var_type[subj]
-            else:                      # constant token
-                s_tp = assign_const_type.get(subj, fixed_types_map.get(subj, "Unknown"))
-
-            if obj in tok2var_type:
-                o_tp = tok2var_type[obj]
+        # 需要展开
+        prev = s
+        for j, t in enumerate(toks):
+            is_last = (j == len(toks) - 1)
+            if t.startswith("^"):
+                pred = t[1:]
+                obj = o if is_last else f"?_pp{counter}"; counter += (0 if is_last else 1)
+                # obj pred prev
+                out_lines.append(f"{obj} {pred} {prev} . ")
+                prev = obj
             else:
-                o_tp = assign_const_type.get(obj, fixed_types_map.get(obj, "Unknown"))
+                pred = t
+                obj = o if is_last else f"?_pp{counter}"; counter += (0 if is_last else 1)
+                # prev pred obj
+                out_lines.append(f"{prev} {pred} {obj} . ")
+                prev = obj
+        i = m.end()
+    return "".join(out_lines)
 
-            if (s_tp, o_tp) in legal_pairs:
-                score += 1
-        return score
-
-    # Exhaustive search if feasible
-    chosen_for_amb: Dict[str, str] = {}
-    if ambiguous_map:
-        amb_keys = list(ambiguous_map.keys())
-        # precompute number of combinations
-        total_combo = 1
-        for k in amb_keys:
-            total_combo *= max(1, len(ambiguous_map[k]))
-
-        if total_combo <= max_combo:
-            best_score = -1
-            best_choice = None
-            for combo in itertools.product(*[ambiguous_map[k] for k in amb_keys]):
-                assign = dict(zip(amb_keys, combo))
-                sc = _score_assignment(assign)
-                if sc > best_score:
-                    best_score, best_choice = sc, assign
-            chosen_for_amb = best_choice or {}
-            logger.debug("[subgraph_builder] exhaustive disambiguation: combos=%d best_score=%d",
-                         total_combo, best_score)
+def _split_union_blocks(where_body: str) -> List[str]:
+    """按顶层 UNION 切分 WHERE 内部：{A} UNION {B} UNION {C}…"""
+    blocks: List[str] = []
+    i, n = 0, len(where_body)
+    while i < n:
+        while i < n and where_body[i].isspace(): i += 1
+        if i >= n: break
+        if where_body[i] == "{":
+            blk, j = _extract_block(where_body, i); blocks.append(blk); i = j
+            k = i
+            while k < n and where_body[k].isspace(): k += 1
+            if where_body[k:k+5].upper() == "UNION": i = k + 5
         else:
-            # Greedy fallback: decide one token at a time using local gain
-            logger.warning("[subgraph_builder] combos=%d exceed max_combo=%d; using greedy fallback",
-                           total_combo, max_combo)
-            chosen_for_amb = {}
-            decided = set()
-            # simple order: by degree in relations (how many times token appears)
-            deg = {tok: 0 for tok in ambiguous_map}
-            for s, _, o in relations:
-                if s in deg: deg[s] += 1
-                if o in deg: deg[o] += 1
-            for tok in sorted(ambiguous_map, key=lambda x: -deg[x]):
-                best_c, best_c_score = None, -1
-                for c in ambiguous_map[tok]:
-                    # temporary assignment with what we have decided so far
-                    tmp = dict(chosen_for_amb)
-                    tmp[tok] = c
-                    sc = _score_assignment(tmp)
-                    if sc > best_c_score:
-                        best_c, best_c_score = c, sc
-                chosen_for_amb[tok] = best_c
+            blocks = [where_body]; break
+    return blocks if len(blocks) >= 2 else [where_body]
 
-    # Merge fixed + chosen ambiguous
-    const_type_choice: Dict[str, str] = dict(fixed_types_map)
-    const_type_choice.update(chosen_for_amb)
+def parse_sparql(s: str) -> SparqlAST:
+    where = _extract_where_body(s)
+    # 先把 /^ 与 / 做静态展开，避免后续 Gate
+    where = _expand_paths_basic(where)
+    union_blocks = _split_union_blocks(where)
 
-    chosen_ids: Dict[str, str] = {}
-    for tok in entity_tokens:
-        tp = const_type_choice.get(tok)
-        if tp:
-            rid = _pick_real_id(tok, tp)
-            if rid:
-                chosen_ids[tok] = rid
+    if len(union_blocks) >= 2:
+        branches = [parse_sparql(f"SELECT ?x WHERE {{{blk}}}") for blk in union_blocks]
+        order = []
+        mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I | re.S)
+        if mo:
+            tail = mo.group(1)
+            for k in re.finditer(r"(DESC|ASC)?\s*\(\s*(?P<inner>.+?)\s*\)", tail, re.I):
+                order.append((k.group("inner"), (k.group(1) or "ASC").upper()))
+        ml = re.search(r"LIMIT\s+(\d+)", s, re.I)
+        limit = int(ml.group(1)) if ml else None
+        msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
+        sel_vars = SPARQL_VAR_RE.findall(msel.group("vs") or "") if msel else []
+        distinct = bool(msel and msel.group(1))
+        return SparqlAST(
+            triples=[], optionals=[], minus=[], binds=[], values={}, filters=[],
+            order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct,
+            unions=branches
+        )
 
-    # 4) create nodes (variables + constants-as-anchors with chosen types)
-    nodes: Dict[str, Dict] = {}
-    anchors: List[str] = []
-    for tok in tokens:
-        if tok in tok2var_type:  # variable (node-type token)
-            tp = tok2var_type[tok]           # canonical or keyword type name
-            nid = f"{_abbr(tp)}:*"
-            nodes[tok] = dict(
-                id=nid, name=tok, type=f"{tp}*", is_variable=True
-            )
-        else:                     # constant
-            tp = const_type_choice.get(tok, "Unknown")
-            nid = chosen_ids.get(tok)
-            if not nid:
-                nid = f"{_abbr(tp)}:{_slug(tok)}"
-            name = tok
-            gi = getattr(retriever, "graph_index", None)
-            if gi and nid in gi:
-                feats = gi[nid].get("features", {})
-                name = feats.get("name") or gi[nid].get("name") or tok
-            nodes[tok] = dict(
-                id=nid, name=name, type=tp, alias_type=tp, is_anchor=tok in entity_tokens
-            )
-            if nid in chosen_ids.values():
-                anchors.append(nid)
+    triples: List[Tuple[str,str,str]] = []
+    for m in TRIPLE_RE.finditer(where):
+        triples.append((m.group("s"), m.group("p").replace("ns:",""), m.group("o")))
 
-    # 5) validate edges ignoring predicate string; warn & skip if illegal
-    edges: List[List[str]] = []
-    _seen_undirected: Set[Tuple[str, str]] = set()   # NEW: 边去重（无向节点对）
-    for subj, pred, obj in relations:
-        s_node, o_node = nodes.get(subj), nodes.get(obj)
-        if s_node is None or o_node is None:
-            logger.warning("[subgraph_builder] Missing node for edge (%r, %r, %r); skipping", subj, pred, obj)
+    optionals: List[SparqlAST] = []
+    minus: List[SparqlAST] = []
+    binds: List[Tuple[str,str]] = []
+    values: Dict[str, List[str]] = {}
+    filters: List[FilterAST] = []
+
+    i, n = 0, len(where)
+    while i < n:
+        rest = where[i:]; U = rest.lstrip().upper()
+
+        if U.startswith("OPTIONAL"):
+            j = i + rest.upper().find("{")
+            blk, k = _extract_block(where, j)
+            optionals.append(parse_sparql(f"SELECT ?x WHERE {{{blk}}}"))
+            i = k; continue
+
+        if U.startswith("MINUS"):
+            j = i + rest.upper().find("{")
+            blk, k = _extract_block(where, j)
+            minus.append(parse_sparql(f"SELECT ?x WHERE {{{blk}}}"))
+            i = k; continue
+
+        if U.startswith("FILTER"):
+            open_p = where.find("(", i)
+            depth, k = 1, open_p+1; expr=[]
+            while k < n and depth > 0:
+                c = where[k]
+                if c == "(": depth += 1
+                elif c == ")": depth -= 1
+                if depth > 0: expr.append(c)
+                k += 1
+            expr_txt = "".join(expr).strip()
+            if re.match(r"NOT\s+EXISTS\s*\{", expr_txt, re.I):
+                j2 = expr_txt.upper().find("{")
+                sub, _ = _extract_block(expr_txt, j2)
+                filters.append(FilterAST("not_exists", parse_sparql(f"SELECT ?x WHERE {{{sub}}}")))
+            elif re.match(r"EXISTS\s*\{", expr_txt, re.I):
+                j2 = expr_txt.upper().find("{")
+                sub, _ = _extract_block(expr_txt, j2)
+                filters.append(FilterAST("exists", parse_sparql(f"SELECT ?x WHERE {{{sub}}}")))
+            else:
+                filters.append(FilterAST("raw", expr_txt))
+            i = k; continue
+
+        m_bind = re.search(r"BIND\s*\(\s*(.*?)\s+AS\s+(\?[A-Za-z0-9_]+)\s*\)", rest, re.I)
+        if m_bind:
+            binds.append((m_bind.group(1).strip(), m_bind.group(2)))
+            i += rest.find(m_bind.group(0)) + len(m_bind.group(0)); continue
+
+        m_vals = re.search(r"VALUES\s+(\?[A-Za-z0-9_]+)\s*\{(.*?)\}", rest, re.I | re.S)
+        if m_vals:
+            var = m_vals.group(1); vals = re.findall(r"\"(.*?)\"", m_vals.group(2))
+            if vals: values[var] = vals
+            i += rest.find(m_vals.group(0)) + len(m_vals.group(0)); continue
+
+        i += 1
+
+    order = []
+    mo = re.search(r"ORDER\s+BY\s+(.*)$", s, re.I | re.S)
+    if mo:
+        tail = mo.group(1)
+        for k in re.finditer(r"(DESC|ASC)?\s*\(\s*(?P<inner>.+?)\s*\)", tail, re.I):
+            order.append((k.group("inner"), (k.group(1) or "ASC").upper()))
+    ml = re.search(r"LIMIT\s+(\d+)", s, re.I)
+    limit = int(ml.group(1)) if ml else None
+    msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
+    sel_vars = SPARQL_VAR_RE.findall(msel.group("vs") or "") if msel else []
+    distinct = bool(msel and msel.group(1))
+
+    return SparqlAST(
+        triples=triples, optionals=optionals, minus=minus, binds=binds, values=values, filters=filters,
+        order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct, unions=[]
+    )
+
+# ==============================
+# 2) L2：原生线性 plan（保真）
+# ==============================
+@dataclass
+class NativeStep:
+    op: str
+    args: Dict[str, Any]
+    children: List["NativeStep"] = field(default_factory=list)
+
+def build_sparql_native_linear(sa: SparqlAST) -> List[NativeStep]:
+    steps: List[NativeStep] = []
+    if sa.unions:
+        ch = [build_sparql_native_linear(x) for x in sa.unions]
+        steps.append(NativeStep("UNION", {}, children=[NativeStep("BLOCK", {}, children=c) for c in ch]))
+    else:
+        for (s, p, o) in sa.triples:
+            steps.append(NativeStep("TRIPLE", {"s": s, "p": p, "o": o}))
+        for sub in sa.optionals:
+            steps.append(NativeStep("OPTIONAL", {}, children=build_sparql_native_linear(sub)))
+        for sub in sa.minus:
+            steps.append(NativeStep("MINUS", {}, children=build_sparql_native_linear(sub)))
+        for f in sa.filters:
+            if f.kind == "exists":
+                steps.append(NativeStep("EXISTS", {}, children=build_sparql_native_linear(f.payload)))
+            elif f.kind == "not_exists":
+                steps.append(NativeStep("NOT_EXISTS", {}, children=build_sparql_native_linear(f.payload)))
+            else:
+                steps.append(NativeStep("FILTER", {"expr": f.payload}))
+        for (expr, var) in sa.binds:
+            steps.append(NativeStep("BIND", {"expr": expr, "var": var}))
+        if sa.values:
+            steps.append(NativeStep("VALUES", {"values": sa.values}))
+    if sa.distinct:
+        steps.append(NativeStep("DISTINCT", {}))
+    for (expr, dir_) in sa.order:
+        steps.append(NativeStep("ORDER", {"key": expr, "dir": dir_}))
+    if sa.limit is not None:
+        steps.append(NativeStep("LIMIT", {"k": sa.limit}))
+    steps.append(NativeStep("PROJECT", {"vars": sa.select_vars or ["?x"]}))
+    return steps
+
+def render_native_plan_text(steps: List[NativeStep], indent: int = 0) -> str:
+    pad = "  " * indent
+    out = []
+    for st in steps:
+        if st.op == "TRIPLE":
+            out.append(f"{pad}- TRIPLE  {st.args['s']}  {st.args['p']}  {st.args['o']}")
+        elif st.op in ("OPTIONAL","MINUS","EXISTS","NOT_EXISTS"):
+            out.append(f"{pad}- {st.op}")
+            out.append(render_native_plan_text(st.children, indent+1))
+        elif st.op == "FILTER":
+            out.append(f"{pad}- FILTER  ({st.args.get('expr')})")
+        elif st.op == "BIND":
+            out.append(f"{pad}- BIND    ({st.args.get('expr')}) AS {st.args.get('var')}")
+        elif st.op == "VALUES":
+            def _fmt_vals(d): return " ".join([f"{k} {{ {', '.join(v)} }}" for k,v in (d or {}).items()])
+            out.append(f"{pad}- VALUES  { _fmt_vals(st.args.get('values')) }")
+        elif st.op == "UNION":
+            out.append(f"{pad}- UNION")
+            for ch in st.children:
+                out.append(render_native_plan_text(ch.children, indent+1))
+        elif st.op == "DISTINCT":
+            out.append(f"{pad}- DISTINCT")
+        elif st.op == "ORDER":
+            out.append(f"{pad}- ORDER   BY {st.args.get('key')} {st.args.get('dir')}")
+        elif st.op == "LIMIT":
+            out.append(f"{pad}- LIMIT   {st.args.get('k')}")
+        elif st.op == "PROJECT":
+            out.append(f"{pad}- PROJECT {', '.join(st.args.get('vars') or [])}")
+        else:
+            out.append(f"{pad}- {st.op} {st.args}")
+    return "\n".join(out)
+
+# ==============================
+# 3) Gate 判定
+# ==============================
+@dataclass
+class GateDecision:
+    ok: bool
+    reasons: List[str]
+
+def _has_property_path(raw: str) -> bool:
+    # 仅对 | ? * + 的 Path 形式 Gate；^ 与 / 已静态展开
+    return bool(re.search(r"\sns:[^\s\)\}]+[\|\?\*\+]", raw))
+
+def decide_gate(sparql_text: str, sa: SparqlAST, *, check_property_path: bool = True, ignore_var_neq: bool = False) -> GateDecision:
+    reasons: List[str] = []
+    # 不再因为 EXISTS/NOT_EXISTS gate —— 已在可见计划阶段支持
+    if not ignore_var_neq:
+        raw_filters = [f.payload for f in sa.filters if f.kind == "raw"]
+        if any(re.search(r"\?[A-Za-z0-9_]+\s*!=\s*\?[A-Za-z0-9_]+", str(x)) for x in raw_filters):
+            reasons.append("var!=var")
+    # /^ 与 / 已在解析阶段展开；余下的 | ? * + 仍 Gate
+    if check_property_path and _has_property_path(sparql_text):
+        reasons.append("property_path")
+    return GateDecision(ok=(len(reasons)==0), reasons=reasons)
+
+# ==============================
+# 4) L3b：可见 8 原语 plan（常量池 + 全局 DIFF & 字面量半连接 & FILTER 解析）
+# ==============================
+@dataclass
+class Step:
+    op: str
+    args: Dict[str, Any]
+    produces: Optional[str]
+    requires: List[str]
+
+def _new_sid(counter: Dict[str,int]) -> str:
+    i = counter.get("i", 0); counter["i"] = i+1; return f"S{i}"
+
+def _is_mid(x: str) -> bool: return isinstance(x,str) and x.startswith("ns:m.")
+def _mid_val(x: str) -> str: return x.replace("ns:","") if x.startswith("ns:") else x
+def _is_var(x: str) -> bool: return isinstance(x,str) and x.startswith("?")
+def _first_var_in_expr(expr: str) -> Optional[str]:
+    m = re.search(r"\?[A-Za-z0-9_]+", expr or ""); return m.group(0) if m else None
+
+_LIT_RE = re.compile(r'^"(.*?)"(?:@[A-Za-z\-]+|\^\^xsd:[A-Za-z:]+)?$')
+def _strip_literal(o: str) -> Optional[str]:
+    m = _LIT_RE.match(o or ""); return m.group(1) if m else None
+
+# —— 新增：从 FILTER 中抽取 “变量 vs 字面量” 比较（含 xsd:*() 强转）——
+_VAR = r"\?[A-Za-z0-9_]+"
+_LIT = r'"[^"]*"(?:\^\^xsd:[A-Za-z:]+|@[A-Za-z\-]+)?'
+_CAST = r"xsd:[A-Za-z_]+\s*\(\s*(?P<var>%s)\s*\)" % _VAR
+
+def _extract_var_lit_filters(filters: List[FilterAST]) -> List[Tuple[str,str,str]]:
+    out: List[Tuple[str,str,str]] = []
+    for f in filters:
+        if getattr(f, "kind", "") != "raw": 
             continue
+        expr = str(f.payload or "")
+        # 1) xsd:cast(?v) OP "lit"
+        m = re.search(rf"({_CAST})\s*(=|!=|<=|>=|<|>)\s*({_LIT})", expr, re.I)
+        if m:
+            out.append((m.group("var"), m.group(2), m.group(3))); continue
+        # 2) ?v OP xsd:cast("lit")
+        m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*xsd:[A-Za-z_]+\(\s*({_LIT})\s*\)", expr, re.I)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3))); continue
+        # 3) ?v OP "lit"
+        m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*({_LIT})", expr, re.I)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3))); continue
+        # 4) "lit" OP ?v  ->  规范化为 ?v OP' "lit"
+        m = re.search(rf"({_LIT})\s*(=|!=|<=|>=|<|>)\s*({_VAR})", expr, re.I)
+        if m:
+            op = m.group(2)
+            if op == "<": op = ">"
+            elif op == ">": op = "<"
+            elif op == "<=": op = ">="
+            elif op == ">=": op = "<="
+            out.append((m.group(3), op, m.group(1))); continue
+    return out
 
-        s_tp = s_node["type"].rstrip("*")
-        o_tp = o_node["type"].rstrip("*")
+@dataclass
+class BuildCtx:
+    counter: Dict[str,int]
+    steps: List[Step]
+    const_pool: Dict[str,str] = field(default_factory=dict)   # mid -> alias
+    post_diff_set: Set[str] = field(default_factory=set)      # mids（不带 ns:）
 
-        if (s_tp, o_tp) not in legal_pairs:
-            logger.warning("[subgraph_builder] Illegal type pair (ignored): %s – %s  for edge (%r, %r, %r)",
-                           s_tp, o_tp, subj, pred, obj)
-            continue
+    def get_const_alias(self, mid: str) -> str:
+        m = _mid_val(mid)
+        if m not in self.const_pool:
+            a = _new_sid(self.counter)
+            self.steps.append(Step("RETRIEVE", {"mid": m}, a, []))
+            self.const_pool[m] = a
+        return self.const_pool[m]
 
-        # NEW: undirected de-dup by node ids (正反/重复谓词视为同一“语义边”)
-        key = tuple(sorted((s_node["id"], o_node["id"])))
-        if key in _seen_undirected:
-            continue
-        _seen_undirected.add(key)
+def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx) -> Tuple[Optional[str], Dict[str,str], List[Tuple[str,str,str]]]:
+    target = (sa.select_vars[0] if sa.select_vars else "?x")
+    triples = list(sa.triples)
+    steps = ctx.steps; counter = ctx.counter
 
-        # keep raw predicate as-is; planner 无谓词依赖，此处只留一条代表边
-        edges.append([s_node["id"], o_node["id"], pred])
+    anchors: List[Tuple[str,str,str,str]] = []      # (mid, pred, dir, bind_var)
+    var_edges: List[Tuple[str,str,str]] = []        # (u, pred, v)
+    var_from_pred: Dict[str,str] = {}               # ?x p ?v  ->  {?v: p}
+    literal_triples: List[Tuple[str,str,str]] = []  # (s, pred, lit_str)
+    value_to_owner: Dict[str, Tuple[str,str]] = {}  # ?valVar -> (ownerVar, ownerPred)
 
-    # 6) assemble output
-    return {
-        "nodes":   list(nodes.values()),
-        "edges":   edges,
-        "anchors": anchors
+    for (s,p,o) in triples:
+        if _is_mid(s) and _is_var(o):
+            anchors.append((s,p,"fwd",o))
+            if s == target: var_from_pred[o] = p
+        elif _is_var(s) and _is_mid(o):
+            anchors.append((o,p,"rev",s))
+        elif _is_var(s) and _is_var(o):
+            var_edges.append((s,p,o))
+            if s == target: var_from_pred[o] = p
+            value_to_owner[o] = (s,p)
+        elif o.startswith('"'):
+            literal_triples.append((s,p,o))
+
+    def bfs_path(src: str, dst: str) -> Optional[List[Tuple[str,str]]]:
+        adj = collections.defaultdict(list)
+        for u,pp,v in var_edges:
+            adj[u].append((v,pp,"fwd")); adj[v].append((u,pp,"rev"))
+        q = collections.deque([src]); prev={src:None}; pe={}
+        while q:
+            u=q.popleft()
+            if u==dst: break
+            for (w,pp,dd) in adj.get(u,[]):
+                if w in prev: continue
+                prev[w]=u; pe[(u,w)]=(pp,dd); q.append(w)
+        if dst not in prev: return None
+        seq=[]; cur=dst
+        while prev[cur] is not None:
+            u=prev[cur]; pp,dd=pe[(u,cur)]
+            seq.append((pp,dd)); cur=u
+        seq.reverse(); return seq
+
+    # 常量互斥收集（全部放到尾部一次 DIFF）
+    for f in sa.filters:
+        if f.kind == "raw":
+            m = re.search(r"\?x\s*!=\s*ns:(m\.[A-Za-z0-9_]+)", str(f.payload))
+            if m: ctx.post_diff_set.add(m.group(1))
+
+    # 生成锚分支（✅ 常量也经常量池，避免重复 RETRIEVE）
+    branch_out_aliases: List[str] = []
+    for (mid,pred,dir_,bind_v) in anchors:
+        a = ctx.get_const_alias(mid)
+        b = _new_sid(counter)
+        steps.append(Step("HOP", {"pred": pred, "direction": dir_}, b, [a]))
+        cur_alias = b; cur_var = bind_v
+        if cur_var != target:
+            path = bfs_path(cur_var, target)
+            if path:
+                for (pp,dd) in path:
+                    nb = _new_sid(counter)
+                    steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur_alias]))
+                    cur_alias = nb
+        branch_out_aliases.append(cur_alias)
+
+    # 若无锚，尝试 (?x p mid) 反向作为足迹
+    if not branch_out_aliases:
+        for (s,p,o) in triples:
+            if s==target and _is_mid(o):
+                an = ctx.get_const_alias(o)
+                bn = _new_sid(counter)
+                steps.append(Step("HOP", {"pred": p, "direction": "rev"}, bn, [an]))
+                branch_out_aliases.append(bn); break
+
+    # 合流
+    out_alias: Optional[str] = None
+    if len(branch_out_aliases) >= 2:
+        u = _new_sid(counter)
+        steps.append(Step("INTERSECT", {"sets": branch_out_aliases}, u, branch_out_aliases))
+        out_alias = u
+    elif len(branch_out_aliases) == 1:
+        out_alias = branch_out_aliases[0]
+
+    # —— 三元组对象字面量：半连接模板 / 直接 FILTER —— 
+    if out_alias:
+        for (s,q_pred,lit) in literal_triples:
+            lit_val = _strip_literal(lit)
+            if lit_val is None: continue
+            if s == target:
+                nf=_new_sid(counter)
+                steps.append(Step("FILTER", {"attr": q_pred, "op":"==", "value": lit_val}, nf, [out_alias]))
+                out_alias = nf
+            elif _is_var(s):
+                path = bfs_path(target, s)
+                if not path: continue
+                cur = out_alias
+                for (pp,dd) in path:
+                    nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+                nf=_new_sid(counter)
+                steps.append(Step("FILTER", {"attr": q_pred, "op":"==", "value": lit_val}, nf, [cur]))
+                back=nf
+                for (pp,dd) in reversed(path):
+                    nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                    steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+                ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
+                out_alias = ni
+
+    # —— FILTER 中的 “变量 vs 字面量” 比较（含 xsd:*()） → 半连接模板 —— 
+    if out_alias:
+        for (v,op,lit) in _extract_var_lit_filters(sa.filters):
+            if v not in value_to_owner: continue
+            owner, q_pred = value_to_owner[v]
+            lit_val = _strip_literal(lit) or lit.strip('"')
+            if owner == target:
+                nf=_new_sid(counter)
+                steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
+                out_alias = nf
+            else:
+                path = bfs_path(target, owner)
+                if not path: continue
+                cur = out_alias
+                for (pp,dd) in path:
+                    nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+                nf=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [cur]))
+                back=nf
+                for (pp,dd) in reversed(path):
+                    nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                    steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+                ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
+                out_alias = ni
+
+    # —— ORDER BY + TOPK（支持跨跳：复用 BFS 半连接模板） —— 
+    if out_alias and sa.order and sa.limit:
+        expr, dir_ = sa.order[0]
+        var = _first_var_in_expr(expr or "")
+        attr = var_from_pred.get(var or "", None)
+        if attr:
+            s_ord=_new_sid(counter); steps.append(Step("ORDER_BY", {"attr": attr, "dir": dir_}, s_ord, [out_alias])); out_alias=s_ord
+            s_top=_new_sid(counter); steps.append(Step("TOPK", {"k": int(sa.limit)}, s_top, [out_alias])); out_alias=s_top
+        else:
+            # 尝试跨跳：找到 var 的 owner 以及对应谓词
+            if var and var in value_to_owner:
+                owner, owner_pred = value_to_owner[var]
+                path = bfs_path(target, owner)
+                if path:
+                    cur = out_alias
+                    for (pp,dd) in path:
+                        nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+                    so=_new_sid(counter); steps.append(Step("ORDER_BY", {"attr": owner_pred, "dir": dir_}, so, [cur]))
+                    back=so
+                    for (pp,dd) in reversed(path):
+                        nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                        steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+                    si=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, si, [out_alias, back])); out_alias=si
+                    st=_new_sid(counter); steps.append(Step("TOPK", {"k": int(sa.limit)}, st, [out_alias])); out_alias=st
+
+    return out_alias, var_from_pred, var_edges
+
+def build_visible_plan(sa: SparqlAST, catalog: GraphCatalog) -> List[Step]:
+    counter={"i":0}; steps: List[Step]=[]
+    ctx = BuildCtx(counter=counter, steps=steps)
+
+    if sa.unions:
+        branch_aliases: List[str] = []
+        for br in sa.unions:
+            tail, _, _ = _visible_from_branch(br, catalog, ctx=ctx)
+            if tail: branch_aliases.append(tail)
+        if len(branch_aliases) >= 2:
+            u=_new_sid(counter); steps.append(Step("UNION", {"sets": branch_aliases}, u, branch_aliases)); tail=u
+        elif len(branch_aliases) == 1:
+            tail = branch_aliases[0]
+        else:
+            tail = None
+    else:
+        tail, _, _ = _visible_from_branch(sa, catalog, ctx=ctx)
+
+    # 处理 EXISTS / NOT EXISTS（半连接/反半连接）
+    if tail:
+        for f in getattr(sa, "filters", []):
+            if f.kind in ("exists","not_exists"):
+                sub_tail, _, _ = _visible_from_branch(f.payload, catalog, ctx=ctx)
+                if sub_tail:
+                    if f.kind == "exists":
+                        si=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[tail, sub_tail]}, si, [tail, sub_tail])); tail=si
+                    else:
+                        sd=_new_sid(counter); steps.append(Step("DIFF", {"sets":[tail, sub_tail]}, sd, [tail, sub_tail])); tail=sd
+
+    # 全局一次化：?x != ns:CONST
+    if tail and ctx.post_diff_set:
+        const_aliases = [ctx.get_const_alias(m) for m in sorted(ctx.post_diff_set)]
+        if len(const_aliases) >= 2:
+            u=_new_sid(counter); steps.append(Step("UNION", {"sets": const_aliases}, u, const_aliases)); s_const=u
+        else:
+            s_const = const_aliases[0]
+        s_diff=_new_sid(counter); steps.append(Step("DIFF", {"sets":[tail, s_const]}, s_diff, [tail, s_const])); tail=s_diff
+
+    steps.append(Step("NODE_FEATURE", {"attr":"name","scope":"to"}, "Ans", [tail or "S0"]))
+    return steps
+
+def render_visible_text(steps: List[Step], catalog: GraphCatalog) -> str:
+    lines=[]
+    for i,s in enumerate(steps):
+        if s.op=="RETRIEVE": lines.append(f'{i}. RETRIEVE("{s.args["mid"]}") → {s.produces}')
+        elif s.op=="HOP":
+            pred=s.args.get("pred"); direction=(s.args.get("direction") or "fwd").lower()
+            if direction=="rev" and pred in catalog.reverse_map: pred=catalog.reverse_map[pred]; direction="fwd"
+            fn="ForwardHop" if direction=="fwd" else "ReverseHop"; lines.append(f"{i}. {fn}({pred}) → {s.produces}")
+        elif s.op in ("INTERSECT","UNION","DIFF"):
+            sets=", ".join(s.args.get("sets") or []); lines.append(f"{i}. {s.op}({sets}) → {s.produces}")
+        elif s.op=="FILTER":
+            a,op,v=s.args.get("attr"), s.args.get("op"), s.args.get("value"); lines.append(f'{i}. FILTER("{a}", "{op}", "{v}") → {s.produces}')
+        elif s.op=="ORDER_BY":
+            lines.append(f'{i}. ORDER_BY("{s.args["attr"]}", {s.args.get("dir","ASC")}) → {s.produces}')
+        elif s.op=="TOPK": lines.append(f'{i}. TOPK({s.args["k"]}) → {s.produces}')
+        elif s.op=="NODE_FEATURE": lines.append(f'{i}. NODE_FEATURE("{s.args["attr"]}", scope={s.args.get("scope","to")}) → Ans')
+        else: lines.append(f"{i}. {s.op} {s.args} → {s.produces}")
+    return "\n".join(lines)
+
+# ==============================
+# 5) 入口
+# ==============================
+@dataclass
+class PipelineOutput:
+    L1_ast: Any
+    L2_native_steps: List[NativeStep]
+    L2_native_plan_text: str
+    L3b_visible_steps: List[Step]
+    plan_text: str
+    gated_reasons: List[str]
+    # 轻量聚合标记（答案阶段处理；不引入新原语）
+    answer_agg: Optional[str] = None
+    answer_agg_var: Optional[str] = None
+
+def compile_query(*, sparql: str, catalog: Optional[GraphCatalog]=None, gate_property_path: bool=True, ignore_var_neq: bool=False) -> PipelineOutput:
+    catalog = catalog or GraphCatalog()
+    sa = parse_sparql(sparql or "SELECT ?x WHERE {}")
+
+    native = build_sparql_native_linear(sa)
+    native_text = render_native_plan_text(native)
+
+    gd = decide_gate(sparql, sa, check_property_path=gate_property_path, ignore_var_neq=ignore_var_neq)
+    if not gd.ok:
+        return PipelineOutput(
+            L1_ast=sa,
+            L2_native_steps=native,
+            L2_native_plan_text=native_text,
+            L3b_visible_steps=[],
+            plan_text=f"(gated: {', '.join(gd.reasons)})",
+            gated_reasons=list(gd.reasons),
+            answer_agg=None, answer_agg_var=None,
+        )
+
+    vis = build_visible_plan(sa, catalog)
+    vis_text = render_visible_text(vis, catalog)
+
+    # 识别 COUNT
+    m_cnt = re.search(r"SELECT\s+.*COUNT\s*\(\s*(\?[A-Za-z0-9_]+|\*)\s*\)", sparql, re.I | re.S)
+    ans_agg = "count" if m_cnt else None
+    ans_var = (m_cnt.group(1) if m_cnt else None)
+
+    return PipelineOutput(
+        L1_ast=sa,
+        L2_native_steps=native,
+        L2_native_plan_text=native_text,
+        L3b_visible_steps=vis,
+        plan_text=vis_text,
+        gated_reasons=[],
+        answer_agg=ans_agg, answer_agg_var=ans_var,
+    )
+
+if __name__ == "__main__":
+    s = '''
+    PREFIX ns: <http://rdf.freebase.com/ns/>
+    SELECT DISTINCT ?x
+    WHERE {
+      FILTER (?x != ns:m.0f8l9c)
+      ns:m.0f8l9c ns:location.location.adjoin_s ?y .
+      ?y ns:location.adjoining_relationship.adjoins ?x .
+      ?x ns:common.topic.notable_types ns:m.01mp .
+      ?x ns:location.country.administrative_divisions ns:m.013v_g .
     }
-
-
+    ORDER BY DESC(xsd:datetime(?sk0))
+    LIMIT 1
+    '''
+    cat = GraphCatalog(reverse_map={"location.location.adjoin_s":"location.adjoining_relationship.adjoins"})
+    po = compile_query(sparql=s, catalog=cat)
+    print("# L2 — 原生 SPARQL 线性 plan")
+    print(po.L2_native_plan_text)
+    print("\n# L3b — 可见 8 函数 plan（若未 gated）")
+    print(po.plan_text)
