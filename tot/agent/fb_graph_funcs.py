@@ -8,19 +8,20 @@ Freebase 图函数（Virtuoso/HTTP SPARQL），对齐“最小原语”执行接
   - filter(items, attr, op, value)               # 包含 overlap 语义：attr="overlap", value=(from_prop,to_prop,L,R)
   - order_by(items, attr, direction="ASC"|"DESC")
   - topk(items, k)
-  - union(a, b) / intersect(a, b)
+  - union(a, b) / intersect(a, b) / diff(a, b)
   - node_feature(items, attr, scope="to"|"mid"|"src")
 
-保留并复用你原有的：
+保留并复用你原有的内部实现：
   - _sparql_rows / _get_node_data（节点全量三元组缓存）
-  - hop_k / filter_value / filter_interval_overlap / sort_topk / set_union / set_intersect
+  - hop_k / filter_value / filter_interval_overlap / sort_topk / set_union / set_intersect / set_diff
   - project_node / project_property（若上层需要“人类可读答案”或属性值）
 
-依赖：
-  * pyodbc（优先走 ODBC，失败则可选 HTTP SPARQL；HTTP 需要 'requests'）
-  * 环境变量参考：
-      FREEBASE_ODBC_DSN / FREEBASE_SQL_HOST / FREEBASE_SQL_PORT
-      FREEBASE_DBA_USER / FREEBASE_DBA_PASSWORD / FREEBASE_SPARQL_URL
+依赖（其一即可）：
+  * ODBC: FREEBASE_ODBC_DSN 或 FREEBASE_SQL_HOST/FREEBASE_SQL_PORT/FREEBASE_DBA_USER/FREEBASE_DBA_PASSWORD
+  * HTTP: FREEBASE_SPARQL_URL（需要安装 requests）
+并确保本体文件可用：
+  - ontology/fb_roles.tsv（角色边清单）
+  - ontology/reverse_properties.tsv（反向谓词映射）
 """
 from __future__ import annotations
 import os
@@ -245,20 +246,13 @@ class FBGraphFuncs:
         ontology_dir: str = "tot/ontology",
     ) -> None:
         # 1) 读环境或参数
-        # --- 新增：集中读取/挂载环境变量（一次性） ---
-        # ODBC/HTTP 超时与重试
         self._odbc_timeout_s = int(os.getenv("FREEBASE_ODBC_TIMEOUT", "10"))
         self._http_timeout = int(os.getenv("FREEBASE_HTTP_TIMEOUT", "12"))
-        # 语义：1 = 最多再试一次；0 = 不重试
         self._http_max_retry = int(os.getenv("FREEBASE_HTTP_MAX_RETRY", "1"))
-        # 节点三元组上限（_get_node_data）
         self._node_triple_limit = int(os.getenv("FB_MAX_TRIPLES_PER_NODE", "800"))
-        # hop 每跳 LIMIT
         self._hop_limit = int(os.getenv("FB_HOP_PER_STEP_LIMIT", "500"))
-        # 角色边穿透总开关/最大展开上限
         self._role_penetration = bool(int(os.getenv("FB_ROLE_PENETRATION", "0")))
         self._role_penetration_max = int(os.getenv("FB_ROLE_PENETRATION_MAX", "100"))
-        # list_* 谓词数量上限
         self._list_pred_limit = int(os.getenv("FB_LIST_PRED_LIMIT", "2000"))
 
         odbc_dsn = odbc_dsn or os.getenv("FREEBASE_ODBC_DSN")
@@ -285,10 +279,10 @@ class FBGraphFuncs:
             FBGraphFuncs._ODBC = conn
         self._conn = FBGraphFuncs._ODBC
         self._cur = self._conn.cursor()
-
-        # 1) ODBC 超时（秒）
-        try: self._cur.timeout = self._odbc_timeout_s
-        except Exception: pass
+        try:
+            self._cur.timeout = self._odbc_timeout_s
+        except Exception:
+            pass
 
         # 3) 读本体/映射（可选）
         roles_rows = _read_tsv_any(
@@ -389,7 +383,6 @@ class FBGraphFuncs:
             # ODBC 失败才走 HTTP fallback
             if not self._http or not self.sparql_url:
                 raise
-            # HTTP：最多一次重试（仅在超时/连接错误时）
             attempts = 1 + (1 if self._http_max_retry > 0 else 0)
             last_exc = None
             for i in range(attempts):
@@ -410,11 +403,9 @@ class FBGraphFuncs:
                     last_exc = e
                     if i + 1 >= attempts:
                         raise
-                    # 否则仅重试一次
                     continue
                 except Exception:
                     raise
-            # 正常不达此处
             if last_exc:
                 raise last_exc
             raise
@@ -472,36 +463,28 @@ class FBGraphFuncs:
         """
         若缓存里没有指定字面量谓词的值，则发一条轻量查询补齐：
           SELECT ?o WHERE { fb:<mid> fb:<pred> ?o . FILTER(isLiteral(?o)) } LIMIT 2
-        仅写入第一条值（与原先 features[str]->str 的单值语义一致）。
+        仅写入第一条值（与 features[str]->str 的单值语义一致）。
         """
         nid = str(node_id)
         info = self._node_cache.get(nid)
         if info is None:
             info = self._get_node_data(nid) or {"neighbors": {}, "features": {}}
         feats: Dict[str, str] = info.setdefault("features", {})  # type: ignore[assignment]
-        # 特判：attr = "name" 走 type.object.name
         actual_pred = "type.object.name" if pred == "name" else pred
         if actual_pred in feats:
-            # 若用户请求的是 "name" 而缓存只有 type.object.name，则同步一次 name
             if pred == "name" and "name" not in feats:
                 feats["name"] = feats.get(actual_pred, "")
             return
-        q = (
-            PREFIX
-            + f"SELECT ?o WHERE {{ fb:{nid} fb:{actual_pred} ?o . FILTER(isLiteral(?o)) }} LIMIT 2"
-        )
+        q = PREFIX + f"SELECT ?o WHERE {{ fb:{nid} fb:{actual_pred} ?o . FILTER(isLiteral(?o)) }} LIMIT 2"
         try:
             rows = self._sparql_rows(q) or []
         except Exception:
             rows = []
         if rows:
-            val = str(rows[0][0])
-            # 去掉时区后缀，保持与 _get_node_data 处理一致
-            val = re.sub(r"(-|\+)\d\d:\d\d$", "", val)
+            val = re.sub(r"(-|\+)\d\d:\d\d$", "", str(rows[0][0]))
             feats[actual_pred] = val
             if actual_pred == "type.object.name" and "name" not in feats:
                 feats["name"] = val
-        # 将更新写回缓存
         self._node_cache[nid] = info
 
     # ---------- 已有 API ----------
@@ -546,22 +529,19 @@ class FBGraphFuncs:
             rows = self._sparql_rows(q) or []
         except Exception:
             rows = []
-        # 保持“仅返回键名”的语义，去前缀
-        keys = sorted(_strip_ns(r[0]) for r in rows)
-        return keys
+        return sorted(_strip_ns(r[0]) for r in rows)
 
     def get_feature(self, node_id: str, feat: str):
         nid = str(node_id)
         info = self._get_node_data(nid) or {}
         feats = (info.get("features") or {})
         if feat not in feats:
-            # 按需补齐；"name" → "type.object.name"
             self._ensure_feature(nid, feat)
             feats = (self._node_cache.get(nid, {}) or {}).get("features", {}) or {}
         return feats.get(feat)
 
     def hop_k(self, ids: List[str], rel: str, k: int = 1, reverse: bool = False) -> Set[str]:
-        """保留：兼容早期 API 的纯节点 hop（role 边自动“穿透”到非中介节点）。"""
+        """兼容早期 API 的纯节点 hop（role 边在开关允许时“穿透”到非中介节点）。"""
         cur: Set[str] = set(map(str, ids))
         rel = str(rel)
         for _ in range(int(k)):
@@ -574,20 +554,17 @@ class FBGraphFuncs:
                     + f"SELECT DISTINCT ?src WHERE {{ ?src fb:{rel} ?o . VALUES ?o {{ {vals} }} }} "
                     + f"LIMIT {self._hop_limit}"
                 )
-                var = 0
             else:
                 query = (
                     PREFIX
                     + f"SELECT DISTINCT ?tgt WHERE {{ VALUES ?s {{ {vals} }} . ?s fb:{rel} ?tgt }} "
                     + f"LIMIT {self._hop_limit}"
                 )
-                var = 0
             try:
                 rows = self._sparql_rows(query)
             except Exception:
                 rows = []
-
-            nxt = {_strip_ns(r[var]) for r in rows}
+            nxt = {_strip_ns(r[0]) for r in rows}
 
             # 角色边“穿透”受开关与上限控制（默认关闭）
             if self._role_penetration and rel in self.roles and nxt:
@@ -605,7 +582,6 @@ class FBGraphFuncs:
                         if len(expanded) >= self._role_penetration_max:
                             break
                 nxt = expanded
-
             cur = nxt
         return cur
 
@@ -645,17 +621,13 @@ class FBGraphFuncs:
         # 首跳：拿到对端节点（可能是中介）
         if direction == "rev":
             query = PREFIX + f"SELECT DISTINCT ?src WHERE {{ ?src fb:{pred} ?o . VALUES ?o {{ {vals} }} }}"
-            var = 0
         else:
             query = PREFIX + f"SELECT DISTINCT ?tgt WHERE {{ VALUES ?s {{ {vals} }} . ?s fb:{pred} ?tgt }}"
-            var = 0
-
         try:
             rows = self._sparql_rows(query)
         except Exception:
             rows = []
-
-        first_hop: Set[str] = {_strip_ns(r[var]) for r in rows}
+        first_hop: Set[str] = {_strip_ns(r[0]) for r in rows}
 
         # 非 role 边：直接返回节点集合
         if (pred not in self.roles) and (return_records is not True):
@@ -847,6 +819,10 @@ class FBGraphFuncs:
     def topk(self, items: Union[Iterable[str], List[Dict[str, Any]]], k: int):
         return list(items)[: max(0, int(k))]
 
+    # 向后兼容：等价于 order_by + topk
+    def sort_topk(self, items, attr: str, k: int, direction: str = "DESC"):
+        return self.topk(self.order_by(items, attr, direction=direction), k)
+
     # 6) 集合运算
     def union(self, a: Union[Iterable[str], List[Dict[str, Any]]], b: Union[Iterable[str], List[Dict[str, Any]]]):
         return self.set_union(a, b)
@@ -889,7 +865,6 @@ class FBGraphFuncs:
                 if key and key in bs:
                     kept.append(rec)
             return kept
-        # a 是普通“节点列表”（可能已排序），需保序交集
         if isinstance(a, list):
             bs: Set[str] = set()
             if isinstance(b, list) and b:
@@ -1036,13 +1011,21 @@ class FBGraphFuncs:
         return out
 
 
-    # 暴露首字母大写的别名，便于 GraphAgent 动态分发
-    Filter = filter_value
-    OrderBy = order_by
-    TopK = topk
-    Union = union
+    # ---- 首字母大写的别名（供上层动态分发）----
+    Retrieve  = retrieve
+    Follow    = follow
+
+    # 关键：Filter 绑定到“含 overlap 的通用 filter()”
+    Filter    = filter
+    FilterValue = filter_value
+    FilterIntervalOverlap = filter_interval_overlap
+
+    OrderBy   = order_by
+    TopK      = topk
+    Union     = union
     Intersect = intersect
-    Diff = diff
+    Diff      = diff
+    NodeFeature = node_feature
 
 
 __all__ = ["FBGraphFuncs"]

@@ -9,6 +9,7 @@ from tot.agent.stage_detector import StageDetectorSteps, attest_meta
 
 # ------------- Stage-mode -------------
 from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
+from tot.agent.types import StepOutcome
 from tot.utils.json_fallback import safe_json_loads
 from tot.agent.search_node import SearchNode
 
@@ -516,6 +517,23 @@ class GraphAgent:
         if dataset_symm and not self.undirected_relations:
             self._log("boot", f"UNDIRECTED_RELATIONS configured but none recognized: {sorted(dataset_symm)[:8]}")
 
+        # ----- Re-entrant step state (single-step API support) -----
+        self._phase: str = "idle"
+        self._current: Optional[SearchNode] = None
+        self._last_thought: str = ""
+        self._last_observation: str = ""
+        self._last_action_json: str = ""
+        self._cached_reflection_thought_prompt: str = ""
+        self._cached_reflection_action_prompt: str = ""
+        self._reflect_attempt: int = 0
+        self._reflect_fail_action: dict | None = None
+        self._reflect_fail_obs: str = ""
+        self._reflect_prev_thought: str = ""
+        self._reflect_base_node: Optional[SearchNode] = None
+        self._reflect_anchor_node: Optional[SearchNode] = None
+        self._in_step: bool = False
+        self._stage_idx_before: Optional[int] = None
+
     def set_retriever(self, retriever):
         """供 run.py 在构造后注入只读索引检索器"""
         self.retriever = retriever
@@ -750,6 +768,16 @@ class GraphAgent:
         sig_for_dedupe: str,
         action: dict,
     ):
+        pretty_for_echo = self._sig2pretty.get(sig_for_dedupe)
+        if not pretty_for_echo:
+            try:
+                pretty_for_echo = json.dumps(
+                    action,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            except Exception:
+                pretty_for_echo = str(action)
         gfunc = getattr(self, "gfunc", None)
         if gfunc is None or not hasattr(gfunc, fn):
             return None
@@ -906,7 +934,7 @@ class GraphAgent:
         st.pop("last_err_code", None)
         st["last_valid_obs"] = obs_text
         st["last_action"] = action
-        st["last_action_echo"] = action_orig_for_echo
+        st["last_action_echo"] = pretty_for_echo
         self.executed_actions.add(sig_for_dedupe)
         if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
             self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
@@ -1113,6 +1141,23 @@ class GraphAgent:
         except Exception:
             self._fixed_head_cache = {}
 
+        # Single-step API runtime state
+        self._phase = "idle"
+        self._current = None
+        self._last_thought = ""
+        self._last_observation = ""
+        self._last_action_json = ""
+        self._cached_reflection_thought_prompt = ""
+        self._cached_reflection_action_prompt = ""
+        self._reflect_attempt = 0
+        self._reflect_fail_action = None
+        self._reflect_fail_obs = ""
+        self._reflect_prev_thought = ""
+        self._reflect_base_node = None
+        self._reflect_anchor_node = None
+        self._in_step = False
+        self._stage_idx_before = None
+
     def _hard_reset(self):
         """
         Wipe ALL mutable runtime state created during one QA session.
@@ -1121,6 +1166,662 @@ class GraphAgent:
         self.executed_actions.clear()
         self.executed_thoughts.clear()
         self._init_state()
+
+    # -------- Single-step helper utilities --------
+    def _cur_stage_idx(self) -> int:
+        if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+            return max(0, len(self.stage_mgr.stack) - 1)
+        return 0
+
+    def _active_budget_of(self, node: Optional[SearchNode]) -> Optional[int]:
+        if not (self.stage_mgr and self.stage_mgr.stack):
+            return None
+        if node is None:
+            return None
+        stage = self.stage_mgr.stack[-1]
+        if node in stage.branch_budget:
+            return stage.branch_budget.get(node)
+        try:
+            cur = stage.active_branches[stage.branch_idx]
+        except Exception:
+            return None
+        return stage.branch_budget.get(cur)
+
+    def _mk_out(
+        self,
+        *,
+        prompt: str,
+        phase_before: str,
+        observation: str,
+        err: Optional[str],
+        progress: bool,
+        done: bool,
+        answer: str = "",
+    ) -> StepOutcome:
+        stage_idx_before = getattr(self, "_stage_idx_before", None)
+        stage_idx_after = self._cur_stage_idx()
+        branch_idx = None
+        budget = None
+        milestone = None
+        stage_hint = ""
+
+        if self.stage_mgr and self.stage_mgr.stack:
+            stage = self.stage_mgr.stack[-1]
+            branch_idx = getattr(stage, "branch_idx", None)
+            budget = self._active_budget_of(self._current)
+
+        if self.detector and getattr(self.detector, "enabled", False):
+            try:
+                milestone = self.detector.current()
+                stage_hint = self.detector.hint()
+            except Exception:
+                milestone = None
+                stage_hint = ""
+
+        info = {
+            "dataset_qid": getattr(self, "_qid", None),
+            "milestone": milestone,
+            "stage_hint": stage_hint,
+            "last_action_json": self._last_action_json,
+            "last_observation": observation,
+            "reflect_attempt": self._reflect_attempt if str(self._phase).startswith("reflection") else 0,
+            "reflect_prev_thought": self._reflect_prev_thought,
+        }
+
+        return StepOutcome(
+            prompt=prompt or "",
+            phase_before=phase_before,
+            phase_after=self._phase,
+            observation=observation or "",
+            err_code=err,
+            progress=bool(progress),
+            done=bool(done),
+            answer=answer if done else "",
+            stage_idx_before=stage_idx_before,
+            stage_idx_after=stage_idx_after,
+            branch_idx=branch_idx,
+            budget_current=budget,
+            info=info,
+        )
+
+    def on_step(self, outcome: StepOutcome):  # pragma: no cover - hook for environments
+        """Optional callback executed after each atomic step."""
+        return None
+
+    def current_phase(self) -> str:
+        return self._phase
+
+    def current_prompt(self) -> str:
+        if self._phase == "thought" and self._current is not None:
+            return self._prompt(self._current.scratchpad, "thought", self._current.state)
+        if self._phase == "action" and self._current is not None:
+            scratch = self._current.scratchpad
+            if self._last_thought:
+                scratch = scratch + "\nThought: " + self._last_thought
+            return self._prompt(scratch, "action", self._current.state)
+        if self._phase == "reflection_thought":
+            return self._cached_reflection_thought_prompt
+        if self._phase == "reflection_action":
+            return self._cached_reflection_action_prompt
+        return ""
+
+    def reset_episode(
+        self,
+        question: str,
+        gold,
+        plan_bundle: Optional[Dict[str, Any]] = None,
+    ) -> StepOutcome:
+        if self._in_step:
+            raise RuntimeError("GraphAgent is already stepping; finish the previous step before resetting.")
+
+        self._hard_reset()
+        self.score = 0.0
+        try:
+            self._fixed_head_cache.clear()
+        except Exception:
+            self._fixed_head_cache = {}
+
+        print(f">>> [GraphAgent.run] start. question={question!r}, gt_answer={gold!r}")
+
+        self.question = question
+        self.key = gold
+
+        if plan_bundle is not None:
+            self.plan_linear = plan_bundle.get("linear", []) or []
+            resolved = plan_bundle.get("resolved_entities", {}) or {}
+            if resolved:
+                self.entity_hint = resolved
+
+        pl = list(getattr(self, "plan_linear", []))
+        uids = [s.get("uid") for s in pl]
+        self._log("boot", f"received plan_linear.len={len(pl)} uids={uids}")
+
+        have_plan = bool(pl)
+        if (not self.entity_hint) and (not getattr(self, "no_fallback_resolve", False)) and (not have_plan):
+            try:
+                from tot.planner.keyword_extractor import extract_keywords
+                from tot.planner.type_classifier import classify_keywords
+                from tot.planner.entity_resolver import resolve_entities
+
+                toks = extract_keywords(
+                    question,
+                    self.llm,
+                    temperature=self.temperature,
+                    max_retry=3,
+                )
+                if isinstance(toks, dict):
+                    toks = toks.get("biomedical_keywords", [])
+                toks = sorted(set(toks))
+                if toks:
+                    label = classify_keywords(toks)
+                    ents = label.get("entities", [])
+                    if ents:
+                        self.entity_hint = resolve_entities(
+                            ents,
+                            self.retriever,
+                            question,
+                            top_k=3,
+                        )
+                    else:
+                        self.entity_hint = {}
+                else:
+                    self.entity_hint = {}
+            except Exception as e:
+                logger.debug("Fallback entity resolve failed: %s", e)
+                self.entity_hint = {}
+        else:
+            self._log(
+                "boot",
+                f"skip fallback resolver: have_plan={have_plan} "
+                f"no_fallback_resolve={getattr(self,'no_fallback_resolve', False)} "
+                f"entity_hint={bool(self.entity_hint)}",
+            )
+
+        self.detector = StageDetectorSteps(getattr(self, "plan_linear", []), log_fn=self._log)
+        self.detector.agent = self
+        self.detector.reset_runtime()
+
+        try:
+            det_steps = list(getattr(self.detector, "steps", []))
+            det_uids = [s.get("uid") for s in det_steps]
+            cur = self.detector.current() if self.detector and self.detector.enabled else None
+            cur_uid = cur.get("uid") if isinstance(cur, dict) else None
+            self._log(
+                "boot",
+                f"detector.steps={len(det_steps)} uids={det_uids} first_uid={cur_uid}",
+            )
+        except Exception as e:
+            self._log("boot", f"detector.inspect.error={e}")
+
+        root_state = copy.deepcopy(self.root_state_tpl)
+        root = SearchNode(root_state, "", 0, None, backbone_log="")
+        self.root = root
+
+        first_ms = self.detector.current() if (self.detector and self.detector.enabled) else None
+        self.stage_mgr.start_stage(root, milestone=first_ms)
+
+        self._phase = "thought"
+        self._current = root
+        self._last_thought = ""
+        self._last_observation = ""
+        self._last_action_json = ""
+        self._cached_reflection_thought_prompt = ""
+        self._cached_reflection_action_prompt = ""
+        self._reflect_attempt = 0
+        self._reflect_fail_action = None
+        self._reflect_fail_obs = ""
+        self._reflect_prev_thought = ""
+        self._reflect_base_node = None
+        self._reflect_anchor_node = None
+        self._stage_idx_before = self._cur_stage_idx()
+
+        prompt = self.current_prompt()
+        outcome = self._mk_out(
+            prompt=prompt,
+            phase_before="idle",
+            observation="",
+            err=None,
+            progress=False,
+            done=False,
+        )
+        try:
+            self.on_step(outcome)
+        except Exception:
+            pass
+        return outcome
+
+    def step_with_response(self, response: str | dict | None = None) -> StepOutcome:
+        if self._in_step:
+            raise RuntimeError("GraphAgent is already stepping; concurrent step is not allowed.")
+
+        self._in_step = True
+        try:
+            if self._phase == "done":
+                outcome = self._mk_out(
+                    prompt="",
+                    phase_before="done",
+                    observation="",
+                    err=None,
+                    progress=False,
+                    done=True,
+                    answer=getattr(self, "answer", ""),
+                )
+                try:
+                    self.on_step(outcome)
+                except Exception:
+                    pass
+                return outcome
+
+            if self._current is None:
+                raise RuntimeError("reset_episode() must be called before stepping.")
+
+            self._stage_idx_before = self._cur_stage_idx()
+            phase_name = self._phase
+
+            # ---- Thought & Reflection Thought ----
+            if phase_name == "thought":
+                prompt = self.current_prompt()
+                raw = self._call_llm(prompt, "thought") if response is None else str(response)
+                text = self._sanitize_thought_output(raw)
+                norm_t = _norm(text)
+
+                if norm_t in self.executed_thoughts:
+                    self._current.state["last_err_code"] = "duplicate_thought"
+                    ob = self._error("duplicate_thought")
+                    self._log("thought", "ERROR duplicate_thought")
+                    stage = self.stage_mgr.stack[-1]
+                    delta_inc = f"Thought: {text}\nObservation: {ob}"
+                    child = SearchNode(
+                        copy.deepcopy(self._current.state),
+                        delta_inc,
+                        self._current.depth + 1,
+                        self._current,
+                        backbone_log=stage.static_backbone + stage.dynamic_log,
+                    )
+                    child.failed = True
+                    self._current.children.append(child)
+                    self._reflect_base_node = self._current
+                    self._reflect_anchor_node = child
+                    self._reflect_attempt += 1
+                    self._reflect_fail_action = {"name": "Thought", "args": {"text": text}}
+                    self._reflect_fail_obs = ob
+                    self._cached_reflection_thought_prompt = self._reflection_thought_prompt(
+                        self._current,
+                        self._reflect_fail_action,
+                        ob,
+                        self._reflect_attempt,
+                    )
+                    self._phase = "reflection_thought"
+                    outcome = self._mk_out(
+                        prompt=self._cached_reflection_thought_prompt,
+                        phase_before=phase_name,
+                        observation="",
+                        err="duplicate_thought",
+                        progress=False,
+                        done=False,
+                    )
+                    try:
+                        self.on_step(outcome)
+                    except Exception:
+                        pass
+                    return outcome
+
+                self.executed_thoughts.add(norm_t)
+                if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+                    self.stage_mgr.stack[-1].executed_thoughts.add(norm_t)
+
+                self._last_thought = text
+                self._phase = "action"
+                next_prompt = self.current_prompt()
+                outcome = self._mk_out(
+                    prompt=next_prompt,
+                    phase_before=phase_name,
+                    observation="",
+                    err=None,
+                    progress=False,
+                    done=False,
+                )
+                try:
+                    self.on_step(outcome)
+                except Exception:
+                    pass
+                return outcome
+
+            if phase_name == "reflection_thought":
+                prompt = self.current_prompt()
+                raw = self._call_llm(prompt, "reflection_thought") if response is None else str(response)
+                rtext = self._sanitize_thought_output(raw)
+                self._reflect_prev_thought = rtext
+                base = self._reflect_base_node or (self._current.parent or self._current)
+                self._cached_reflection_action_prompt = self._reflection_action_prompt(
+                    base,
+                    self._reflect_fail_action or {},
+                    self._reflect_fail_obs or "",
+                    self._reflect_attempt,
+                    rtext,
+                )
+                self._phase = "reflection_action"
+                outcome = self._mk_out(
+                    prompt=self._cached_reflection_action_prompt,
+                    phase_before=phase_name,
+                    observation="",
+                    err=None,
+                    progress=False,
+                    done=False,
+                )
+                try:
+                    self.on_step(outcome)
+                except Exception:
+                    pass
+                return outcome
+
+            # ---- Action & Reflection Action ----
+            if phase_name in {"action", "reflection_action"}:
+                prompt = self.current_prompt()
+                aline = response
+                if aline is None:
+                    aline = self._call_llm(prompt, phase_name)
+
+                parsing_failed = False
+                aobj = None
+                if isinstance(aline, dict):
+                    aobj = aline
+                else:
+                    try:
+                        aobj = self._parse_action(aline)
+                    except Exception:
+                        parsing_failed = True
+
+                parent_node = (
+                    self._current
+                    if phase_name == "action"
+                    else (self._reflect_base_node or (self._current.parent or self._current))
+                )
+                attach_parent = (
+                    self._current
+                    if phase_name == "action"
+                    else (self._reflect_anchor_node or self._current)
+                )
+
+                if parsing_failed:
+                    ob = "parse error: Could not parse your JSON."
+                    parent_node.state["last_err_code"] = "parse"
+                    stage = self.stage_mgr.stack[-1]
+                    raw_line = str(aline) if aline is not None else "<unavailable>"
+                    if phase_name == "action":
+                        thought_line = f"Thought: {self._last_thought}" if self._last_thought else ""
+                    else:
+                        thought_line = self._reflect_prev_thought or ""
+                    lines = []
+                    if thought_line:
+                        lines.append(thought_line)
+                    lines.append(f"Action: {raw_line}")
+                    lines.append(f"Observation: {ob}")
+                    delta_inc = "\n".join(lines)
+                    child = SearchNode(
+                        copy.deepcopy(parent_node.state),
+                        delta_inc,
+                        attach_parent.depth + 1,
+                        attach_parent,
+                        backbone_log=stage.static_backbone + stage.dynamic_log,
+                    )
+                    child.failed = True
+                    attach_parent.children.append(child)
+
+                    self._reflect_base_node = parent_node
+                    if phase_name == "action":
+                        self._reflect_anchor_node = child
+                    elif self._reflect_anchor_node is None:
+                        self._reflect_anchor_node = attach_parent
+                    self._reflect_attempt += 1
+                    self._reflect_fail_action = {"_raw_aline": raw_line, "_error": "parse"}
+                    self._reflect_fail_obs = ob
+                    base = self._reflect_base_node or parent_node
+                    self._cached_reflection_thought_prompt = self._reflection_thought_prompt(
+                        base,
+                        self._reflect_fail_action,
+                        ob,
+                        self._reflect_attempt,
+                    )
+                    self._phase = "reflection_thought"
+
+                    exhausted = self.stage_mgr.tick() <= 0
+                    if exhausted:
+                        nxt = self.stage_mgr.recover()
+                        if not nxt:
+                            self.stopped = True
+                            self._phase = "done"
+                            outcome = self._mk_out(
+                                prompt="",
+                                phase_before=phase_name,
+                                observation="Stage budget exhausted; stopping.",
+                                err=None,
+                                progress=False,
+                                done=True,
+                                answer=getattr(self, "answer", ""),
+                            )
+                            try:
+                                self.on_step(outcome)
+                            except Exception:
+                                pass
+                            return outcome
+                        self._current = nxt
+                        self._phase = "thought"
+                        self._last_thought = ""
+                        self._reflect_base_node = None
+                        self._reflect_fail_action = None
+                        self._reflect_fail_obs = ""
+                        self._reflect_prev_thought = ""
+                        self._reflect_anchor_node = None
+                        self._cached_reflection_thought_prompt = ""
+                        self._cached_reflection_action_prompt = ""
+
+                    next_prompt = (
+                        self._cached_reflection_thought_prompt
+                        if self._phase == "reflection_thought"
+                        else self.current_prompt()
+                    )
+                    outcome = self._mk_out(
+                        prompt=next_prompt,
+                        phase_before=phase_name,
+                        observation=ob,
+                        err="parse",
+                        progress=False,
+                        done=False,
+                    )
+                    try:
+                        self.on_step(outcome)
+                    except Exception:
+                        pass
+                    return outcome
+
+                # ---- Execute action ----
+                base_state = copy.deepcopy(parent_node.state)
+                ob, done, an, _, progress, _ = self._exec_single(aobj, base_state)
+                self._log("observation", ob)
+                self._last_observation = ob
+                self._last_action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
+                stage_for_child = self.stage_mgr.stack[-1]
+
+                if phase_name == "action":
+                    thought_line = f"Thought: {self._last_thought}" if self._last_thought else ""
+                else:
+                    thought_line = self._reflect_prev_thought or ""
+                lines = []
+                if thought_line:
+                    lines.append(thought_line)
+                lines.append(f"Action: {self._last_action_json}")
+                lines.append(f"Observation: {ob}")
+                delta_inc = "\n".join(lines)
+
+                child = SearchNode(
+                    base_state,
+                    delta_inc,
+                    attach_parent.depth + 1,
+                    attach_parent,
+                    backbone_log=stage_for_child.static_backbone + stage_for_child.dynamic_log,
+                )
+                child.last_action = aobj
+                child.finished = done
+                child.answer = an
+                err = base_state.get("last_err_code")
+                child.failed = bool(err)
+                attach_parent.children.append(child)
+
+                if not child.failed:
+                    stage = self._stage_of(parent_node)
+                    if stage:
+                        self._swap_branch(stage, parent_node, child)
+
+                self._current = child
+
+                if done:
+                    stage_idx = len(self.stage_mgr.stack) - 1
+                    last_stage = self.stage_mgr.stack[stage_idx]
+                    self._log(
+                        "backbone",
+                        f"[before] id={id(last_stage)} len(bk)={len(last_stage.static_backbone)} len(delta)={len(child.delta)}",
+                    )
+                    lim_tok = getattr(self.stage_mgr, "_ctx_limit", MAX_BACKBONE_CHARS)
+                    cpt = float(getattr(self.stage_mgr, "_avg_chars_per_tok", 3.5))
+                    char_budget = int(max(lim_tok * cpt, lim_tok))
+                    last_stage.static_backbone = (
+                        last_stage.static_backbone + child.delta
+                    )[-char_budget:]
+                    last_stage.static_backbone = self.stage_mgr._trim_to_token_limit(
+                        last_stage.static_backbone,
+                        lim_tok,
+                    )
+                    self._log(
+                        "backbone",
+                        f"[after ] id={id(last_stage)} len(bk)={len(last_stage.static_backbone)} sample={repr(last_stage.static_backbone[:120])}",
+                    )
+                    self._log(
+                        "Backbone",
+                        f"static_backbone[-1000:]\n{last_stage.static_backbone[-1000:]}",
+                    )
+                    self.finished = True
+                    self.answer = an
+                    self.best_path = child.scratchpad
+                    self._phase = "done"
+                    self._reflect_base_node = None
+                    self._reflect_attempt = 0
+                    self._reflect_fail_action = None
+                    self._reflect_fail_obs = ""
+                    self._reflect_prev_thought = ""
+                    self._cached_reflection_thought_prompt = ""
+                    self._cached_reflection_action_prompt = ""
+                    self._reflect_anchor_node = None
+                    self.stage_mgr.tick()
+                    outcome = self._mk_out(
+                        prompt="",
+                        phase_before=phase_name,
+                        observation=ob,
+                        err=None,
+                        progress=progress,
+                        done=True,
+                        answer=an,
+                    )
+                    try:
+                        self.on_step(outcome)
+                    except Exception:
+                        pass
+                    return outcome
+
+                if err:
+                    self._reflect_base_node = parent_node
+                    if phase_name == "action":
+                        self._reflect_anchor_node = child
+                    self._reflect_attempt += 1
+                    self._reflect_fail_action = aobj
+                    self._reflect_fail_obs = ob
+                    base = parent_node
+                    self._cached_reflection_thought_prompt = self._reflection_thought_prompt(
+                        base,
+                        aobj,
+                        ob,
+                        self._reflect_attempt,
+                    )
+                    self._phase = "reflection_thought"
+                else:
+                    self._reflect_base_node = None
+                    self._reflect_attempt = 0
+                    self._reflect_fail_action = None
+                    self._reflect_fail_obs = ""
+                    self._reflect_prev_thought = ""
+                    self._cached_reflection_thought_prompt = ""
+                    self._cached_reflection_action_prompt = ""
+                    self._reflect_anchor_node = None
+                    self._phase = "thought"
+                    self._last_thought = ""
+
+                exhausted = self.stage_mgr.tick() <= 0
+                if exhausted:
+                    nxt = self.stage_mgr.recover()
+                    if not nxt:
+                        self.stopped = True
+                        self._phase = "done"
+                        outcome = self._mk_out(
+                            prompt="",
+                            phase_before=phase_name,
+                            observation="Stage budget exhausted; stopping.",
+                            err=None,
+                            progress=progress,
+                            done=True,
+                            answer=getattr(self, "answer", ""),
+                        )
+                        try:
+                            self.on_step(outcome)
+                        except Exception:
+                            pass
+                        return outcome
+                    self._current = nxt
+                    self._phase = "thought"
+                    self._last_thought = ""
+                    self._reflect_base_node = None
+                    self._reflect_anchor_node = None
+                    self._reflect_attempt = 0
+                    self._reflect_fail_action = None
+                    self._reflect_fail_obs = ""
+                    self._reflect_prev_thought = ""
+                    self._cached_reflection_thought_prompt = ""
+                    self._cached_reflection_action_prompt = ""
+
+                next_prompt = (
+                    self._cached_reflection_thought_prompt
+                    if self._phase == "reflection_thought"
+                    else self.current_prompt()
+                )
+                outcome = self._mk_out(
+                    prompt=next_prompt,
+                    phase_before=phase_name,
+                    observation=ob,
+                    err=err,
+                    progress=progress,
+                    done=False,
+                )
+                try:
+                    self.on_step(outcome)
+                except Exception:
+                    pass
+                return outcome
+
+            outcome = self._mk_out(
+                prompt="",
+                phase_before=phase_name,
+                observation="",
+                err=None,
+                progress=False,
+                done=True,
+                answer=getattr(self, "answer", ""),
+            )
+            try:
+                self.on_step(outcome)
+            except Exception:
+                pass
+            return outcome
+        finally:
+            self._in_step = False
 
     # -------- feature helpers --------
 
@@ -2727,340 +3428,19 @@ class GraphAgent:
 
     # ---------------- TOT 主循环 ----------------
     def run(self, question: str, answer: str):
-        # —— 每次新样本必须把 score 归零，否则异常/跳题会把上一次分值带过来 —— #
-        self.score = 0.0
-        # 新问题开始前，清空固定头部缓存以便重新渲染最新上下文
-        try:
-            self._fixed_head_cache.clear()
-        except Exception:
-            self._fixed_head_cache = {}
-
-        print(
-            f">>> [GraphAgent.run] start. question={question!r}, gt_answer={answer!r}"
-        )
-        self.question = question
-        self.key = answer
-
-        # ===== NEW: 记录注入的 plan 概况 =====
-        pl = list(getattr(self, "plan_linear", []))
-        uids = [s.get("uid") for s in pl]
-        self._log("boot", f"received plan_linear.len={len(pl)} uids={uids}")
-
-        # ===== NEW: 只有当 plan 不存在时，才启用 fallback 实体解析 =====
-        have_plan = bool(pl)
-        if (not self.entity_hint) and (not getattr(self, "no_fallback_resolve", False)) and (not have_plan):
-            try:
-                from tot.planner.keyword_extractor import extract_keywords
-                from tot.planner.type_classifier import classify_keywords
-                from tot.planner.entity_resolver import resolve_entities
-
-                toks = extract_keywords(
-                    question,
-                    self.llm,
-                    temperature=self.temperature,
-                    max_retry=3,
-                )
-                if isinstance(toks, dict):
-                    toks = toks.get("biomedical_keywords", [])
-                toks = sorted(set(toks))
-                if toks:
-                    label = classify_keywords(toks)
-                    ents = label.get("entities", [])
-                    if ents:
-                        self.entity_hint = resolve_entities(
-                            ents,
-                            self.retriever,
-                            question,
-                            top_k=3,
-                        )
-                    else:
-                        self.entity_hint = {}
-                else:
-                    self.entity_hint = {}
-            except Exception as e:
-                logger.debug("Fallback entity resolve failed: %s", e)
-                self.entity_hint = {}
-        else:
-            self._log(
-                "boot",
-                f"skip fallback resolver: have_plan={have_plan} no_fallback_resolve={getattr(self,'no_fallback_resolve', False)} entity_hint={bool(self.entity_hint)}",
-            )
-
-        # 统一使用 StageDetectorSteps（线性步骤探测器）
-        # ✅ 恢复原有数据流：不再从 self.plan 重建 / 覆盖 plan_linear
-        self.detector = StageDetectorSteps(getattr(self, "plan_linear", []), log_fn=self._log)
-        self.detector.agent = self
-        self.detector.reset_runtime()
-
-        # ===== NEW: 记录 StageDetector 看到的步数、首步 UID =====
-        try:
-            det_steps = list(getattr(self.detector, "steps", []))
-            det_uids = [s.get("uid") for s in det_steps]
-            cur = self.detector.current() if self.detector and self.detector.enabled else None
-            cur_uid = cur.get("uid") if isinstance(cur, dict) else None
-            self._log("boot", f"detector.steps={len(det_steps)} uids={det_uids} first_uid={cur_uid}")
-        except Exception as e:
-            self._log("boot", f"detector.inspect.error={e}")
-
-        # root
-        root_st = copy.deepcopy(self.root_state_tpl)
-        root = SearchNode(root_st, "", 0, None, backbone_log="")
-        self.root = root
-
-        # ---------- Stage-0 ----------
-        if self.detector and self.detector.enabled:
-            first_info = self.detector.current()
-        else:
-            first_info = None
-        self.stage_mgr.start_stage(root, milestone=first_info)
-
-        current = root
+        out = self.reset_episode(question, answer)
+        root = self.root
         step = 0
 
-        while step < self.max_steps and not self.finished and not self.stopped:
+        while step < self.max_steps and not out.done and not self.stopped:
             print(
                 f">>> [GraphAgent.run] LOOP step={step}, finished={self.finished}, stopped={self.stopped}"
             )
             step += 1
-            # (1) Thought
-            t = self._call_llm(
-                self._prompt(current.scratchpad, "thought", current.state),
-                "thought",
-            )
+            out = self.step_with_response(None)
 
-            norm_t = _norm(t)
-            if norm_t in self.executed_thoughts:
-                current.state["last_err_code"] = "duplicate_thought"
-                ob = self._error("duplicate_thought")
-                self._log("thought", "ERROR duplicate_thought")
-                stage = self.stage_mgr.stack[-1]
-                delta_inc = f"Thought: {t}\nObservation: {ob}"
-                child = SearchNode(
-                    copy.deepcopy(current.state),
-                    delta_inc,
-                    current.depth + 1,
-                    current,
-                    backbone_log=stage.static_backbone + stage.dynamic_log,
-                )
-                child.failed = True
-                current.children.append(child)
-                refc = self._reflection_and_retry(
-                    current,
-                    {"name": "Thought", "args": {"text": t}},
-                    ob,
-                    max_ref=self.max_steps,
-                    failed_child=child,
-                )
-                if refc:
-                    stage = self._stage_of(current)
-                    self._swap_branch(stage, current, refc)
-                    current = refc
-                    if current.finished:
-                        self.finished = True
-                        self.answer = current.answer
-                        break
-                    else:
-                        continue
-            else:
-                self.executed_thoughts.add(norm_t)
-                if getattr(self, "stage_mgr", None):
-                    self.stage_mgr.stack[-1].executed_thoughts.add(norm_t)
-
-            # (2) Action —— **永远**重新发 Action prompt，让模型在 JSON 约束下输出
-            parsing_failed = False
-            child = None
-            aobj = None  # ← 保底
-            try:
-                aline = self._call_llm(
-                    self._prompt(
-                        current.scratchpad + "\nThought: " + t, "action", current.state
-                    ),
-                    "action",
-                )
-
-                # ① 如果已经是 dict ⇒ 直接用
-                if isinstance(aline, dict):
-                    aobj = aline
-                else:
-                    # ② 只有字符串才需要兜底解析
-                    aobj = self._parse_action(aline)
-            except (json.JSONDecodeError, ValueError) as e:
-                parsing_failed = True
-                ob = "parse error: Could not parse your JSON."
-                # Mark the last error for the reflection phase to detect and show the JSON cheat sheet.
-                current.state["last_err_code"] = "parse"
-                stage = self.stage_mgr.stack[-1]
-                raw_line = str(aline) if "aline" in locals() else "<unavailable>"
-                delta_inc = (
-                    f"Thought: {t}\n"
-                    f"Action: {raw_line}\n"
-                    f"Observation: {ob}"
-                )
-                child = SearchNode(
-                    copy.deepcopy(current.state),
-                    delta_inc,
-                    current.depth + 1,
-                    current,
-                    backbone_log=stage.static_backbone + stage.dynamic_log,
-                )
-                child.failed = True
-                fail_action = {"_raw_aline": raw_line, "_error": str(e)}
-                refc = self._reflection_and_retry(
-                    current,
-                    fail_action,
-                    ob,
-                    max_ref=self.max_steps,
-                    failed_child=child,
-                )
-                if refc:
-                    stage = self._stage_of(current)
-                    self._swap_branch(stage, current, refc)
-                    current = refc
-                    if current.finished:
-                        self.finished = True
-                        self.answer = current.answer
-                        break
-                    else:
-                        # 解析失败这条路，已经完成“反思一次并切分支”，
-                        # 直接进入下一轮主循环，别再往下走（否则会引用到未定义的 aobj）
-                        continue
-                else:
-                    child.failed = True
-                    # 解析失败而且反思也没起效，直接进入下一轮
-                    continue
-
-            if not parsing_failed:
-                new_st = copy.deepcopy(current.state)
-                ob, done, an, newc, progress, new_types = self._exec_single(aobj, new_st)
-                self._log("observation", ob)
-                # ---- NEW ★ snapshot static_backbone after O-tuple ----
-                try:
-                    stage = self.stage_mgr.stack[-1]
-                    snap = stage.static_backbone[-1000:]
-                    self._log(
-                        "backbone",
-                        "static_backbone[−1000:]\n" + snap.replace("\n", "\\n"),
-                    )
-                except Exception as e:
-                    self._log("backbone", f"(snapshot error: {e})")
-                action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
-                delta_inc = "Thought: {}\nAction: {}\nObservation: {}".format(t, action_json, ob)
-                
-                stage = self.stage_mgr.stack[-1]
-                child = SearchNode(
-                    new_st,
-                    delta_inc,
-                    current.depth + 1,
-                    current,
-                    backbone_log=stage.static_backbone + stage.dynamic_log,
-                )
-                child.last_action = aobj
-                child.finished = done
-                child.answer = an
-                # --- NEW: 提前标记是否失败，防止提前换分支 ---
-                child.failed = bool(child.state.get("last_err_code"))
-                progress_val = progress
-                # ----- active_branches 维护 -----
-                stage = self._stage_of(current)
-                if not child.failed:
-                    self._swap_branch(stage, current, child)
-                # create child
-            else:
-                done = False
-                an = ""
-                progress_val = False
-
-            current.children.append(child)
-
-            if done:
-                # --- ② Finish 也要追加并 DEBUG ---
-                stage_idx = len(self.stage_mgr.stack) - 1
-                last_stage = self.stage_mgr.stack[stage_idx]
-
-                self._log(
-                    "backbone",
-                    f"[before] id={id(last_stage)} "
-                    f"len(bk)={len(last_stage.static_backbone)} "
-                    f"len(delta)={len(child.delta)}",
-                )
-
-                lim_tok = getattr(self.stage_mgr, "_ctx_limit", MAX_BACKBONE_CHARS)
-                cpt = float(getattr(self.stage_mgr, "_avg_chars_per_tok", 3.5))
-                char_budget = int(max(lim_tok * cpt, lim_tok))
-                last_stage.static_backbone = (
-                    last_stage.static_backbone + child.delta
-                )[-char_budget:]
-                last_stage.static_backbone = self.stage_mgr._trim_to_token_limit(
-                    last_stage.static_backbone, lim_tok
-                )
-
-                self._log(
-                    "backbone",
-                    f"[after ] id={id(last_stage)} "
-                    f"len(bk)={len(last_stage.static_backbone)} "
-                    f"sample={repr(last_stage.static_backbone[:120])}",
-                )
-
-                self._log(
-                    "Backbone",
-                    f"static_backbone[-1000:]\n{last_stage.static_backbone[-1000:]}"
-                )
-
-                # 2) 标记完成
-                self.finished = True
-                self.answer = an
-                self.best_path = child.scratchpad
-                break
-
-            if child.state.get("last_err_code"):
-                refc = self._reflection_and_retry(
-                    current,
-                    aobj,
-                    ob,
-                    max_ref=self.max_steps,
-                    failed_child=child,
-                )
-                if refc:
-                    stage = self._stage_of(current)
-                    self._swap_branch(stage, current, refc)
-                    current = refc
-                    if current.finished:
-                        self.finished = True
-                        self.answer = current.answer
-                        break
-                    else:
-                        continue
-                else:
-                    child.failed = True
-
-            # ---- ① 预算计数 ----
-            if self.stage_mgr.tick() <= 0:
-                next_node = self.stage_mgr.recover()
-                if not next_node:  # 已经回滚到底
-                    break  # 终止 TOT
-                current = next_node
-                continue
-
-            # ---- ② 分支死亡处理（序号减一） ----
-            if child.failed:
-                stage = self.stage_mgr.stack[-1]
-                if child in stage.active_branches:
-                    idx = stage.active_branches.index(child)
-                    stage.active_branches.remove(child)
-                    if stage.branch_idx >= idx:
-                        stage.branch_idx = max(0, stage.branch_idx - 1)
-                if not stage.active_branches:
-                    next_node = self.stage_mgr.recover()
-                    if not next_node:
-                        break
-                    current = next_node
-                else:
-                    current = stage.active_branches[0]
-                continue
-
-            current = child
-
-        if not self.finished:
+        current = self._current or root
+        if not getattr(self, "finished", False):
             self.best_path = current.scratchpad
             self.answer = ""
 
