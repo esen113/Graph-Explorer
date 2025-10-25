@@ -147,9 +147,16 @@ def _cmp_key_for_value(v: Optional[str]) -> Tuple[int, Any]:
     return (2, str(v))
 
 
-def _op_compare(lhs: Optional[str], op: str, rhs: str) -> bool:
+def _op_compare(lhs, op: str, rhs: str) -> bool:
     """支持 == != < <= > >= contains regex 的通用比较。"""
     op = op.lower().strip()
+    # 多值：任一值满足即真
+    if isinstance(lhs, (list, tuple, set)):
+        for x in lhs:
+            if _op_compare(x, op, rhs):
+                return True
+        return False
+
     if op in ("contains", "regex"):
         s = "" if lhs is None else str(lhs)
         if op == "contains":
@@ -184,7 +191,7 @@ def _op_compare(lhs: Optional[str], op: str, rhs: str) -> bool:
 
 def _get_from_record_or_node(
     g: "FBGraphFuncs", item: Union[str, Dict[str, Any]], predicate: str
-) -> Optional[str]:
+):
     """
     从记录或节点上取某个字面量属性：
     - 记录：优先 mid_features[predicate]，其次 to_features[predicate]（必要时懒加载）。
@@ -313,7 +320,7 @@ class FBGraphFuncs:
                     self.reverse_map[b] = a
 
         # 4) 缓存与接口
-        self._node_cache: Dict[str, Dict[str, Dict[str, List[str]] | Dict[str, str]]] = {}
+        self._node_cache: Dict[str, Dict[str, Dict[str, List[str]] | Dict[str, Any]]] = {}
         self.graph_index = _NodeIndexProxy(self)
 
         # 5) 关系全集
@@ -424,7 +431,8 @@ class FBGraphFuncs:
             rows = []
 
         neighbors: Dict[str, List[str]] = {}
-        features: Dict[str, str] = {}
+        # 字面量多值容器：pred -> List[str]
+        features: Dict[str, List[str]] = {}
 
         for p, o in rows:
             rel = _strip_ns(p)
@@ -443,12 +451,15 @@ class FBGraphFuncs:
                         lang = m.group(1)
                         val = val[: -(len(lang) + 1)]
                 val = re.sub(r"(-|\+)\d\d:\d\d$", "", val)
-                features[rel] = val
+                features.setdefault(rel, []).append(val)
                 if lang:
-                    features[f"{rel}_lang"] = lang
+                    # 多值场景下语言标保留第一条（如需更细可改 list）
+                    k = f"{rel}_lang"
+                    if k not in features:
+                        features[k] = [lang]
 
         if "type.object.name" in features and "name" not in features:
-            features["name"] = features["type.object.name"]
+            features["name"] = features["type.object.name"][:1]
 
         seen = set(neighbors.keys())
         if seen:
@@ -462,29 +473,33 @@ class FBGraphFuncs:
     def _ensure_feature(self, node_id: str, pred: str) -> None:
         """
         若缓存里没有指定字面量谓词的值，则发一条轻量查询补齐：
-          SELECT ?o WHERE { fb:<mid> fb:<pred> ?o . FILTER(isLiteral(?o)) } LIMIT 2
-        仅写入第一条值（与 features[str]->str 的单值语义一致）。
+          SELECT ?o WHERE { fb:<mid> fb:<pred> ?o . FILTER(isLiteral(?o)) } LIMIT {limit}
+        多值写入（去重保序）；name 同步为首个。
         """
         nid = str(node_id)
         info = self._node_cache.get(nid)
         if info is None:
             info = self._get_node_data(nid) or {"neighbors": {}, "features": {}}
-        feats: Dict[str, str] = info.setdefault("features", {})  # type: ignore[assignment]
+        feats: Dict[str, List[str]] = info.setdefault("features", {})  # type: ignore[assignment]
         actual_pred = "type.object.name" if pred == "name" else pred
         if actual_pred in feats:
             if pred == "name" and "name" not in feats:
-                feats["name"] = feats.get(actual_pred, "")
+                feats["name"] = feats.get(actual_pred, [])[:1]
             return
-        q = PREFIX + f"SELECT ?o WHERE {{ fb:{nid} fb:{actual_pred} ?o . FILTER(isLiteral(?o)) }} LIMIT 2"
+        limit = int(os.getenv("FB_FEATURE_VALUE_LIMIT", "200"))
+        q = PREFIX + f"SELECT ?o WHERE {{ fb:{nid} fb:{actual_pred} ?o . FILTER(isLiteral(?o)) }} LIMIT {limit}"
         try:
             rows = self._sparql_rows(q) or []
         except Exception:
             rows = []
-        if rows:
-            val = re.sub(r"(-|\+)\d\d:\d\d$", "", str(rows[0][0]))
-            feats[actual_pred] = val
+        vals = []
+        for r in rows:
+            v = re.sub(r"(-|\+)\d\d:\d\d$", "", str(r[0]))
+            vals.append(v)
+        if vals:
+            feats[actual_pred] = list(dict.fromkeys(vals))  # 去重保序
             if actual_pred == "type.object.name" and "name" not in feats:
-                feats["name"] = val
+                feats["name"] = feats[actual_pred][:1]
         self._node_cache[nid] = info
 
     # ---------- 已有 API ----------
@@ -810,6 +825,10 @@ class FBGraphFuncs:
             v = _get_from_record_or_node(self, it, attr) if isinstance(it, dict) else (
                 (self._get_node_data(str(it)) or {}).get("features", {}).get(attr)
             )
+            # 多值：ASC 取最小，DESC 取最大
+            if isinstance(v, (list, tuple, set)):
+                keys = [_cmp_key_for_value(x) for x in v]
+                return (max(keys) if reverse else min(keys)) if keys else (3, None)
             return _cmp_key_for_value(v)
 
         arr = list(items)
@@ -947,7 +966,14 @@ class FBGraphFuncs:
                         data2 = self._get_node_data(str(rec["to"])) or {}
                         v = (data2.get("features") or {}).get(attr)
                     out.append(v)
-            return [x for x in out if x is not None]
+            # 展示用途：若值为列表，取第一项，剔除空
+            norm = []
+            for x in out:
+                if isinstance(x, (list, tuple)):
+                    if x: norm.append(x[0])
+                elif x is not None:
+                    norm.append(x)
+            return norm
         else:
             for nid in items:
                 data = self._get_node_data(str(nid)) or {}
@@ -957,7 +983,10 @@ class FBGraphFuncs:
                     self._ensure_feature(str(nid), attr)
                     feats = (self._get_node_data(str(nid)) or {}).get("features", {}) or {}
                     val = feats.get(attr)
-                if val is not None:
+                if isinstance(val, (list, tuple)):
+                    if val:
+                        out.append(val[0])
+                elif val is not None:
                     out.append(val)
             return out
 
@@ -972,11 +1001,16 @@ class FBGraphFuncs:
                     continue
                 data = self._get_node_data(str(node_id)) or {}
                 name = (data.get("features") or {}).get("name") or str(node_id)
-                out.append(name)
+                if isinstance(name, list):
+                    name = (name[0] if name else "")
+                out.append(name or str(node_id))
             return out
         for nid in set(map(str, items)):
             data = self._get_node_data(nid) or {}
-            out.append((data.get("features") or {}).get("name") or nid)
+            name = (data.get("features") or {}).get("name")
+            if isinstance(name, list):
+                name = (name[0] if name else "")
+            out.append(name or nid)
         return out
 
     def project_property(self, items: Union[Iterable[str], List[Dict[str, Any]]], predicate: str, prefer: str = "auto") -> List[str]:
@@ -986,6 +1020,7 @@ class FBGraphFuncs:
             for rec in items:
                 if prefer in ("auto","mid"):
                     v = (rec.get("mid_features") or {}).get(pred)
+                    if isinstance(v, list): v = (v[0] if v else None)
                     if v is not None:
                         out.append(v); continue
                 if prefer in ("auto","to"):
@@ -995,17 +1030,20 @@ class FBGraphFuncs:
                         tf = data.get("features") or {}
                         rec["to_features"] = tf
                     v = (tf or {}).get(pred)
+                    if isinstance(v, list): v = (v[0] if v else None)
                     if v is not None:
                         out.append(v); continue
                 if "src" in rec:
                     df = self._get_node_data(str(rec["src"])) or {}
                     v = (df.get("features") or {}).get(pred)
+                    if isinstance(v, list): v = (v[0] if v else None)
                     if v is not None:
                         out.append(v)
             return out
         for nid in set(map(str, items)):
             data = self._get_node_data(nid) or {}
             v = (data.get("features") or {}).get(pred)
+            if isinstance(v, list): v = (v[0] if v else None)
             if v is not None:
                 out.append(v)
         return out
