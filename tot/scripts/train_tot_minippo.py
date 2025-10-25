@@ -37,13 +37,17 @@ from tot.rl.ppo_core import update_minibatch
 from tot.rl.optim_utils import build_optimizer
 
 # Project modules
-from tot.env.rl_env import TotEnv
+from types import SimpleNamespace
+
+from tot.env.graph_agent_env import GraphAgentEnv
 from tot.chat_hf_wrapper import ChatHFWrapper
 from tot.rl.sampler import EnvCursor, PromptProvider, RewardComputer, generate_for_batch
 from tot.rl.token_stats import collate_experiences, compute_old
 from tot.rl.kl_reward import build_kl_rewards
 from tot.rl.advantages import gae
 from tot.rl.hardness_book import HardnessBook, WeightedPlanner
+from tot.agent.GraphAgent import GraphAgent
+from tot.prompts.graph_prompts import graph_agent_prompt
 
 import inspect
 
@@ -867,14 +871,36 @@ def main():
 
     # Env & helpers
     helper = ChatHFWrapper(model=policy, tokenizer=tok)
-    env = TotEnv(
-        dataset_name=args.dataset,
-        llm=helper,
-        external_thought=True,
-        external_reflection=True,
-        use_planner=True,
+    data_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+    dataset_dir = os.path.join(data_root, args.dataset)
+    if not os.path.isdir(dataset_dir):
+        raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
+
+    agent_cfg = SimpleNamespace()
+    agent_cfg.dataset = args.dataset
+    agent_cfg.path = dataset_dir
+    agent_cfg.kg_backend = "json"
+    agent_cfg.stage_budget = 6
+    agent_cfg.temperature = float(args.temperature)
+    setattr(agent_cfg, "eval_mode", "exact")
+    if hasattr(args, "reason_max"):
+        agent_cfg.reason_max = int(args.reason_max)
+    if hasattr(args, "json_max"):
+        agent_cfg.json_max = int(args.json_max)
+    if getattr(args, "refl_char_budget", None) is not None:
+        agent_cfg.refl_char_budget = int(args.refl_char_budget)
+
+    prompt_template = graph_agent_prompt
+    agent = GraphAgent(helper, agent_cfg, prompt_template)
+    if not hasattr(agent, "args"):
+        setattr(agent, "args", agent_cfg)
+
+    env = GraphAgentEnv(
+        agent=agent,
         stage_reward=float(args.stage_reward),
-        eval_mode="exact",
+        final_success_reward=1.0,
+        dataset_name=args.dataset,
+        data_dir=dataset_dir,
     )
     book: Optional[HardnessBook] = None
     planner: Optional[WeightedPlanner] = None
@@ -1485,5 +1511,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
