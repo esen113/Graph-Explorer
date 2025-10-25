@@ -15,12 +15,27 @@ import os
 import re
 import json
 import random
-from dataclasses import dataclass
+import importlib.util
+import traceback
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from types import SimpleNamespace
 
 from tot.agent.GraphAgent import GraphAgent, EM
 from tot.agent.types import StepOutcome
 
+try:
+    from tot.agent.retriever import Retriever as IndexRetriever
+except Exception:
+    IndexRetriever = None
+
+try:
+    from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
+    from tot.planner.linear_plan_generator import generate_linear_steps_from_sparql
+except Exception:
+    plan_strong_for_question = None
+    inject_boot_log = None
+    generate_linear_steps_from_sparql = None
 
 # ------------------------------------------------------------------------------
 # Dataset helpers (kept minimal; env does no preprocessing beyond file loading)
@@ -39,6 +54,7 @@ class _Sample:
     qid: str
     question: str
     answer: Union[str, List[str]]
+    raw: Dict[str, Any] = field(default_factory=dict)
 
 
 class _Dataset(Iterable[_Sample]):
@@ -110,7 +126,7 @@ def _coerce_sample(obj: Dict[str, Any]) -> Optional[_Sample]:
         or obj.get("_id")
         or ("q_" + re.sub(r"[^a-z0-9]+", "_", question.lower()))[:48]
     )
-    return _Sample(qid=qid, question=question, answer=gold)
+    return _Sample(qid=qid, question=question, answer=gold, raw=dict(obj))
 
 
 def _load_dataset(data_dir: Optional[str], dataset_name: Optional[str]) -> _Dataset:
@@ -204,6 +220,45 @@ class GraphAgentEnv:
         self.dataset_name = dataset_name
         self.data_dir = data_dir
 
+        # Optional retriever hookup (mirrors tot.env.rl_env behaviour)
+        if (
+            IndexRetriever is not None
+            and getattr(self.agent, "retriever", None) is None
+            and self.data_dir
+        ):
+            index_dir = os.path.join(self.data_dir, "index")
+            if os.path.isdir(index_dir):
+                try:
+                    retriever = IndexRetriever(index_dir=index_dir, graph=self.agent.graph)
+                    if hasattr(self.agent, "set_retriever"):
+                        self.agent.set_retriever(retriever)
+                    else:
+                        self.agent.retriever = retriever
+                except Exception:
+                    pass
+
+        # Planner support (keep parity with run.py when resources allow)
+        self._plan_strong = plan_strong_for_question
+        self._inject_boot_log = inject_boot_log
+        self._generate_linear_plan = generate_linear_steps_from_sparql
+        agent_args = getattr(self.agent, "args", SimpleNamespace())
+        backend = str(getattr(agent_args, "kg_backend", "json") or "json").lower()
+        self._planner_backend = backend
+        self._planner_max_combo = int(getattr(agent_args, "max_combo", 4048))
+        self._planner_max_hops = int(getattr(agent_args, "max_hops", 8))
+        self._planner_enabled = bool(self._plan_strong and self._inject_boot_log)
+        self._graph_cfg = None
+        if self._planner_enabled:
+            try:
+                self._graph_cfg = self._load_graph_cfg(agent_args)
+            except Exception:
+                self._planner_enabled = False
+                self._graph_cfg = None
+        else:
+            self._graph_cfg = None
+        if self._planner_enabled and self._graph_cfg is None:
+            self._planner_enabled = False
+
         self.cur_question: str = ""
         self.cur_answer: Union[str, List[str]] = ""
         self.cur_qid: Optional[str] = None
@@ -240,7 +295,12 @@ class GraphAgentEnv:
         if question is not None:
             gold = answer if answer is not None else ""
             sid = str(qid) if qid is not None else "external"
-            return _Sample(qid=sid, question=str(question), answer=gold)
+            raw_obj: Dict[str, Any] = {
+                "question": question,
+                "answer": answer,
+                "qid": qid,
+            }
+            return _Sample(qid=sid, question=str(question), answer=gold, raw=raw_obj)
 
         if not len(self.dataset):
             raise RuntimeError("Dataset is empty; provide question/answer explicitly.")
@@ -281,7 +341,43 @@ class GraphAgentEnv:
         except Exception:
             pass
 
-        outcome = self.agent.reset_episode(self.cur_question, self.cur_answer)
+        plan_bundle = self._build_plan_bundle(s)
+        setattr(
+            self.agent,
+            "plan_linear",
+            list(plan_bundle.get("linear", [])) if plan_bundle else [],
+        )
+        setattr(
+            self.agent,
+            "entity_hint",
+            dict(plan_bundle.get("resolved_entities", {})) if plan_bundle else {},
+        )
+        if hasattr(self.agent, "_planner_injected"):
+            try:
+                delattr(self.agent, "_planner_injected")
+            except Exception:
+                pass
+        if plan_bundle and self._inject_boot_log:
+            try:
+                self._inject_boot_log(
+                    agent=self.agent,
+                    qid=self.cur_qid,
+                    question=self.cur_question,
+                    bundle=plan_bundle,
+                    extra={
+                        "max_combo": self._planner_max_combo,
+                        "max_hops": self._planner_max_hops,
+                    },
+                )
+                setattr(self.agent, "_planner_injected", True)
+            except Exception:
+                pass
+
+        outcome = self.agent.reset_episode(
+            self.cur_question,
+            self.cur_answer,
+            plan_bundle=plan_bundle,
+        )
         obs, reward, done, info = self._map_outcome(outcome)
         reward = 0.0  # first observation carries zero reward
 
@@ -347,3 +443,107 @@ class GraphAgentEnv:
             info["score"] = 1.0 if self._final_success(outcome) else 0.0
 
         return obs, float(reward), bool(outcome.done), info
+
+    # ------------------------------------------------------------------ #
+    # Planner helpers
+    # ------------------------------------------------------------------ #
+    def _load_graph_cfg(self, agent_args: Any):
+        backend = self._planner_backend
+        data_path = getattr(agent_args, "path", self.data_dir)
+        if backend == "freebase_sparql":
+            gfunc = getattr(self.agent, "gfunc", None)
+            reverse_map = getattr(gfunc, "reverse_map", {}) if gfunc else {}
+            reverse_map = reverse_map or {}
+            undirected = set(reverse_map.keys())
+            type_vocab: set = set()
+            if gfunc:
+                for attr in ("type_vocab", "types", "type_vocabulary"):
+                    tv = getattr(gfunc, attr, None)
+                    if tv:
+                        try:
+                            type_vocab = set(tv)
+                            if type_vocab:
+                                break
+                        except Exception:
+                            type_vocab = set()
+            if not type_vocab and isinstance(reverse_map, dict):
+                for val in reverse_map.values():
+                    if isinstance(val, (tuple, list)) and len(val) >= 2:
+                        src_type, dst_type = val[0], val[1]
+                        if isinstance(src_type, str):
+                            type_vocab.add(src_type)
+                        if isinstance(dst_type, str):
+                            type_vocab.add(dst_type)
+                    elif isinstance(val, dict):
+                        for key in ("domain", "range", "src", "dst", "source_type", "target_type"):
+                            t = val.get(key)
+                            if isinstance(t, str):
+                                type_vocab.add(t)
+            return SimpleNamespace(
+                NODE_TYPES=type_vocab,
+                TYPE_CONSTRAINTS={},
+                REVERSE_MAP=reverse_map,
+                UNDIRECTED_RELATIONS=undirected,
+                AUTO_REVERSE_SOURCE="reverse_map",
+                AUTO_REVERSE_ENABLED=True,
+                NODETYPE_KEYWORDS=set(),
+                FEATURE_NODE_TYPES=set(),
+            )
+
+        if not data_path:
+            return None
+        cfg_path = os.path.join(data_path, "graph_config.py")
+        if not os.path.isfile(cfg_path):
+            return None
+        spec = importlib.util.spec_from_file_location("graph_config", cfg_path)
+        module = importlib.util.module_from_spec(spec)
+        loader = getattr(spec, "loader", None)
+        if loader is None:
+            return None
+        loader.exec_module(module)  # type: ignore[attr-defined]
+        return module
+
+    def _build_plan_bundle(self, sample: _Sample) -> Optional[Dict[str, Any]]:
+        if not self._planner_enabled:
+            return None
+
+        question = (sample.question or "").strip()
+        if not question:
+            return None
+
+        print(
+            f"[planner-debug] qid={sample.qid} enabled={self._planner_enabled} backend={self._planner_backend}",
+            flush=True,
+        )
+
+        bundle: Optional[Dict[str, Any]] = None
+        raw = sample.raw or {}
+
+        if (
+            self._planner_backend == "freebase_sparql"
+            and self._generate_linear_plan is not None
+        ):
+            sparql_text = raw.get("sparql") or raw.get("SPARQL") or ""
+            if sparql_text:
+                try:
+                    steps, plan_text = self._generate_linear_plan(sparql_text, question=question)
+                    bundle = {"linear": steps, "resolved_entities": {}, "plan_text": plan_text}
+                except Exception:
+                    traceback.print_exc()
+                    bundle = None
+
+        if bundle is None and self._plan_strong is not None and self._graph_cfg is not None:
+            try:
+                bundle = self._plan_strong(
+                    question=question,
+                    agent=self.agent,
+                    graph_cfg=self._graph_cfg,
+                    max_combo=self._planner_max_combo,
+                    max_hops=self._planner_max_hops,
+                    temperature=getattr(self.agent, "temperature", None),
+                )
+            except Exception:
+                traceback.print_exc()
+                bundle = None
+
+        return bundle
