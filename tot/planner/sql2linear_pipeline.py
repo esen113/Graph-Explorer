@@ -23,6 +23,8 @@ sql2linear_pipeline.py — SPARQL 原生线性 plan + “极简 Gate” 可见 p
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Set
+
+from .linear_plan_generator import convert_minimal_to_stage_steps, _load_property_types as _lp_load_property_types
 import re
 import collections
 
@@ -389,6 +391,19 @@ class Step:
     args: Dict[str, Any]
     produces: Optional[str]
     requires: List[str]
+    uid: Optional[str] = None
+    produces_type: Optional[str] = None
+    type_chain: List[str] = field(default_factory=list)
+
+    def to_minimal(self) -> Dict[str, Any]:
+        return {
+            "uid": self.uid,
+            "op": self.op,
+            "args": dict(self.args or {}),
+            "produces": self.produces,
+            "requires": list(self.requires or []),
+            "produces_type": self.produces_type,
+        }
 
 def _new_sid(counter: Dict[str,int]) -> str:
     i = counter.get("i", 0); counter["i"] = i+1; return f"S{i}"
@@ -447,6 +462,87 @@ class BuildCtx:
             self.steps.append(Step("RETRIEVE", {"mid": m}, a, []))
             self.const_pool[m] = a
         return self.const_pool[m]
+
+
+def _property_target_type(pred: Optional[str]) -> Optional[str]:
+    if not pred:
+        return None
+    try:
+        mapping = _lp_load_property_types()
+    except Exception:
+        mapping = {}
+    return mapping.get(pred)
+
+
+def _inherit_chain(base: Optional[List[str]], extra: Optional[str]) -> List[str]:
+    chain = list(base or [])
+    if extra:
+        chain.append(extra)
+    return chain
+
+
+def _normalize_visible_steps(steps: List[Step], catalog: GraphCatalog) -> List[Dict[str, Any]]:
+    alias_type: Dict[str, Optional[str]] = {}
+    alias_chain: Dict[str, List[str]] = {}
+    minimal: List[Dict[str, Any]] = []
+
+    for idx, st in enumerate(steps):
+        st.uid = f"s{idx}"
+        st.requires = list(st.requires or [])
+        st.args = dict(st.args or {})
+        op = (st.op or "").upper()
+        produces = st.produces
+        base_alias = st.requires[-1] if st.requires else None
+
+        if op == "RETRIEVE":
+            st.produces_type = None
+            st.type_chain = []
+        elif op == "HOP":
+            pred = st.args.get("pred")
+            direction = (st.args.get("direction") or "fwd").lower()
+            lookup_key = pred
+            if direction == "rev" and pred in catalog.reverse_map:
+                lookup_key = catalog.reverse_map[pred]
+            target_type = _property_target_type(lookup_key or pred)
+            base_chain = alias_chain.get(base_alias, [])
+            if target_type:
+                st.produces_type = target_type
+                st.type_chain = _inherit_chain(base_chain, target_type)
+            else:
+                st.produces_type = alias_type.get(base_alias)
+                st.type_chain = list(base_chain or [])
+            st.args["type_chain"] = list(st.type_chain)
+        elif op == "FILTER":
+            st.produces_type = alias_type.get(base_alias)
+            st.type_chain = list(alias_chain.get(base_alias, []))
+            if st.args.get("attr") == catalog.type_predicate:
+                value = st.args.get("value")
+                if isinstance(value, str) and value.startswith("ns:"):
+                    st.produces_type = value.replace("ns:", "")
+                    st.type_chain = _inherit_chain(alias_chain.get(base_alias, []), st.produces_type)
+        elif op in ("INTERSECT", "UNION", "DIFF"):
+            types = [alias_type.get(r) for r in st.requires if r in alias_type]
+            types = [t for t in types if t is not None]
+            st.produces_type = types[0] if types and len(set(types)) == 1 else None
+            chains = [tuple(alias_chain.get(r) or []) for r in st.requires if r in alias_chain]
+            if chains and all(ch == chains[0] for ch in chains):
+                st.type_chain = list(chains[0])
+            else:
+                st.type_chain = []
+        elif op in ("ORDER_BY", "TOPK", "NODE_FEATURE"):
+            st.produces_type = alias_type.get(base_alias)
+            st.type_chain = list(alias_chain.get(base_alias, []))
+        else:
+            st.produces_type = alias_type.get(base_alias)
+            st.type_chain = list(alias_chain.get(base_alias, []))
+
+        if produces is not None:
+            alias_type[produces] = st.produces_type
+            alias_chain[produces] = list(st.type_chain or [])
+
+        minimal.append(st.to_minimal())
+
+    return minimal
 
 def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                          time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None
@@ -672,24 +768,52 @@ def build_visible_plan(sa: SparqlAST, catalog: GraphCatalog, *,
     steps.append(Step("NODE_FEATURE", {"attr":"name","scope":"to"}, "Ans", [tail or "S0"]))
     return steps
 
-def render_visible_text(steps: List[Step], catalog: GraphCatalog) -> str:
-    lines=[]
-    for i,s in enumerate(steps):
-        if s.op=="RETRIEVE": lines.append(f'{i}. RETRIEVE("{s.args["mid"]}") → {s.produces}')
-        elif s.op=="HOP":
-            pred=s.args.get("pred"); direction=(s.args.get("direction") or "fwd").lower()
-            if direction=="rev" and pred in catalog.reverse_map: pred=catalog.reverse_map[pred]; direction="fwd"
-            fn="ForwardHop" if direction=="fwd" else "ReverseHop"; lines.append(f"{i}. {fn}({pred}) → {s.produces}")
-        elif s.op in ("INTERSECT","UNION","DIFF"):
-            sets=", ".join(s.args.get("sets") or []); lines.append(f"{i}. {s.op}({sets}) → {s.produces}")
-        elif s.op=="FILTER":
-            a,op,v=s.args.get("attr"), s.args.get("op"), s.args.get("value"); lines.append(f'{i}. FILTER("{a}", "{op}", "{v}") → {s.produces}')
-        elif s.op=="ORDER_BY":
-            lines.append(f'{i}. ORDER_BY("{s.args["attr"]}", {s.args.get("dir","ASC")}) → {s.produces}')
-        elif s.op=="TOPK": lines.append(f'{i}. TOPK({s.args["k"]}) → {s.produces}')
-        elif s.op=="NODE_FEATURE": lines.append(f'{i}. NODE_FEATURE("{s.args["attr"]}", scope={s.args.get("scope","to")}) → Ans')
-        else: lines.append(f"{i}. {s.op} {s.args} → {s.produces}")
-    return "\n".join(lines)
+def render_visible_text(steps: List[Step], catalog: GraphCatalog, *,
+                        question: str = "", qid: str = "") -> str:
+    lines: List[str] = []
+    for i, st in enumerate(steps):
+        op = st.op
+        args = dict(st.args or {})
+        produces = st.produces
+        display_op = op
+
+        if op == "HOP":
+            pred = args.get("pred")
+            direction = (args.get("direction") or "fwd").lower()
+            if direction == "rev" and pred in catalog.reverse_map:
+                pred = catalog.reverse_map[pred]
+                direction = "fwd"
+            display_op = "ForwardHop" if direction == "fwd" else "ReverseHop"
+            arg_str = f"{pred}"
+        elif op == "FILTER" and args.get("attr") == "overlap":
+            a, b, c, d = args.get("value", ("", "", "", ""))
+            arg_str = f"overlap(\"{a}\", \"{b}\", [\"{c}\", \"{d}\"])"
+        elif op == "ORDER_BY":
+            arg_str = f"\"{args.get('attr')}\", {args.get('dir', 'ASC')}"
+        elif op == "TOPK":
+            arg_str = f"{args.get('k')}"
+        elif op == "RETRIEVE":
+            arg_str = f"\"{args.get('mid')}\""
+        elif op in ("UNION", "INTERSECT", "DIFF"):
+            sets = args.get("sets") or [args.get("a"), args.get("b")]
+            sets = [s for s in sets if s]
+            arg_str = ", ".join(sets)
+        elif op == "NODE_FEATURE":
+            arg_str = f"\"{args.get('attr')}\", scope={args.get('scope', 'to')}"
+        elif op == "FILTER":
+            v = str(args.get("value")).replace('"', '\\"')
+            arg_str = f"\"{args.get('attr')}\", \"{args.get('op')}\", \"{v}\""
+        else:
+            kv = [f"{k}={v}" for k, v in args.items()]
+            arg_str = ", ".join(kv)
+
+        line = f"{i}. {display_op}({arg_str})"
+        if produces:
+            line += f" → {produces}"
+        lines.append(line)
+
+    head = [f"{qid}：", f"Q: {(question or '').strip()}", "Plan"]
+    return "\n".join(head + lines) + "\n"
 
 # ==============================
 # 5) 入口
@@ -702,6 +826,8 @@ class PipelineOutput:
     L3b_visible_steps: List[Step]
     plan_text: str
     gated_reasons: List[str]
+    L3b_visible_struct_steps: List[Dict[str, Any]] = field(default_factory=list)
+    stage_linear_steps: List[Dict[str, Any]] = field(default_factory=list)
     # 轻量聚合标记（答案阶段处理；不引入新原语）
     answer_agg: Optional[str] = None
     answer_agg_var: Optional[str] = None
@@ -729,6 +855,8 @@ def compile_query(*, sparql: str, catalog: Optional[GraphCatalog]=None,
     # 时间窗提取（NOT EXISTS || EXISTS）
     wins = _extract_time_windows(sparql)
     vis = build_visible_plan(sa, catalog, time_windows=wins)
+    vis_struct = _normalize_visible_steps(vis, catalog)
+    stage_steps = convert_minimal_to_stage_steps(vis_struct)
     vis_text = render_visible_text(vis, catalog)
 
     # 识别 COUNT
@@ -741,6 +869,8 @@ def compile_query(*, sparql: str, catalog: Optional[GraphCatalog]=None,
         L2_native_steps=native,
         L2_native_plan_text=native_text,
         L3b_visible_steps=vis,
+        L3b_visible_struct_steps=vis_struct,
+        stage_linear_steps=stage_steps,
         plan_text=vis_text,
         gated_reasons=[],
         answer_agg=ans_agg, answer_agg_var=ans_var,
@@ -791,4 +921,3 @@ if __name__ == "__main__":
     print(po.L2_native_plan_text)
     print("\n# L3b — 可见 8 函数 plan（若未 gated）")
     print(po.plan_text)
-
