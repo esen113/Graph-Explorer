@@ -307,6 +307,28 @@ def build_argparser():
 
     # Data / env
     ap.add_argument("--dataset", default=os.environ.get("TOT_DATASET", "biomedical"))
+    ap.add_argument("--data-dir", default=None,
+                    help="Optional override for dataset directory. "
+                         "Defaults to tot/data/<dataset> when using json backend.")
+    ap.add_argument("--kg-backend", choices=["json", "freebase_sparql"], default="json",
+                    help="Knowledge graph backend used by GraphAgent.")
+    ap.add_argument("--schema-mode", choices=["strict", "light"], default=None,
+                    help="Optional override for schema validation mode. "
+                         "Defaults to strict for json, light for freebase.")
+    ap.add_argument("--freebase-sparql-url", default=None,
+                    help="Freebase SPARQL endpoint URL.")
+    ap.add_argument("--freebase-odbc-dsn", default=None,
+                    help="Optional ODBC DSN when connecting to Freebase via Virtuoso.")
+    ap.add_argument("--freebase-odbc-host", default=None,
+                    help="Freebase ODBC host (fallback when DSN not provided).")
+    ap.add_argument("--freebase-odbc-port", default=None,
+                    help="Freebase ODBC port (fallback when DSN not provided).")
+    ap.add_argument("--freebase-odbc-user", default=None,
+                    help="Freebase ODBC username; defaults to FREEBASE_DBA_USER env.")
+    ap.add_argument("--freebase-odbc-password", default=None,
+                    help="Freebase ODBC password; defaults to FREEBASE_DBA_PASSWORD env.")
+    ap.add_argument("--freebase-alias", default=None,
+                    help="Optional alias table (tsv) mapping surface forms to MIDs.")
 
     ap.add_argument("--reason-max", type=int, default=50)
     ap.add_argument("--json-max", type=int, default=70)
@@ -495,7 +517,8 @@ def main():
 
     ref_id = args.ref_model_id or args.model_id
     print("[cfg] model =", args.model_id, "| ref =", ref_id)
-    print("[cfg] dataset =", args.dataset, "| iters =", args.iters, "| steps =", args.steps,
+    print("[cfg] dataset =", args.dataset, "| backend =", args.kg_backend,
+          "| iters =", args.iters, "| steps =", args.steps,
           "| epochs =", args.epochs, "| micro-batch =", args.micro_batch, "| acc-steps =", args.acc_steps)
     print("[cfg] kl: coef=", args.kl_coef, "target=", args.kl_target, "adapt=", args.kl_adapt)
     print("[cfg] sched:", args.lr_sched, "warmup=", args.warmup_steps)
@@ -872,23 +895,50 @@ def main():
     # Env & helpers
     helper = ChatHFWrapper(model=policy, tokenizer=tok)
     data_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-    dataset_dir = os.path.join(data_root, args.dataset)
-    if not os.path.isdir(dataset_dir):
-        raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
+    default_dataset_dir = os.path.join(data_root, args.dataset)
+    dataset_dir = args.data_dir or default_dataset_dir
+    dataset_dir_exists = bool(dataset_dir and os.path.isdir(dataset_dir))
+    if dataset_dir and not dataset_dir_exists:
+        if args.kg_backend != "freebase_sparql":
+            raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
+        else:
+            print(f"[cfg][warn] dataset directory not found: {dataset_dir}; continue without local graph.")
+            dataset_dir_exists = False
 
     agent_cfg = SimpleNamespace()
     agent_cfg.dataset = args.dataset
-    agent_cfg.path = dataset_dir
-    agent_cfg.kg_backend = "json"
+    agent_cfg.path = dataset_dir or default_dataset_dir
+    agent_cfg.kg_backend = args.kg_backend
     agent_cfg.stage_budget = 6
     agent_cfg.temperature = float(args.temperature)
     setattr(agent_cfg, "eval_mode", "exact")
+    if args.schema_mode:
+        agent_cfg.schema_mode = args.schema_mode
     if hasattr(args, "reason_max"):
         agent_cfg.reason_max = int(args.reason_max)
     if hasattr(args, "json_max"):
         agent_cfg.json_max = int(args.json_max)
     if getattr(args, "refl_char_budget", None) is not None:
         agent_cfg.refl_char_budget = int(args.refl_char_budget)
+    if args.kg_backend == "freebase_sparql":
+        if args.freebase_sparql_url:
+            agent_cfg.freebase_sparql_url = args.freebase_sparql_url
+            os.environ["FREEBASE_SPARQL_URL"] = args.freebase_sparql_url
+        if args.freebase_odbc_dsn:
+            agent_cfg.freebase_odbc_dsn = args.freebase_odbc_dsn
+            os.environ["FREEBASE_ODBC_DSN"] = args.freebase_odbc_dsn
+        if args.freebase_odbc_host:
+            agent_cfg.freebase_odbc_host = args.freebase_odbc_host
+            os.environ["FREEBASE_SQL_HOST"] = args.freebase_odbc_host
+        if args.freebase_odbc_port:
+            agent_cfg.freebase_odbc_port = args.freebase_odbc_port
+            os.environ["FREEBASE_SQL_PORT"] = str(args.freebase_odbc_port)
+        if args.freebase_alias:
+            agent_cfg.freebase_alias = args.freebase_alias
+        if args.freebase_odbc_user:
+            os.environ["FREEBASE_DBA_USER"] = args.freebase_odbc_user
+        if args.freebase_odbc_password:
+            os.environ["FREEBASE_DBA_PASSWORD"] = args.freebase_odbc_password
 
     prompt_template = graph_agent_prompt
     agent = GraphAgent(helper, agent_cfg, prompt_template)
@@ -900,7 +950,7 @@ def main():
         stage_reward=float(args.stage_reward),
         final_success_reward=1.0,
         dataset_name=args.dataset,
-        data_dir=dataset_dir,
+        data_dir=dataset_dir if dataset_dir_exists else None,
     )
     book: Optional[HardnessBook] = None
     planner: Optional[WeightedPlanner] = None
