@@ -37,6 +37,11 @@ except Exception:
     inject_boot_log = None
     generate_linear_steps_from_sparql = None
 
+try:
+    from tot.planner.sql2linear_pipeline import compile_query as sql_compile_query
+except Exception:
+    sql_compile_query = None
+
 # ------------------------------------------------------------------------------
 # Dataset helpers (kept minimal; env does no preprocessing beyond file loading)
 # ------------------------------------------------------------------------------
@@ -113,12 +118,14 @@ def _coerce_sample(obj: Dict[str, Any]) -> Optional[_Sample]:
     answer_raw = obj.get("answer")
     if answer_raw is None:
         answer_raw = obj.get("answers") or obj.get("a")
-    if question.strip() == "" or answer_raw is None:
+    if question.strip() == "":
         return None
-    if isinstance(answer_raw, (list, tuple, set)):
+    if answer_raw is None:
+        gold = []
+    elif isinstance(answer_raw, (list, tuple, set)):
         gold = [str(x) for x in answer_raw if str(x).strip()]
     else:
-        gold = str(answer_raw)
+        gold = str(answer_raw).strip()
     qid = str(
         obj.get("id")
         or obj.get("qid")
@@ -241,23 +248,27 @@ class GraphAgentEnv:
         self._plan_strong = plan_strong_for_question
         self._inject_boot_log = inject_boot_log
         self._generate_linear_plan = generate_linear_steps_from_sparql
+        self._sql_compile_query = sql_compile_query
         agent_args = getattr(self.agent, "args", SimpleNamespace())
         backend = str(getattr(agent_args, "kg_backend", "json") or "json").lower()
         self._planner_backend = backend
         self._planner_max_combo = int(getattr(agent_args, "max_combo", 4048))
         self._planner_max_hops = int(getattr(agent_args, "max_hops", 8))
-        self._planner_enabled = bool(self._plan_strong and self._inject_boot_log)
+        self._planner_sql_enabled = bool(self._sql_compile_query and backend == "freebase_sparql")
+        self._strong_planner_available = bool(self._plan_strong and self._inject_boot_log)
+        self._planner_enabled = self._planner_sql_enabled or self._strong_planner_available
         self._graph_cfg = None
-        if self._planner_enabled:
+        if self._strong_planner_available:
             try:
                 self._graph_cfg = self._load_graph_cfg(agent_args)
             except Exception:
-                self._planner_enabled = False
                 self._graph_cfg = None
-        else:
+            if self._graph_cfg is None:
+                self._strong_planner_available = False
+        if not self._strong_planner_available:
             self._graph_cfg = None
-        if self._planner_enabled and self._graph_cfg is None:
-            self._planner_enabled = False
+        self._planner_enabled = self._planner_sql_enabled or self._strong_planner_available
+        self._last_sql_pipeline_output = None
 
         self.cur_question: str = ""
         self.cur_answer: Union[str, List[str]] = ""
@@ -357,19 +368,28 @@ class GraphAgentEnv:
                 delattr(self.agent, "_planner_injected")
             except Exception:
                 pass
-        if plan_bundle and self._inject_boot_log:
+        if plan_bundle:
             try:
-                self._inject_boot_log(
-                    agent=self.agent,
-                    qid=self.cur_qid,
-                    question=self.cur_question,
-                    bundle=plan_bundle,
-                    extra={
-                        "max_combo": self._planner_max_combo,
-                        "max_hops": self._planner_max_hops,
-                    },
-                )
-                setattr(self.agent, "_planner_injected", True)
+                if self._last_sql_pipeline_output is not None:
+                    self._inject_sql_linear_boot_log(
+                        qid=self.cur_qid,
+                        question=self.cur_question,
+                        bundle=plan_bundle,
+                        pipeline_output=self._last_sql_pipeline_output,
+                    )
+                    setattr(self.agent, "_planner_injected", True)
+                elif self._inject_boot_log:
+                    self._inject_boot_log(
+                        agent=self.agent,
+                        qid=self.cur_qid,
+                        question=self.cur_question,
+                        bundle=plan_bundle,
+                        extra={
+                            "max_combo": self._planner_max_combo,
+                            "max_hops": self._planner_max_hops,
+                        },
+                    )
+                    setattr(self.agent, "_planner_injected", True)
             except Exception:
                 pass
 
@@ -447,6 +467,63 @@ class GraphAgentEnv:
     # ------------------------------------------------------------------ #
     # Planner helpers
     # ------------------------------------------------------------------ #
+    def _debug_log(self, text: str) -> None:
+        try:
+            self.agent.debug_log.append(text)
+        except Exception:
+            pass
+
+    def _build_plan_bundle_sql(
+        self, *, sparql_text: str, question: str, qid: str
+    ) -> Optional[Dict[str, Any]]:
+        if not (self._sql_compile_query and sparql_text):
+            return None
+        pipeline_output = self._sql_compile_query(sparql=sparql_text)
+        self._last_sql_pipeline_output = pipeline_output
+        bundle: Dict[str, Any] = {
+            "linear": list(getattr(pipeline_output, "stage_linear_steps", []) or []),
+            "resolved_entities": {},
+            "plan_text": getattr(pipeline_output, "plan_text", ""),
+            "native_plan_text": getattr(pipeline_output, "L2_native_plan_text", ""),
+            "gated_reasons": list(getattr(pipeline_output, "gated_reasons", []) or []),
+            "answer_agg": getattr(pipeline_output, "answer_agg", None),
+            "answer_agg_var": getattr(pipeline_output, "answer_agg_var", None),
+        }
+        return bundle
+
+    def _inject_sql_linear_boot_log(
+        self,
+        *,
+        qid: str,
+        question: str,
+        bundle: Dict[str, Any],
+        pipeline_output: Any,
+    ) -> None:
+        if pipeline_output is None:
+            return
+        summary = [
+            "=== [BOOT/INJECT] Planner Snapshot (SQL2Linear) ===",
+            f"[INJECT] qid={qid}",
+            f"[INJECT] question={question}",
+            f"[INJECT] plan_linear.len={len(bundle.get('linear') or [])}",
+        ]
+        reasons = bundle.get("gated_reasons") or []
+        if reasons:
+            summary.append(f"[INJECT] gated_reasons={reasons}")
+        ans_agg = bundle.get("answer_agg")
+        if ans_agg:
+            summary.append(f"[INJECT] answer_agg={ans_agg} var={bundle.get('answer_agg_var')}")
+        for line in summary:
+            self._debug_log(line)
+
+        native_text = (getattr(pipeline_output, "L2_native_plan_text", "") or "").strip()
+        if native_text:
+            self._debug_log("[INJECT] native_plan:\n" + native_text)
+        visible_text = (getattr(pipeline_output, "plan_text", "") or "").strip()
+        if visible_text:
+            tail = "" if visible_text.endswith("\n") else "\n"
+            self._debug_log("[INJECT] visible_plan:\n" + visible_text + tail)
+
     def _load_graph_cfg(self, agent_args: Any):
         backend = self._planner_backend
         data_path = getattr(agent_args, "path", self.data_dir)
@@ -518,21 +595,27 @@ class GraphAgentEnv:
 
         bundle: Optional[Dict[str, Any]] = None
         raw = sample.raw or {}
+        self._last_sql_pipeline_output = None
 
-        if (
-            self._planner_backend == "freebase_sparql"
-            and self._generate_linear_plan is not None
-        ):
+        if self._planner_sql_enabled and self._sql_compile_query is not None:
             sparql_text = raw.get("sparql") or raw.get("SPARQL") or ""
             if sparql_text:
                 try:
-                    steps, plan_text = self._generate_linear_plan(sparql_text, question=question)
-                    bundle = {"linear": steps, "resolved_entities": {}, "plan_text": plan_text}
+                    bundle = self._build_plan_bundle_sql(
+                        sparql_text=sparql_text,
+                        question=question,
+                        qid=str(sample.qid),
+                    )
                 except Exception:
                     traceback.print_exc()
                     bundle = None
 
-        if bundle is None and self._plan_strong is not None and self._graph_cfg is not None:
+        if (
+            (bundle is None)
+            and self._strong_planner_available
+            and self._plan_strong is not None
+            and self._graph_cfg is not None
+        ):
             try:
                 bundle = self._plan_strong(
                     question=question,
@@ -547,3 +630,4 @@ class GraphAgentEnv:
                 bundle = None
 
         return bundle
+
