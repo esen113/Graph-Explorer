@@ -19,7 +19,7 @@ os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 # os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")   # 若需固定可开启
 
 import json
-from typing import Tuple, Dict, Any, List
+from typing import Tuple, Dict, Any, List, Optional
 import argparse
 import logging
 import jsonlines
@@ -27,9 +27,10 @@ from tqdm import tqdm
 from openai import BadRequestError, APIStatusError as HTTPStatusError
 import importlib.util
 
-from tot.agent.GraphAgent import GraphAgent
 from evaluator import gpt4_semantic_score, rouge_l_f1
 from tot.prompts.graph_prompts import graph_agent_prompt, graph_agent_prompt_zeroshot
+from tot.agent.GraphAgent import GraphAgent
+from tot.planner.sql2linear_pipeline import compile_query
 
 logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
@@ -72,6 +73,63 @@ def _dlog(agent, text: str) -> None:
         agent.debug_log.append(text)
     except Exception:
         pass
+
+
+def _build_sql_linear_bundle(
+    sparql: str,
+    *,
+    question: str = "",
+    qid: str = "",
+) -> Tuple[Dict[str, Any], Any]:
+    """
+    Compile SPARQL into linear plan structures via sql2linear_pipeline.
+    Returns (bundle, pipeline_output) so caller can log extra details.
+    """
+    pipeline_output = compile_query(sparql=sparql)
+    bundle = {
+        "linear": list(pipeline_output.stage_linear_steps or []),
+        "resolved_entities": {},
+        "plan_text": pipeline_output.plan_text,
+        "native_plan_text": pipeline_output.L2_native_plan_text,
+        "gated_reasons": list(pipeline_output.gated_reasons or []),
+        "answer_agg": pipeline_output.answer_agg,
+        "answer_agg_var": pipeline_output.answer_agg_var,
+    }
+    return bundle, pipeline_output
+
+
+def _inject_sql_linear_boot_log(
+    *,
+    agent,
+    qid: str,
+    question: str,
+    bundle: Dict[str, Any],
+    pipeline_output: Any,
+) -> None:
+    """Append sql2linear plan snapshot into agent.debug_log."""
+    summary_lines = [
+        "=== [BOOT/INJECT] Planner Snapshot (SQL2Linear) ===",
+        f"[INJECT] qid={qid}",
+        f"[INJECT] question={question}",
+        f"[INJECT] plan_linear.len={len(bundle.get('linear') or [])}",
+    ]
+    reasons = bundle.get("gated_reasons") or []
+    if reasons:
+        summary_lines.append(f"[INJECT] gated_reasons={reasons}")
+    ans_agg = bundle.get("answer_agg")
+    if ans_agg:
+        summary_lines.append(
+            f"[INJECT] answer_agg={ans_agg} var={bundle.get('answer_agg_var')}"
+        )
+    for line in summary_lines:
+        _dlog(agent, line)
+
+    native_text = (getattr(pipeline_output, "L2_native_plan_text", "") or "").strip()
+    if native_text:
+        _dlog(agent, "[INJECT] native_plan:\n" + native_text)
+    visible_text = (getattr(pipeline_output, "plan_text", "") or "").strip()
+    if visible_text:
+        _dlog(agent, "[INJECT] visible_plan:\n" + visible_text + ("\n" if not visible_text.endswith("\n") else ""))
 
 # === 增量/恢复：读取已存在的 jsonl 结果 ===
 def _load_existing(save_path: str) -> Tuple[set, Dict[str, Any]]:
@@ -513,8 +571,20 @@ def main():
         graph_cfg = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(graph_cfg)  # type: ignore[attr-defined]
 
-    from tot.planner.plan_driver_strong import plan_strong_for_question, inject_boot_log
-    from tot.planner.linear_plan_generator import generate_linear_steps_from_sparql
+    plan_strong_for_question: Optional[Any] = None
+    inject_boot_log: Optional[Any] = None
+
+    def _load_strong_planner():
+        nonlocal plan_strong_for_question, inject_boot_log
+        if plan_strong_for_question is None or inject_boot_log is None:
+            from tot.planner.plan_driver_strong import (
+                plan_strong_for_question as _plan_strong,
+                inject_boot_log as _inject_boot,
+            )
+
+            plan_strong_for_question = _plan_strong
+            inject_boot_log = _inject_boot
+        return plan_strong_for_question, inject_boot_log
 
     for idx, qa in tqdm(enumerate(qa_pairs), desc="Running TOT", total=len(qa_pairs)):
         qid = qa.get("qid", f"item_{idx}")
@@ -538,18 +608,36 @@ def main():
             t3 = time.time()
 
         sparql_text = qa.get("sparql") or qa.get("SPARQL") or ""
-        use_linear = (
+        use_sql_candidate = (
             args.kg_backend == "freebase_sparql"
             and args.planner in {"auto", "linear-cwq"}
             and bool(sparql_text)
         )
-        if use_linear:
+        pipeline_output = None
+        bundle: Optional[Dict[str, Any]] = None
+        inject_strong_fn: Optional[Any] = None
+
+        if use_sql_candidate:
             if idx == 0:
-                logging.info("planner=linear-cwq (no LLM call)")
-            steps, plan_text = generate_linear_steps_from_sparql(sparql_text, question=question)
-            bundle = {"linear": steps, "resolved_entities": {}, "plan_text": plan_text}
-        else:
-            bundle = plan_strong_for_question(
+                logging.info("planner=sql2linear_pipeline (no LLM call)")
+            try:
+                bundle, pipeline_output = _build_sql_linear_bundle(
+                    sparql_text,
+                    question=question,
+                    qid=qid,
+                )
+            except Exception as e:
+                pipeline_output = None
+                logging.warning(
+                    "sql2linear pipeline failed for qid=%s; fallback to strong planner: %s",
+                    qid,
+                    e,
+                    exc_info=True,
+                )
+
+        if pipeline_output is None:
+            plan_strong, inject_strong_fn = _load_strong_planner()
+            bundle = plan_strong(
                 question=question,
                 agent=agent,         # ★ 把 GraphAgent 传入
                 graph_cfg=graph_cfg,
@@ -561,19 +649,33 @@ def main():
                 logging.info("TIMER first LLM call: %.1fs", time.time() - t3)
 
         # 把 planner 结果喂给 agent
+        assert bundle is not None, "Planner bundle should not be None at this point."
         agent.plan_linear = bundle.get("linear", [])
         agent.entity_hint = bundle.get("resolved_entities", {}) or {}
 
         # 在 driver 里已尝试注入；此处仅在尚未注入时再注入一次（去重）
         if not getattr(agent, "_planner_injected", False):
             try:
-                inject_boot_log(
-                    agent=agent,
-                    qid=qid,
-                    question=question,
-                    bundle=bundle,
-                    extra={"max_combo": args.max_combo, "max_hops": args.max_hops},
-                )
+                if pipeline_output is not None:
+                    _inject_sql_linear_boot_log(
+                        agent=agent,
+                        qid=qid,
+                        question=question,
+                        bundle=bundle,
+                        pipeline_output=pipeline_output,
+                    )
+                else:
+                    _, inject_fn = _load_strong_planner()
+                    if inject_strong_fn is None:
+                        inject_strong_fn = inject_fn
+                    if inject_strong_fn is not None:
+                        inject_strong_fn(
+                            agent=agent,
+                            qid=qid,
+                            question=question,
+                            bundle=bundle,
+                            extra={"max_combo": args.max_combo, "max_hops": args.max_hops},
+                        )
             except Exception:
                 # 线性 planner 可能缺少强规划器依赖字段；忽略注入失败以保持流程
                 pass
@@ -707,6 +809,8 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 
 
 
