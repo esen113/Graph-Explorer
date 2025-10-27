@@ -1,11 +1,12 @@
 
 
-import os, re, json, copy, logging, random, datetime, uuid, string
+import os, re, json, copy, logging, random, datetime, uuid, string, time
 import importlib.util
 from typing import List, Dict, Any, Set, Optional
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
 from tot.agent.stage_detector import StageDetectorSteps, attest_meta
+from tot.agent.analytics import StageAnalytics
 
 # ------------- Stage-mode -------------
 from tot.agent.stage_manager import StageManager, MAX_BACKBONE_CHARS
@@ -282,6 +283,7 @@ class GraphAgent:
         # ---------- Stage ----------
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None
+        self.analytics = StageAnalytics(self)
         # 固定头部缓存（system + examples + graph_def + question）。
         # 仅缓存到 PHASE_TAIL 占位符为止，真实合同由 _prompt() 注入。
         self._fixed_head_cache: Dict[str, str] = {}
@@ -1157,6 +1159,8 @@ class GraphAgent:
         self._reflect_anchor_node = None
         self._in_step = False
         self._stage_idx_before = None
+        if hasattr(self, "analytics") and self.analytics:
+            self.analytics.reset()
 
     def _hard_reset(self):
         """
@@ -1186,6 +1190,7 @@ class GraphAgent:
         except Exception:
             return None
         return stage.branch_budget.get(cur)
+
 
     def _mk_out(
         self,
@@ -1427,6 +1432,8 @@ class GraphAgent:
 
                 if norm_t in self.executed_thoughts:
                     self._current.state["last_err_code"] = "duplicate_thought"
+                    if getattr(self, "analytics", None):
+                        self.analytics.note_duplicate_thought()
                     ob = self._error("duplicate_thought")
                     self._log("thought", "ERROR duplicate_thought")
                     stage = self.stage_mgr.stack[-1]
@@ -1518,6 +1525,9 @@ class GraphAgent:
             # ---- Action & Reflection Action ----
             if phase_name in {"action", "reflection_action"}:
                 prompt = self.current_prompt()
+                stage_before = (
+                    self.analytics.current_stage_info() if getattr(self, "analytics", None) else None
+                )
                 aline = response
                 if aline is None:
                     aline = self._call_llm(prompt, phase_name)
@@ -1600,6 +1610,25 @@ class GraphAgent:
                                 done=True,
                                 answer=getattr(self, "answer", ""),
                             )
+                            stage_after = (
+                                self.analytics.current_stage_info()
+                                if getattr(self, "analytics", None)
+                                else None
+                            )
+                            if getattr(self, "analytics", None):
+                                self.analytics.record_action_event(
+                                    phase=phase_name,
+                                    action_obj=None,
+                                    raw_action=raw_line,
+                                    observation=ob,
+                                    err_code="parse",
+                                success=False,
+                                done=outcome.done,
+                                stage_before=stage_before,
+                                stage_after=stage_after,
+                                reflection_triggered=True,
+                                meta={"reason": "parse_error"},
+                            )
                             try:
                                 self.on_step(outcome)
                             except Exception:
@@ -1629,6 +1658,25 @@ class GraphAgent:
                         progress=False,
                         done=False,
                     )
+                    stage_after = (
+                        self.analytics.current_stage_info()
+                        if getattr(self, "analytics", None)
+                        else None
+                    )
+                    if getattr(self, "analytics", None):
+                        self.analytics.record_action_event(
+                            phase=phase_name,
+                            action_obj=None,
+                            raw_action=raw_line,
+                            observation=ob,
+                            err_code="parse",
+                            success=False,
+                            done=outcome.done,
+                            stage_before=stage_before,
+                            stage_after=stage_after,
+                            reflection_triggered=True,
+                            meta={"reason": "parse_error"},
+                        )
                     try:
                         self.on_step(outcome)
                     except Exception:
@@ -1722,6 +1770,30 @@ class GraphAgent:
                         done=True,
                         answer=an,
                     )
+                    stage_after = (
+                        self.analytics.current_stage_info()
+                        if getattr(self, "analytics", None)
+                        else None
+                    )
+                    if getattr(self, "analytics", None):
+                        self.analytics.record_action_event(
+                            phase=phase_name,
+                            action_obj=aobj if isinstance(aobj, dict) else None,
+                            raw_action=self._last_action_json,
+                            observation=ob,
+                            err_code=err,
+                            success=not bool(err),
+                            done=outcome.done,
+                            stage_before=stage_before,
+                            stage_after=stage_after,
+                            reflection_triggered=False,
+                            meta={"reason": "finish"},
+                        )
+                    marker = None
+                    if isinstance(aobj, dict):
+                        marker = aobj.get("uid") or aobj.get("name")
+                    if getattr(self, "analytics", None):
+                        self.analytics.finalize_active_stage(reason="finish_action", finished_uid=marker)
                     try:
                         self.on_step(outcome)
                     except Exception:
@@ -1770,6 +1842,25 @@ class GraphAgent:
                             done=True,
                             answer=getattr(self, "answer", ""),
                         )
+                        stage_after = (
+                            self.analytics.current_stage_info()
+                            if getattr(self, "analytics", None)
+                            else None
+                        )
+                        if getattr(self, "analytics", None):
+                            self.analytics.record_action_event(
+                                phase=phase_name,
+                                action_obj=aobj if isinstance(aobj, dict) else None,
+                                raw_action=self._last_action_json,
+                                observation=ob,
+                                err_code=err,
+                                success=False,
+                                done=outcome.done,
+                                stage_before=stage_before,
+                                stage_after=stage_after,
+                                reflection_triggered=bool(err),
+                                meta={"reason": "stage_exhausted"},
+                            )
                         try:
                             self.on_step(outcome)
                         except Exception:
@@ -1800,6 +1891,25 @@ class GraphAgent:
                     progress=progress,
                     done=False,
                 )
+                stage_after = (
+                    self.analytics.current_stage_info()
+                    if getattr(self, "analytics", None)
+                    else None
+                )
+                if getattr(self, "analytics", None):
+                    self.analytics.record_action_event(
+                        phase=phase_name,
+                        action_obj=aobj if isinstance(aobj, dict) else None,
+                        raw_action=self._last_action_json,
+                        observation=ob,
+                        err_code=err,
+                        success=not bool(err),
+                        done=outcome.done,
+                        stage_before=stage_before,
+                        stage_after=stage_after,
+                        reflection_triggered=bool(err),
+                        meta=None,
+                    )
                 try:
                     self.on_step(outcome)
                 except Exception:
@@ -3446,6 +3556,19 @@ class GraphAgent:
 
         self._mark_failures(root)
 
+        if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
+            last_stage = self.stage_mgr.stack[-1]
+            if not getattr(last_stage, "exit_reason", ""):
+                reason = "stopped"
+                if self.stopped:
+                    reason = "stopped"
+                elif not self.finished and step >= getattr(self, "max_steps", 0):
+                    reason = "max_steps"
+                elif self.finished:
+                    reason = "finished"
+                if getattr(self, "analytics", None):
+                    self.analytics.finalize_active_stage(reason=reason, finished_uid=None)
+
         mode = getattr(self, "eval_mode", "exact")
         gold = self.key  # gold 可以是 str 或 list[str]
 
@@ -3498,3 +3621,78 @@ class GraphAgent:
 
     def is_correct(self) -> bool:
         return self.get_score() >= 0.5
+
+    def export_analysis(self) -> Dict[str, Any]:
+        plan_steps: List[Dict[str, Any]] = []
+        for step in list(getattr(self, "plan_linear", []) or []):
+            if not isinstance(step, dict):
+                continue
+            payload = {
+                "uid": step.get("uid"),
+                "kind": step.get("kind"),
+                "produces": step.get("produces"),
+                "requires": list(step.get("requires") or []),
+            }
+            if "retrieve" in step:
+                payload["retrieve"] = step.get("retrieve")
+            if "hop" in step:
+                payload["hop"] = step.get("hop")
+            plan_steps.append(payload)
+
+        detector_info: Dict[str, Any] = {}
+        det = getattr(self, "detector", None)
+        if det and getattr(det, "enabled", False):
+            detector_info["enabled"] = True
+            detector_info["completed_index"] = getattr(det, "idx", -1)
+            try:
+                detector_info["current_step"] = det.current_step()
+            except Exception:
+                detector_info["current_step"] = None
+            done_uids = list(getattr(det, "_done_uids", []))
+            detector_info["completed_uids"] = done_uids
+            remaining = []
+            try:
+                for st in getattr(det, "steps", []):
+                    uid = st.get("uid")
+                    if uid is not None and uid not in done_uids:
+                        remaining.append(uid)
+            except Exception:
+                remaining = []
+            detector_info["remaining_uids"] = remaining
+            try:
+                detector_info["is_complete"] = det.is_complete()
+            except Exception:
+                detector_info["is_complete"] = False
+        else:
+            detector_info["enabled"] = False
+
+        analytics_data = (
+            self.analytics.export() if getattr(self, "analytics", None) else {"stage_timeline": [], "action_events": [], "stats": {}}
+        )
+        stages = analytics_data.get("stage_timeline", [])
+        actions = analytics_data.get("action_events", [])
+
+        summary = {
+            "qid": getattr(self, "_qid", None),
+            "question": self.question,
+            "answer": self.answer,
+            "finished": bool(self.finished),
+            "stopped": bool(self.stopped),
+            "score": getattr(self, "score", 0.0),
+        }
+
+        stats = dict(analytics_data.get("stats", {}))
+        stats.setdefault("total_actions", len(actions))
+        stats.setdefault("total_stages", len(stages))
+
+        return {
+            "summary": summary,
+            "plan": {
+                "step_count": len(plan_steps),
+                "steps": plan_steps,
+                "detector": detector_info,
+            },
+            "stage_timeline": stages,
+            "action_events": actions,
+            "stats": stats,
+        }

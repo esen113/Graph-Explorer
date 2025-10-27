@@ -2,7 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, TYPE_CHECKING
 from copy import deepcopy
-import json, random, logging
+import json, random, logging, time
 from tot.utils.json_fallback import safe_json_loads
 
 from tot.utils.utils_branch import build_branch_gen_prompt, apply_spec
@@ -28,6 +28,12 @@ class StageInfo:
     stage_hint: str = ""
     executed_actions: set = field(default_factory=set)
     executed_thoughts: set = field(default_factory=set)
+    timeline_idx: int = -1
+    enter_action_idx: int = 0
+    exit_action_idx: Optional[int] = None
+    enter_time: float = 0.0
+    exit_time: Optional[float] = None
+    exit_reason: str = ""
 
 class StageManager:
     """维护阶段栈、预算、扰动分支。"""
@@ -137,6 +143,22 @@ class StageManager:
                     det.feed_types([finished_uid])
                 except Exception:
                     pass
+            analytics = getattr(self.agent, "analytics", None)
+            counter = getattr(analytics, "action_counter", getattr(self.agent, "_action_counter", 0))
+            if stage.exit_action_idx is None:
+                stage.exit_action_idx = counter
+            if stage.exit_time is None:
+                stage.exit_time = time.time()
+            if not stage.exit_reason:
+                stage.exit_reason = "milestone"
+            if analytics:
+                try:
+                    analytics.on_stage_complete(stage, finished_uid, reason=stage.exit_reason)
+                except Exception as exc:
+                    try:
+                        self.agent._log("stage", f"stage_complete_callback_error: {exc}")
+                    except Exception:
+                        pass
             nxt = det.current()
             if isinstance(nxt, dict) and ("idx" in nxt):
                 if (not self.stack) or ((self.stack[-1].milestone or {}).get("idx") != nxt.get("idx")):
@@ -329,6 +351,18 @@ class StageManager:
         info.executed_thoughts = set(getattr(self.agent, "executed_thoughts", set()))
         info.branch_budget[ventry] = self.agent.stage_budget
         info.branch_idx = 0
+        analytics = getattr(self.agent, "analytics", None)
+        counter = getattr(analytics, "action_counter", getattr(self.agent, "_action_counter", 0))
+        info.enter_action_idx = counter
+        info.enter_time = time.time()
+        if analytics:
+            try:
+                info.timeline_idx = analytics.on_stage_start(info)
+            except Exception as exc:
+                try:
+                    self.agent._log("stage", f"stage_start_callback_error: {exc}")
+                except Exception:
+                    pass
         self.stack.append(info)
 
     def tick(self) -> int:
@@ -400,6 +434,22 @@ class StageManager:
                 cur.branch_idx += 1
                 if cur.branch_idx >= len(cur.active_branches):
                     self.agent._log("stage", "all branches exhausted, stop TOT")
+                    analytics = getattr(self.agent, "analytics", None)
+                    counter = getattr(analytics, "action_counter", getattr(self.agent, "_action_counter", 0))
+                    if cur.exit_action_idx is None:
+                        cur.exit_action_idx = counter
+                    if cur.exit_time is None:
+                        cur.exit_time = time.time()
+                    if not cur.exit_reason:
+                        cur.exit_reason = "branch_exhausted"
+                    if analytics:
+                        try:
+                            analytics.on_stage_complete(cur, None, reason=cur.exit_reason)
+                        except Exception as exc:
+                            try:
+                                self.agent._log("stage", f"stage_complete_callback_error: {exc}")
+                            except Exception:
+                                pass
                     self.agent.stopped = True
                     return None
                 nxt = cur.active_branches[cur.branch_idx]

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 # tot/run.py —— 只使用预构建索引 (flatip.index + meta.pkl)
 import os
+import sys
+import subprocess
 import time  # ← TIMER
 
 # 仅当外部未设置时，给个稳妥默认；别强行覆盖
@@ -73,6 +75,66 @@ def _dlog(agent, text: str) -> None:
         agent.debug_log.append(text)
     except Exception:
         pass
+
+
+def _exec_cwq_sparql_for_gold(sparql: str, endpoint_url: str) -> List[str]:
+    """把 CWQ 样本里的 SPARQL 发到 Virtuoso SPARQL 端点，拿回文本答案列表。"""
+    if not sparql or not endpoint_url:
+        return []
+    try:
+        try:
+            import requests
+
+            resp = requests.post(
+                endpoint_url,
+                headers={"Accept": "application/sparql-results+json"},
+                data={"query": sparql},
+                timeout=60,
+            )
+            resp.raise_for_status()
+            js = resp.json()
+        except Exception:
+            import urllib.parse, urllib.request, json as _json
+
+            req = urllib.request.Request(
+                endpoint_url,
+                data=urllib.parse.urlencode({"query": sparql}).encode("utf-8"),
+                headers={"Accept": "application/sparql-results+json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60) as f:
+                js = _json.loads(f.read().decode("utf-8", "ignore"))
+
+        head_vars = (js.get("head") or {}).get("vars") or []
+        bindings = (js.get("results") or {}).get("bindings", [])
+        prefer = "x" if "x" in head_vars else None
+
+        out = []
+        for b in bindings:
+            if prefer and prefer in b:
+                keys = [prefer]
+            else:
+                keys = head_vars or list(b.keys())
+            for v in keys:
+                if not v:
+                    continue
+                cell = b.get(v)
+                if not cell:
+                    continue
+                val = cell.get("value", "")
+                if val:
+                    out.append(str(val))
+        seen = set()
+        uniq = []
+        for s in out:
+            key = " ".join(str(s).lower().split())
+            if key not in seen:
+                seen.add(key)
+                uniq.append(s)
+        return uniq
+    except Exception as e:
+        logging.warning("CWQ gold from SPARQL failed: %s", e)
+        return []
 
 
 def _build_sql_linear_bundle(
@@ -167,6 +229,140 @@ def _upsert_jsonl_atomic(save_path: str, new_obj: Dict[str, Any]) -> None:
     os.replace(tmp_path, save_path)
 
 
+def _load_qa_pairs(args) -> List[Dict[str, Any]]:
+    qa_file = args.qa_file or os.path.join(args.path, "data.json")
+    if not os.path.isfile(qa_file):
+        raise FileNotFoundError(f"QA file not found: {qa_file}")
+
+    def _is_cwq_array(obj):
+        return (
+            isinstance(obj, list)
+            and obj
+            and isinstance(obj[0], dict)
+            and "question" in obj[0]
+            and ("ID" in obj[0] or "qid" in obj[0])
+        )
+
+    def _normalize_answers(ans):
+        if not ans:
+            return []
+        if isinstance(ans, list):
+            if ans and isinstance(ans[0], dict):
+                out = []
+                for a in ans:
+                    if not isinstance(a, dict):
+                        v = str(a).strip()
+                    else:
+                        v = (
+                            a.get("answer")
+                            or a.get("value")
+                            or a.get("text")
+                            or ""
+                        )
+                        v = str(v).strip()
+                    if v:
+                        out.append(v)
+                return out
+            return [str(x).strip() for x in ans if str(x).strip()]
+        return [str(ans).strip()]
+
+    qa_pairs: List[Dict[str, Any]] = []
+    try:
+        with open(qa_file, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+            if _is_cwq_array(raw):
+                for i, o in enumerate(raw):
+                    qid = o.get("ID") or o.get("qid") or f"cwq_{i}"
+                    question = (o.get("question") or "").strip()
+                    ans_raw = o.get("answers")
+                    if (
+                        (not ans_raw)
+                        and args.cwq_eval_from_sparql
+                        and o.get("sparql")
+                        and args.kg_backend == "freebase_sparql"
+                    ):
+                        if not args.freebase_sparql_url:
+                            logging.warning(
+                                "No --freebase_sparql_url; skip SPARQL gold for qid=%s",
+                                qid,
+                            )
+                            ans_raw = []
+                        else:
+                            ans_raw = _exec_cwq_sparql_for_gold(
+                                o["sparql"], args.freebase_sparql_url
+                            )
+                    qa_pairs.append(
+                        {
+                            "qid": qid,
+                            "question": question,
+                            "answer": _normalize_answers(ans_raw),
+                            "sparql": o.get("sparql"),
+                        }
+                    )
+            else:
+                with jsonlines.open(qa_file, "r") as r:
+                    for obj in r:
+                        qa_pairs.append(obj)
+    except json.JSONDecodeError:
+        with jsonlines.open(qa_file, "r") as r:
+            for obj in r:
+                qa_pairs.append(obj)
+    return qa_pairs
+
+
+def _split_qa_pairs(qa_pairs: List[Dict[str, Any]], total_shards: int) -> List[List[Dict[str, Any]]]:
+    if total_shards <= 1:
+        return [qa_pairs]
+    shards: List[List[Dict[str, Any]]] = []
+    n = len(qa_pairs)
+    base = n // total_shards
+    remainder = n % total_shards
+    start = 0
+    for shard_id in range(total_shards):
+        extra = 1 if shard_id < remainder else 0
+        end = start + base + extra
+        shards.append(qa_pairs[start:end])
+        start = end
+    return shards
+
+
+def _derive_worker_paths(base_save_file: str, shard_id: int, total_shards: int) -> Tuple[str, str]:
+    base_dir = os.path.dirname(base_save_file) or "."
+    if total_shards <= 1:
+        return base_save_file, os.path.join(base_dir, "logs")
+
+    base_name = os.path.basename(base_save_file)
+    root, ext = os.path.splitext(base_name)
+    if not ext:
+        ext = ".jsonl"
+    save_file = os.path.join(base_dir, f"{root}.shard{shard_id}{ext}")
+    log_dir = os.path.join(base_dir, f"logs_shard_{shard_id}")
+    return save_file, log_dir
+
+
+def _merge_shard_outputs(base_save_file: str, shard_files: List[str]) -> None:
+    merged: Dict[str, Dict[str, Any]] = {}
+    for path in shard_files:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with jsonlines.open(path, "r") as reader:
+                for obj in reader:
+                    qid = obj.get("qid")
+                    if qid is not None:
+                        merged[qid] = obj
+        except Exception as exc:
+            logging.warning("Skip merging shard %s due to error: %s", path, exc)
+    if not merged:
+        logging.info("No shard outputs merged; result file unchanged.")
+        return
+    tmp_path = base_save_file + ".merged"
+    with jsonlines.open(tmp_path, "w") as writer:
+        for obj in merged.values():
+            writer.write(obj)
+    os.replace(tmp_path, base_save_file)
+
+
 def main():
     ap = argparse.ArgumentParser("Run Single-line TOT with Reflection (GraphAgent)")
     ap.add_argument("--dataset", "--data", dest="dataset", default="biomedical",
@@ -247,10 +443,81 @@ def main():
                     help="把合并后的整模保存到该目录（可配 --exit_after_merge）")
     ap.add_argument("--exit_after_merge", action="store_true",
                     help="保存合并整模后直接退出")
+    ap.add_argument("--parallel-workers", type=int, default=1,
+                    help="并行 worker 数，>1 时主进程按份切数据并多进程执行")
+    ap.add_argument("--parallel-index", type=int, default=None,
+                    help="手动指定当前分片索引（配合 --parallel-total 使用）")
+    ap.add_argument("--parallel-total", type=int, default=None,
+                    help="总分片数（配合 --parallel-index 使用，手动并行时可无需 --parallel-workers）")
 
     args = ap.parse_args()
     if args.merge_lora and not args.lora_dir:
         logging.warning("--merge_lora 已指定，但未提供 --lora_dir；将忽略合并。")
+
+    def _strip_parallel_tokens(tokens: List[str]) -> List[str]:
+        result: List[str] = []
+        skip_next = False
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in {"--parallel-workers", "--parallel-index", "--parallel-total"}:
+                skip_next = True
+                continue
+            if tok.startswith("--parallel-workers=") or tok.startswith(
+                "--parallel-index="
+            ) or tok.startswith("--parallel-total="):
+                continue
+            result.append(tok)
+        return result
+
+    if args.parallel_index is None and args.parallel_workers > 1:
+        total = args.parallel_workers
+        filtered_args = _strip_parallel_tokens(sys.argv[1:])
+        processes = []
+        shard_files = []
+        logging.info(
+            "Spawning %d workers for parallel execution (base save_file=%s)",
+            total,
+            args.save_file,
+        )
+        for shard_id in range(total):
+            shard_cmd = (
+                [sys.executable, "-m", "tot.run"]
+                + filtered_args
+                + [
+                    f"--parallel-index={shard_id}",
+                    f"--parallel-total={total}",
+                ]
+            )
+            env = os.environ.copy()
+            env["TOT_PARALLEL_SHARD"] = str(shard_id)
+            proc = subprocess.Popen(shard_cmd, env=env)
+            processes.append((proc, shard_id))
+            shard_files.append(
+                _derive_worker_paths(args.save_file, shard_id, total)[0]
+            )
+        exit_code = 0
+        try:
+            for proc, shard_id in processes:
+                ret = proc.wait()
+                if ret != 0:
+                    logging.error("Shard %d exited with status %d", shard_id, ret)
+                    exit_code = ret
+        except KeyboardInterrupt:
+            logging.warning("Received KeyboardInterrupt. Terminating workers...")
+            for proc, _ in processes:
+                proc.terminate()
+            for proc, shard_id in processes:
+                proc.wait()
+            raise
+        if exit_code != 0:
+            sys.exit(exit_code)
+        _merge_shard_outputs(args.save_file, shard_files)
+        logging.info(
+            "All shards completed; merged outputs into %s", args.save_file
+        )
+        return
 
     # ===== TIMER: 启动计时 =====
     t0 = time.time()
@@ -363,71 +630,29 @@ def main():
             return []
 
     # 选择并读取 QA 文件
-    qa_file = args.qa_file or os.path.join(args.path, "data.json")
-    qa_pairs = []
-
-    def _is_cwq_array(obj):
-        return isinstance(obj, list) and obj and isinstance(obj[0], dict) and "question" in obj[0] and ("ID" in obj[0] or "qid" in obj[0])
-
-    def _normalize_answers(ans):
-        if not ans:
-            return []
-        if isinstance(ans, list):
-            if ans and isinstance(ans[0], dict):
-                out = []
-                for a in ans:
-                    if not isinstance(a, dict):
-                        v = str(a).strip()
-                    else:
-                        v = a.get("answer") or a.get("value") or a.get("text") or ""
-                        v = str(v).strip()
-                    if v:
-                        out.append(v)
-                return out
-            return [str(a).strip() for a in ans if str(a).strip()]
-        s = str(ans).strip()
-        return [s] if s else []
-
-    if os.path.isfile(qa_file):
-        # 先尝试整个 JSON 读取（CWQ 的 JSON 是数组）
-        try:
-            with open(qa_file, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            if _is_cwq_array(raw):
-                # CWQ JSON 数组
-                for i, o in enumerate(raw):
-                    qid = o.get("ID") or o.get("qid") or f"cwq_{i}"
-                    q   = (o.get("question") or "").strip()
-                    ans_raw = o.get("answers")  # dev/train 才有，test 通常无
-                    if (not ans_raw) and args.cwq_eval_from_sparql and o.get("sparql") and args.kg_backend == "freebase_sparql":
-                        # 用 SPARQL 到你配置的端点拿 gold
-                        if not args.freebase_sparql_url:
-                            logging.warning("No --freebase_sparql_url; skip SPARQL gold for qid=%s", qid)
-                            ans_raw = []
-                        else:
-                            ans_raw = _exec_cwq_sparql_for_gold(o["sparql"], args.freebase_sparql_url)
-                    ans = _normalize_answers(ans_raw)
-                    # 统一成 run 环节需要的字段
-                    qa_pairs.append({
-                        "qid": qid,
-                        "question": q,
-                        # 注意：这里把 gold 存到 "answer"，统一成 List[str]
-                        "answer": ans,
-                        "sparql": o.get("sparql"),
-                    })
-            else:
-                # 不是 CWQ 数组，当作 jsonlines 逐行读
-                qa_pairs = []
-                with jsonlines.open(qa_file, "r") as r:
-                    for obj in r:
-                        qa_pairs.append(obj)
-        except json.JSONDecodeError:
-            # 不是纯 JSON（多半是 jsonlines）
-            with jsonlines.open(qa_file, "r") as r:
-                for obj in r:
-                    qa_pairs.append(obj)
-    else:
-        raise FileNotFoundError(f"QA file not found: {qa_file}")
+    qa_pairs = _load_qa_pairs(args)
+    worker_log_dir = None
+    if args.parallel_index is not None:
+        if args.parallel_total is None or args.parallel_total <= 0:
+            raise ValueError("--parallel-total must be provided when using --parallel-index")
+        total = args.parallel_total
+        if not (0 <= args.parallel_index < total):
+            raise ValueError(
+                f"--parallel-index must be in [0, {total}); got {args.parallel_index}"
+            )
+        splits = _split_qa_pairs(qa_pairs, total)
+        qa_pairs = splits[args.parallel_index]
+        original_save = args.save_file
+        args.save_file, worker_log_dir = _derive_worker_paths(
+            original_save, args.parallel_index, total
+        )
+        logging.info(
+            "Shard %d/%d assigned %d samples. Output -> %s",
+            args.parallel_index,
+            total,
+            len(qa_pairs),
+            args.save_file,
+        )
 
     graph = None
 
@@ -443,11 +668,16 @@ def main():
     # 输出目录
     out_dir = os.path.dirname(args.save_file) or "."
     os.makedirs(out_dir, exist_ok=True)
-    log_dir = os.path.join(out_dir, "logs")
+    log_dir = worker_log_dir or os.path.join(out_dir, "logs")
     os.makedirs(log_dir, exist_ok=True)
 
     # （可选）把日志落盘
-    fh = logging.FileHandler(os.path.join(out_dir, "agent.log"))
+    agent_log_name = (
+        "agent.log"
+        if args.parallel_index is None or not args.parallel_total
+        else f"agent_shard_{args.parallel_index}.log"
+    )
+    fh = logging.FileHandler(os.path.join(out_dir, agent_log_name))
     fh.setLevel(logging.DEBUG)
     fh.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s"))
     logging.getLogger().addHandler(fh)
@@ -586,7 +816,10 @@ def main():
             inject_boot_log = _inject_boot
         return plan_strong_for_question, inject_boot_log
 
-    for idx, qa in tqdm(enumerate(qa_pairs), desc="Running TOT", total=len(qa_pairs)):
+    tqdm_desc = "Running TOT"
+    if args.parallel_index is not None and args.parallel_total:
+        tqdm_desc = f"Running TOT (shard {args.parallel_index}/{args.parallel_total})"
+    for idx, qa in tqdm(enumerate(qa_pairs), desc=tqdm_desc, total=len(qa_pairs)):
         qid = qa.get("qid", f"item_{idx}")
         if qid in done_qids:
             logger.info("Skip existing qid=%s", qid)
@@ -757,6 +990,19 @@ def main():
                 for seg in agent.full_log:
                     fp.write(seg + "\n\n")
 
+        if hasattr(agent, "export_analysis"):
+            try:
+                analysis = agent.export_analysis()
+            except Exception as e:
+                logger.error("Export analysis failed for qid=%s: %s", qid, e)
+            else:
+                analysis_path = os.path.join(log_dir, f"{qid}_analysis.json")
+                try:
+                    with open(analysis_path, "w", encoding="utf-8") as fp:
+                        json.dump(analysis, fp, ensure_ascii=False, indent=2)
+                except Exception as e:
+                    logger.error("Write analysis log failed for qid=%s: %s", qid, e)
+
         if not agent.is_finished():
             stats["halted"] += 1
 
@@ -797,7 +1043,10 @@ def main():
     # 不再在末尾整体覆盖写文件；结果已在循环中逐条落盘
 
     N = len(outputs)
-    print("===== Statistics =====")
+    if args.parallel_index is not None and args.parallel_total:
+        print(f"===== Statistics (shard {args.parallel_index}/{args.parallel_total}) =====")
+    else:
+        print("===== Statistics =====")
     print(f"Samples: {N}   halted: {stats['halted']}")
     avg_gpt4 = sum(o["gpt4_score"] for o in outputs)/N if N else 0.0
     avg_rl   = sum(o["rouge_l"] for o in outputs)/N if N else 0.0
@@ -809,9 +1058,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
