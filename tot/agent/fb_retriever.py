@@ -3,15 +3,59 @@ from __future__ import annotations
 import os
 import re
 from typing import List, Tuple, Dict, Optional
+import math
 
 
 class FreebaseRetriever:
     """轻量实体检索器，按名称/MID 返回 Freebase 实体。"""
 
+    _STOPWORDS = {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "to",
+        "was",
+        "were",
+        "what",
+        "which",
+        "who",
+        "when",
+        "where",
+        "why",
+        "how",
+        "with",
+    }
+    _BASE_SCORES = {
+        "mid": 10.0,
+        "alias": 8.0,
+        "exact": 4.0,
+        "regex": 2.0,
+    }
+    _W_NAME = 2.0
+    _W_TYPE = 1.5
+    _W_REL = 3.0
+    _MAX_CANDIDATES = 30
+
     def __init__(self, gfunc, alias_path: Optional[str] = None):
         self.gfunc = gfunc
         self.alias: Dict[str, List[str]] = {}
         self._meta_cache: Dict[str, Dict[str, str]] = {}
+        self._relation_cache: Dict[str, Dict[str, float]] = {}
         if alias_path and os.path.isfile(alias_path):
             with open(alias_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -93,7 +137,15 @@ class FreebaseRetriever:
         self._meta_cache[mid] = dict(meta)
         return meta
 
-    def search_and_filter(self, keyword: str, k: int = 3, min_score: float = 0.5):
+    def search_and_filter(
+        self,
+        keyword: str,
+        k: int = 3,
+        min_score: float = 0.5,
+        *,
+        question: Optional[str] = None,
+        max_candidates: Optional[int] = None,
+    ):
         kw = (keyword or "").strip()
         output: List[Tuple[float, Dict[str, str]]] = []
         seen = set()
@@ -114,26 +166,114 @@ class FreebaseRetriever:
                 output.append((1.0, meta))
                 if len(output) >= k:
                     return output
+            if output:
+                return output[:k]
+
+        candidates: List[Dict[str, object]] = []
+        limit = max_candidates or self._MAX_CANDIDATES
+
+        def _push(mid_candidate: str, source: str) -> bool:
+            if mid_candidate in seen:
+                return False
+            seen.add(mid_candidate)
+            meta = self._mid_meta(mid_candidate)
+            candidates.append(
+                {
+                    "mid": mid_candidate,
+                    "meta": meta,
+                    "source": source,
+                    "order": len(candidates),
+                }
+            )
+            return len(candidates) >= limit
 
         for mid_candidate in self._query_by_name_exact(kw):
-            if mid_candidate in seen:
-                continue
-            seen.add(mid_candidate)
-            meta = self._mid_meta(mid_candidate)
-            output.append((1.0, meta))
-            if len(output) >= k:
-                return output
-
-        for mid_candidate in self._query_by_name_regex(kw):
-            if mid_candidate in seen:
-                continue
-            seen.add(mid_candidate)
-            meta = self._mid_meta(mid_candidate)
-            output.append((1.0, meta))
-            if len(output) >= k:
+            if _push(mid_candidate, "exact"):
                 break
 
-        return output[:k]
+        if len(candidates) < limit:
+            for mid_candidate in self._query_by_name_regex(kw):
+                if _push(mid_candidate, "regex"):
+                    break
 
+        if not candidates:
+            return output[:k]
+
+        question_tokens = set(self._tokenize(question or ""))
+        scores: List[Tuple[float, Dict[str, object]]] = []
+        for cand in candidates:
+            source = str(cand["source"])  # type: ignore[index]
+            base = self._BASE_SCORES.get(source, 1.0)
+            meta = cand["meta"]  # type: ignore[index]
+            mid_current = str(cand["mid"])  # type: ignore[index]
+
+            name_tokens = set(self._tokenize(meta.get("name", "")))
+            type_tokens: set = set()
+            for t in meta.get("types", []) or []:
+                type_tokens.update(self._tokenize(str(t)))
+            rel_weights = self._relation_weights(mid_current)
+
+            name_overlap = len(question_tokens & name_tokens)
+            type_overlap = len(question_tokens & type_tokens)
+            rel_overlap = sum(rel_weights.get(tok, 0.0) for tok in question_tokens)
+
+            score = (
+                base
+                + self._W_NAME * name_overlap
+                + self._W_TYPE * type_overlap
+                + self._W_REL * rel_overlap
+            )
+            scores.append((score, cand))
+
+        scores.sort(key=lambda pair: (-pair[0], pair[1]["order"]))  # type: ignore[index]
+
+        ranked: List[Tuple[float, Dict[str, str]]] = []
+        for score, cand in scores[:k]:
+            ranked.append((score, cand["meta"]))  # type: ignore[index]
+
+        return ranked
+
+    # ----------------------------- helpers -----------------------------
+
+    def _tokenize(self, text: str) -> List[str]:
+        if not text:
+            return []
+        raw = re.findall(r"[a-z0-9]+", text.lower())
+        out: List[str] = []
+        for tok in raw:
+            if tok in self._STOPWORDS:
+                continue
+            if len(tok) > 4 and tok.endswith("ing"):
+                tok = tok[:-3]
+            elif len(tok) > 3 and tok.endswith("ed"):
+                tok = tok[:-2]
+            elif len(tok) > 3 and tok.endswith("es"):
+                tok = tok[:-2]
+            elif len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+                tok = tok[:-1]
+            if tok:
+                out.append(tok)
+        return out
+
+    def _relation_weights(self, mid: str) -> Dict[str, float]:
+        if mid in self._relation_cache:
+            return self._relation_cache[mid]
+        weights: Dict[str, float] = {}
+        rels: Dict[str, int] = {}
+        try:
+            rels = self.gfunc.list_relations_with_counts(mid) or {}
+        except Exception:
+            rels = {}
+        for rel, count in rels.items():
+            tokens = set(self._tokenize(rel.replace(".", " ").replace("_", " ")))
+            if not tokens:
+                continue
+            weight = math.log1p(count or 0)
+            if weight <= 0.0:
+                weight = 1.0
+            for tok in tokens:
+                weights[tok] = weights.get(tok, 0.0) + weight
+        self._relation_cache[mid] = weights
+        return weights
 
 __all__ = ["FreebaseRetriever"]

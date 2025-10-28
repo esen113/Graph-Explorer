@@ -1121,6 +1121,16 @@ def _evaluate_meta(
     def _fail(reason: str) -> Tuple[bool, str, Optional[str], str]:
         return False, reason, None, kind
 
+    def _normalize_jsonish(val: Any) -> str:
+        if isinstance(val, (dict, list, tuple, set)):
+            try:
+                return json.dumps(val, ensure_ascii=False, sort_keys=True)
+            except Exception:
+                return str(val)
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        return "" if val is None else str(val)
+
     if kind == "retrieve":
         if not members_list:
             return _fail("empty_members")
@@ -1168,6 +1178,10 @@ def _evaluate_meta(
             return _fail("requires_missing")
         if not members_list and kind != "diff":
             return _fail("empty_members")
+        actual_sets = actual.get("sets")
+        if requires and actual_sets:
+            if [str(x) for x in actual_sets] != [str(x) for x in requires]:
+                return _fail("sets_mismatch")
         recomputed = _recompute_set_operation(kind, requires, sets_meta)
         if recomputed is not None and sorted(members_list) != recomputed:
             return _fail("setop_mismatch")
@@ -1221,6 +1235,33 @@ def _evaluate_meta(
                 k_int = None
             if k_int is not None and len(members_list) > k_int:
                 return _fail("topk_overflow")
+        if kind == "filter":
+            exp_attr = spec.get("attr")
+            if exp_attr is not None and str(actual.get("attr", "")) != str(exp_attr):
+                return _fail("attr_mismatch")
+            exp_op = spec.get("op")
+            if exp_op is not None and str(actual.get("op", "")).lower() != str(exp_op).lower():
+                return _fail("op_mismatch")
+            if "value" in spec:
+                if _normalize_jsonish(actual.get("value")) != _normalize_jsonish(spec.get("value")):
+                    return _fail("value_mismatch")
+        if kind == "sort":
+            exp_attr = spec.get("attr")
+            if exp_attr is not None and str(actual.get("attr", "")) != str(exp_attr):
+                return _fail("attr_mismatch")
+            exp_dir = str(spec.get("dir") or "ASC").upper()
+            act_dir = str(actual.get("dir") or "").upper()
+            if act_dir and act_dir != exp_dir:
+                return _fail("dir_mismatch")
+        if kind == "topk":
+            exp_k = spec.get("k")
+            act_k = actual.get("k")
+            if exp_k is not None and act_k is not None:
+                try:
+                    if int(exp_k) != int(act_k):
+                        return _fail("k_mismatch")
+                except (ValueError, TypeError):
+                    return _fail("k_mismatch")
         if not members_list:
             return _fail("empty_members")
 
