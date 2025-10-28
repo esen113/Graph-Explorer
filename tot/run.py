@@ -1002,6 +1002,15 @@ def main():
                         json.dump(analysis, fp, ensure_ascii=False, indent=2)
                 except Exception as e:
                     logger.error("Write analysis log failed for qid=%s: %s", qid, e)
+                text_report_path = os.path.join(log_dir, f"{qid}_analysis.txt")
+                analytics_obj = getattr(agent, "analytics", None)
+                if analytics_obj:
+                    try:
+                        readable_report = analytics_obj.render_text(question=question)
+                        with open(text_report_path, "w", encoding="utf-8") as fp:
+                            fp.write(readable_report)
+                    except Exception as e:
+                        logger.error("Write analysis text failed for qid=%s: %s", qid, e)
 
         if not agent.is_finished():
             stats["halted"] += 1

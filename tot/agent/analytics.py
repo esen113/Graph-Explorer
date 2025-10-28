@@ -200,3 +200,100 @@ class StageAnalytics:
             "action_events": deepcopy(self.action_events),
             "stats": dict(self.stats),
         }
+
+    # ---------- human-readable rendering ----------
+    def _describe_plan_step(self, step: Dict[str, Any], index: int) -> str:
+        kind = str(step.get("kind") or "").upper()
+        uid = step.get("uid")
+        produces = step.get("produces")
+        requires = step.get("requires")
+        parts: List[str] = [f"{index}. {kind}"]
+        if uid is not None:
+            parts.append(f"uid={uid}")
+        if produces is not None:
+            parts.append(f"produces={produces}")
+        if requires:
+            parts.append(f"requires={requires}")
+        if kind == "RETRIEVE" and "retrieve" in step:
+            parts.append(f"retrieve={step['retrieve']}")
+        if kind == "HOP" and "hop" in step:
+            parts.append(f"hop={step['hop']}")
+        if kind in {"NODE_FEATURE", "NODE_FEATURE_SCAN"} and "node_feature" in step:
+            parts.append(f"node_feature={step['node_feature']}")
+        if kind == "NODE_FEATURE_SCAN" and "node_feature_scan" in step:
+            parts.append(f"node_feature_scan={step['node_feature_scan']}")
+        return " | ".join(parts)
+
+    def _indent_block(self, text: str, indent: str = "    ") -> str:
+        return "\n".join(f"{indent}{line}" for line in text.splitlines())
+
+    def render_text(self, *, question: str = "", plan_steps: Optional[List[Dict[str, Any]]] = None) -> str:
+        lines: List[str] = []
+        if question:
+            lines.append(f"Question: {question}")
+            lines.append("")
+
+        if plan_steps is None:
+            det = getattr(self.agent, "detector", None)
+            if det and getattr(det, "enabled", False):
+                plan_steps = list(getattr(det, "steps", []) or [])
+            else:
+                plan_steps = []
+
+        if plan_steps:
+            lines.append("Plan Steps:")
+            for idx, step in enumerate(plan_steps):
+                lines.append(f"  {self._describe_plan_step(step, idx)}")
+            lines.append("")
+
+        lines.append("Action Timeline:")
+        if not self.action_events:
+            lines.append("  (no actions recorded)")
+        else:
+            for evt in self.action_events:
+                idx = evt.get("index")
+                phase = evt.get("phase")
+                name = evt.get("action_name") or "N/A"
+                success = "✓" if evt.get("success") else "✗"
+                error = evt.get("error_code") or "-"
+                lines.append(f"  #{idx} [{phase}] {name} ({success}, error={error})")
+
+                args = evt.get("action_args")
+                if args:
+                    lines.append(f"    Args: {args}")
+
+                raw_action = evt.get("raw_action")
+                if raw_action:
+                    lines.append("    Action JSON:")
+                    lines.append(self._indent_block(raw_action))
+
+                stage_entry = None
+                if evt.get("stage_before") is not None:
+                    stage_entry = self.stage_timeline[evt["stage_before"]]
+                elif evt.get("stage_after") is not None:
+                    stage_entry = self.stage_timeline[evt["stage_after"]]
+
+                if stage_entry:
+                    plan_meta = stage_entry.get("plan_step")
+                    if plan_meta:
+                        plan_desc = self._describe_plan_step(
+                            plan_meta, plan_meta.get("index", -1)
+                        )
+                        lines.append(f"    Plan expectation: {plan_desc}")
+                    hint = stage_entry.get("stage_hint")
+                    if hint:
+                        lines.append("    Stage hint:")
+                        lines.append(self._indent_block(hint))
+
+                observation = evt.get("observation") or ""
+                if observation:
+                    lines.append("    Observation:")
+                    lines.append(self._indent_block(observation))
+
+                if evt.get("reflection_triggered"):
+                    lines.append("    [Reflection triggered]")
+                if evt.get("done"):
+                    lines.append("    [Episode marked done]")
+                lines.append("")
+
+        return "\n".join(lines).rstrip() + "\n"

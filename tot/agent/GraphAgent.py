@@ -1532,6 +1532,7 @@ class GraphAgent:
                 if aline is None:
                     aline = self._call_llm(prompt, phase_name)
 
+                parse_start = time.perf_counter()
                 parsing_failed = False
                 aobj = None
                 if isinstance(aline, dict):
@@ -1541,6 +1542,13 @@ class GraphAgent:
                         aobj = self._parse_action(aline)
                     except Exception:
                         parsing_failed = True
+                parse_elapsed_ms = int((time.perf_counter() - parse_start) * 1000)
+                self._log_checkpoint(
+                    "action_parse",
+                    phase_name,
+                    duration_ms=parse_elapsed_ms,
+                    parsing_failed=parsing_failed,
+                )
 
                 parent_node = (
                     self._current
@@ -1685,7 +1693,15 @@ class GraphAgent:
 
                 # ---- Execute action ----
                 base_state = copy.deepcopy(parent_node.state)
+                exec_start = time.perf_counter()
                 ob, done, an, _, progress, _ = self._exec_single(aobj, base_state)
+                exec_elapsed_ms = int((time.perf_counter() - exec_start) * 1000)
+                self._log_checkpoint(
+                    "graph_exec",
+                    phase_name,
+                    duration_ms=exec_elapsed_ms,
+                    action=(aobj or {}).get("name") if isinstance(aobj, dict) else None,
+                )
                 self._log("observation", ob)
                 self._last_observation = ob
                 self._last_action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
@@ -2017,11 +2033,21 @@ class GraphAgent:
             if (val is None or val == "") and k == "name":
                 val = node_name or self.g_evidence.get(node_id, {}).get("name", "")
             parts.append(f"{k}:{self._q(val)}")
-        # 2) 其它字段：只列“字段名”；并排除 node_type（已在第一行显示）
+        # 2) 其它字段：对 name 相关字段补充实际取值；排除 node_type（已在第一行显示）
         for k in feat_keys:
             if k in allowed or k == "node_type":
                 continue
-            parts.append(k)
+            display = k
+            if "name" in str(k).lower():
+                try:
+                    val = self.gfunc.get_feature(node_id, k)
+                except Exception:
+                    val = None
+                if isinstance(val, (list, tuple)):
+                    val = val[0] if val else None
+                if val:
+                    display = f"{k}:{self._q(val)}"
+            parts.append(display)
         return f"{pad}features=[" + ", ".join(parts) + "]"
 
     def _remember_feature_keys(self, st: dict, node_id: str, feat_keys: List[str]) -> None:
@@ -2135,6 +2161,12 @@ class GraphAgent:
     def _log(self, phase: str, content: str):
         """Append a formatted line to debug log."""
         self.debug_log.append(f"{phase.capitalize()}: {content}")
+
+    def _log_checkpoint(self, label: str, phase: str, **extra: object) -> None:
+        payload = {"checkpoint": label, "phase": phase}
+        for key, value in extra.items():
+            payload[key] = value
+        logger.debug("AGENT/CHECKPOINT", extra=payload)
 
     def _stage_of(self, node):
         """找到包含 *node* 的 StageInfo。若未找到则抛 RuntimeError。"""
@@ -3497,7 +3529,15 @@ class GraphAgent:
 
             # 4) 执行新 Action
             new_st = copy.deepcopy(node.state)
+            exec_start = time.perf_counter()
             ob2, dn2, an2, _, progress, _ = self._exec_single(new_a, new_st)
+            exec_elapsed_ms = int((time.perf_counter() - exec_start) * 1000)
+            self._log_checkpoint(
+                "graph_exec",
+                "reflection_action",
+                duration_ms=exec_elapsed_ms,
+                action=new_a.get("name") if isinstance(new_a, dict) else None,
+            )
 
             # 5) 记录到 scratchpad（尽量与主链三行格式保持一致）
             stage = self.stage_mgr.stack[-1]

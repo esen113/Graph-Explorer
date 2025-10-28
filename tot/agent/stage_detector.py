@@ -266,6 +266,66 @@ def _make_stage_key(step: Dict[str, Any]) -> Optional[Tuple]:
 STAGE_DEDUP_ON = os.getenv("TOT_STAGE_DEDUP", "1") != "0"
 
 
+def _build_rel_canonical_map() -> Dict[Tuple[str, bool], Tuple[str, bool]]:
+    """
+    Load reverse_properties.tsv and build a canonical mapping so that
+    semantically equivalent (relation, reverse_flag) pairs share the same
+    representative. This lets the stage detector accept forward/reverse variants.
+    """
+    ontology_dir = os.path.join(os.path.dirname(__file__), "..", "ontology")
+    path = os.path.join(ontology_dir, "reverse_properties.tsv")
+    if not os.path.isfile(path):
+        return {}
+
+    adjacency: Dict[Tuple[str, bool], Set[Tuple[str, bool]]] = defaultdict(set)
+
+    def _connect(a: Tuple[str, bool], b: Tuple[str, bool]) -> None:
+        adjacency[a].add(b)
+        adjacency[b].add(a)
+
+    with open(path, "r", encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            rel_a = parts[0].strip()
+            rel_b = parts[1].strip()
+            if not rel_a or not rel_b:
+                continue
+            # forward A equals reverse B
+            _connect((rel_a, False), (rel_b, True))
+            # forward B equals reverse A
+            _connect((rel_b, False), (rel_a, True))
+
+    visited: Set[Tuple[str, bool]] = set()
+    canonical: Dict[Tuple[str, bool], Tuple[str, bool]] = {}
+
+    for node in adjacency:
+        if node in visited:
+            continue
+        stack = [node]
+        component: Set[Tuple[str, bool]] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            component.add(cur)
+            for nxt in adjacency.get(cur, ()):
+                if nxt not in visited:
+                    stack.append(nxt)
+        if component:
+            rep_candidates = sorted(component)
+            rep = next((c for c in rep_candidates if not c[1]), rep_candidates[0])
+            for item in component:
+                canonical[item] = rep
+
+    return canonical
+
+
 class StageDetectorSteps:
     """
     基于『线性 step』的阶段检测器。
@@ -285,6 +345,17 @@ class StageDetectorSteps:
         self.enabled = self.step_count > 0
         self._log = log_fn if callable(log_fn) else (lambda *_: None)
         self.agent = None  # 与旧版保持接口一致（StageManager/GraphAgent可注入）
+
+        # Canonicalize hop relations so plan prefers forward directions when possible.
+        for st in self.steps:
+            if st.get("kind") == "hop" and "hop" in st:
+                hop_spec = st["hop"] or {}
+                rel = hop_spec.get("rel")
+                rev = hop_spec.get("reverse", False)
+                canon_rel, canon_rev = self._canonical_rel(rel, rev)
+                hop_spec["rel"] = canon_rel
+                hop_spec["reverse"] = canon_rev
+                st["hop"] = hop_spec
 
         # ---- build stage buckets ----
         self._uid2key: Dict[Any, Tuple] = {}
@@ -315,6 +386,20 @@ class StageDetectorSteps:
         self._done_uids: Set[Any] = set()
         self._done_keys: Set[Tuple] = set()
         self.reset_runtime()
+
+    # relation canonicalization cache
+    _REL_CANONICAL_MAP: Optional[Dict[Tuple[str, bool], Tuple[str, bool]]] = None
+
+    @classmethod
+    def _canonical_rel(cls, rel: Any, reverse: Any) -> Tuple[str, bool]:
+        rel_str = str(rel or "")
+        reverse_flag = bool(reverse)
+        if not rel_str:
+            return rel_str, reverse_flag
+        if cls._REL_CANONICAL_MAP is None:
+            cls._REL_CANONICAL_MAP = _build_rel_canonical_map()
+        key = (rel_str, reverse_flag)
+        return cls._REL_CANONICAL_MAP.get(key, key)
 
     # --- helper: choose a readable keyword for retrieve-step ---
     def _display_kw(self, step: Dict[str, Any]) -> str:
@@ -1045,10 +1130,14 @@ def _evaluate_meta(
 
     elif kind == "hop":
         hop_spec = step.get("hop") or {}
-        if str(actual.get("rel", "")) != str(hop_spec.get("rel", "")):
+        spec_rel, spec_rev = StageDetectorSteps._canonical_rel(
+            hop_spec.get("rel"), hop_spec.get("reverse", False)
+        )
+        actual_rel, actual_rev = StageDetectorSteps._canonical_rel(
+            actual.get("rel"), actual.get("reverse", False)
+        )
+        if (actual_rel, actual_rev) != (spec_rel, spec_rev):
             return _fail("rel_mismatch")
-        if bool(actual.get("reverse", False)) != bool(hop_spec.get("reverse", False)):
-            return _fail("reverse_mismatch")
         if not members_list:
             return _fail("empty_members")
         src_ids = actual.get("src_ids") or []
