@@ -238,6 +238,10 @@ class FreebaseRetriever:
     def _tokenize(self, text: str) -> List[str]:
         if not text:
             return []
+        if isinstance(text, (list, tuple, set)):
+            text = " ".join(str(part) for part in text)
+        else:
+            text = str(text)
         raw = re.findall(r"[a-z0-9]+", text.lower())
         out: List[str] = []
         for tok in raw:

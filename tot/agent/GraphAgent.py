@@ -2201,7 +2201,10 @@ class GraphAgent:
             try:
                 counts = self.gfunc.list_relations_with_counts(n.id) or {}
                 items = sorted(counts.items(), key=lambda kv: (kv[1] == 0, kv[0]))
-                rel_show = ", ".join(f"{r}({c})" for r, c in items)
+                names = {r for r, _ in items}
+                missing = [rel for rel in sorted(n.relations) if rel not in names]
+                rel_parts = [f"{r}({c})" for r, c in items] + missing
+                rel_show = ", ".join(rel_parts)
             except AttributeError:
                 rel_show = ", ".join(sorted(n.relations))
             node_name = (
