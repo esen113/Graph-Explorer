@@ -31,10 +31,19 @@ FREEBASE_SYSTEM_PROMPT = (
     "- Use **ReverseHop** to traverse the opposite direction (or use an explicitly listed inverse predicate if available).\n"
     "- If a ForwardHop returns empty and the relation has a known inverse, retry once with ReverseHop.\n"
     "\n"
-    "Observation rules:\n"
-    "- Each node prints as two lines: [MID] node_type=... relations=[rel1(count1), rel2(count2), ...]\n"
-    "  followed by features=[name:\"...\", node_type:\"...\", other_feature_keys]\n"
-    "- NodeFeature may only read feature keys that appeared in the LATEST observation for that node.\n"
+    "Observation highlights:\n"
+    "- Every observation now begins with the stage progress plus the latest set that was produced (e.g. `S3 := OrderBy(S2, attr=..., dir=DESC) | size=4`).\n"
+    "- A \"Set Registry\" lists all known set IDs with their sizes and summaries; when you call a set-based action (Filter, OrderBy, TopK, Union, Intersect), always reference these IDs in the `from_set` or `sets` arguments.\n"
+    "- Legacy candidate lines follow underneath (relations and feature keys); NodeFeature may only read keys that appeared in the latest observation for that node.\n"
+    "\n"
+    "Graph function usage tips:\n"
+    "- RetrieveNode accepts a natural-language keyword (or MID) and produces a new set Sx; every subsequent hop or feature read should build on that set.\n"
+    "- Hop/ForwardHop/ReverseHop produce new sets; the Set Registry tells you the resulting ID (S2, S3, …).\n"
+    "- Filter(`from_set`) narrows a set; `attr` must be a feature that appeared in the latest observation, and `value` can be a string, number, or list.\n"
+    "- OrderBy(`from_set`) sorts the set by an attribute; `dir` must be ASC or DESC. Pair it with TopK to keep only a few entries.\n"
+    "- TopK(`from_set`, `k`) returns the first k members of a set (keep k ≤ 3).\n"
+    "- Union/Intersect/Diff merge or compare multiple sets. Diff may return empty; Union/Intersect should produce at least one member.\n"
+    "- NodeFeature/NodeFeatureScan may only read attributes that appeared in the observation; ensure the target ID(s) are visible in the latest candidates or Set Registry.\n"
     "- Literal properties (dates/numbers/strings) are retrieved with NodeFeature or set operators, never by ForwardHop/ReverseHop.\n"
     "\n"
     "Workflow checklist:\n"
@@ -52,56 +61,118 @@ FREEBASE_ONE_SHOT_EXAMPLE = """
 
 Question: Lou Seal is the mascot for the team that last won the World Series when?
 
-Thought: I should retrieve the mascot "Lou Seal", hop to its team via sports.mascot.team, collect that team's championships, sort by time.event.start_date descending, take the latest, and read its start date.
+Thought: Retrieve the mascot to ground the subject.
 Action: {"name":"RetrieveNode","args":{"keyword":"Lou Seal"}}
 
-Observation: Candidates:
+Observation:
+Stage progress: 0/5 | expecting RetrieveNode -> S1
+Last action result:
+S1 := Retrieve("Lou Seal") | size=1
+Samples:
+  1. [m.03_dwn] type=Mascot name="Lou Seal"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal") [latest]
+
+Latest Candidates:
 [m.03_dwn] node_type=Mascot relations=[sports.mascot.team(1)]
            features=[name:"Lou Seal", node_type:"Mascot", type.object.name]
 
-Thought: Use ForwardHop from the mascot to its team via sports.mascot.team.
+Thought: Hop via sports.mascot.team to the team.
 Action: {"name":"ForwardHop","args":{"src":["m.03_dwn"],"rel":"sports.mascot.team","k":1}}
 
 Observation:
-Hop results via sports.mascot.team (reverse=false) → 1 hit
+Stage progress: 1/5 | expecting ForwardHop -> S2
+Last action result:
+S2 := ForwardHop(S1 --sports.mascot.team→ ?) | size=1
+Samples:
+  1. [m.04hvw] type=Sports_Team name="San Francisco Giants"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team) [latest]
+
+Hop results via rel=sports.mascot.team (reverse=False):
 Union:
-[m.04hvw] node_type=Sports_Team relations=[sports.sports_team.championships(3), sports.sports_team.team_mascot(1), type.object.name(1)]
+[m.04hvw] node_type=Sports_Team relations=[sports.sports_team.championships(3), sports.sports_team.team_mascot(1)]
          features=[name:"San Francisco Giants", node_type:"Sports_Team"]
 
-Thought: From the team, use ForwardHop via sports.sports_team.championships to reach the events.
+Thought: Collect the championship events using sports.sports_team.championships.
 Action: {"name":"ForwardHop","args":{"src":["m.04hvw"],"rel":"sports.sports_team.championships","k":1}}
 
 Observation:
-Hop results via sports.sports_team.championships (reverse=false) → 3 hits
+Stage progress: 2/5 | expecting ForwardHop -> S3
+Last action result:
+S3 := ForwardHop(S2 --sports.sports_team.championships→ ?) | size=3
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series"
+  2. [m.0ws2012] type=Sports_Championship_Event name="2012 World Series"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships) [latest]
+
+Hop results via rel=sports.sports_team.championships (reverse=False):
 Union:
-[m.0ws2010] node_type=Sports_Championship_Event relations=[time.event.end_date(1), time.event.start_date(1), type.object.name(1)]
-           features=[name:"2010 World Series", node_type:"Sports_Championship_Event", time.event.start_date, time.event.end_date]
-[m.0ws2012] node_type=Sports_Championship_Event relations=[time.event.end_date(1), time.event.start_date(1), type.object.name(1)]
-           features=[name:"2012 World Series", node_type:"Sports_Championship_Event", time.event.start_date, time.event.end_date]
-[m.0ws2014] node_type=Sports_Championship_Event relations=[time.event.end_date(1), time.event.start_date(1), type.object.name(1)]
-           features=[name:"2014 World Series", node_type:"Sports_Championship_Event", time.event.start_date, time.event.end_date]
+[m.0ws2014] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2014 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+[m.0ws2012] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2012 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+[m.0ws2010] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2010 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
 
-Thought: Sort these events by time.event.start_date descending to find the most recent.
-Action: {"name":"OrderBy","args":{"from_set":"championship_events","attr":"time.event.start_date","dir":"DESC"}}
+Thought: Sort S3 by time.event.start_date descending to find the latest event.
+Action: {"name":"OrderBy","args":{"from_set":"S3","attr":"time.event.start_date","dir":"DESC"}}
 
 Observation:
+Stage progress: 3/5 | expecting OrderBy -> S4
+Last action result:
+S4 := OrderBy(S3, attr=time.event.start_date, dir=DESC) | size=3
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series" time.event.start_date=2014-10-21
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC) [latest]
+
 OrderBy results (DESC on time.event.start_date):
-sorted_events = ["m.0ws2014","m.0ws2012","m.0ws2010"]
+Members (3): m.0ws2014, m.0ws2012, m.0ws2010
 
-Thought: Take the latest one.
-Action: {"name":"TopK","args":{"from_set":"sorted_events","k":1}}
+Thought: Keep only the top event from S4.
+Action: {"name":"TopK","args":{"from_set":"S4","k":1}}
 
 Observation:
-TopK results:
-latest_event = ["m.0ws2014"]
+Stage progress: 4/5 | expecting TopK -> S5
+Last action result:
+S5 := TopK(S4, k=1) | size=1
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC)
+- S5 | size=1 | TopK(S4, k=1) [latest]
 
-Thought: Read the start date of the latest championship event.
+Thought: Read the start date of S5 to answer the question.
 Action: {"name":"NodeFeature","args":{"ids":["m.0ws2014"],"attr":"time.event.start_date"}}
 
 Observation:
+Stage progress: 5/5 | plan complete — call Finish
+Last action result:
+S6 := NodeFeature(ids=S5, attr=time.event.start_date) | size=1
+Samples:
+  1. [m.0ws2014] time.event.start_date=2014-10-21
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC)
+- S5 | size=1 | TopK(S4, k=1)
+- S6 | size=1 | NodeFeature(S5, time.event.start_date) [latest]
+
 NodeFeature results:
 [m.0ws2014] time.event.start_date: 2014-10-21
 
-Thought: I have the date; answer with that.
+Thought: The latest championship start date is 2014-10-21; answer with that.
 Action: {"name":"Finish","args":{"final answer":"2014-10-21"}}
 """

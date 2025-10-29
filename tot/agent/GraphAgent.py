@@ -2,7 +2,7 @@
 
 import os, re, json, copy, logging, random, datetime, uuid, string, time
 import importlib.util
-from typing import List, Dict, Any, Set, Optional
+from typing import List, Dict, Any, Set, Optional, Tuple, Iterable
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
 from tot.agent.stage_detector import StageDetectorSteps, attest_meta
@@ -419,6 +419,9 @@ class GraphAgent:
             "retr_phase": "INIT",  # INIT | POSTHOP | DONE
             "retr_after_hop": False,
             "last_valid_obs": "",
+            "last_set_id": None,
+            "__last_meta_status__": {},
+            "_set_update_counter": 0,
             # ☆ 全局检索关键字集合：沿 SearchNode 状态复制，永不丢失
             "used_keywords_global": set(),
             # ★ 新增：供 StageDetectorSteps 使用
@@ -609,6 +612,7 @@ class GraphAgent:
     ) -> bool:
         if not step or not produces:
             return False
+        st["__last_meta_status__"] = {}
         sets_meta = st.setdefault("sets_meta", {})
         existing = sets_meta.get(produces)
         uid = step.get("uid")
@@ -672,6 +676,54 @@ class GraphAgent:
             candidate["value"] = candidate_eval.get("value")
         if proof:
             candidate["proof"] = proof
+
+        members_list = candidate.get("members") or []
+        if isinstance(members_list, tuple):
+            members_list = list(members_list)
+        candidate["members"] = members_list
+        candidate["size"] = len(members_list)
+
+        actual_dict = candidate.setdefault("actual", {})
+        summary = patch.get("summary") or actual_dict.get("summary") or candidate.get("summary")
+        kind_for_summary = actual_dict.get("kind") or step.get("kind") or ""
+        if not summary:
+            summary, _ = self._summarize_set_action(kind_for_summary, actual_dict)
+        if summary:
+            candidate["summary"] = summary
+            actual_dict["summary"] = summary
+
+        attr_hint = (
+            patch.get("attr_hint")
+            or candidate.get("attr")
+            or actual_dict.get("attr_hint")
+            or actual_dict.get("attr")
+        )
+        if attr_hint:
+            candidate["attr_hint"] = attr_hint
+            actual_dict["attr_hint"] = attr_hint
+
+        samples = patch.get("samples")
+        if not samples and members_list:
+            samples = self._sample_member_lines(members_list, attr_hint=attr_hint)
+        if samples:
+            candidate["samples"] = list(samples)
+
+        preview = patch.get("preview")
+        if not preview and samples:
+            preview = "; ".join(samples[:2])
+        if preview:
+            candidate["preview"] = preview
+
+        counter = st.get("_set_update_counter", 0) + 1
+        st["_set_update_counter"] = counter
+        candidate["updated_at"] = counter
+
+        st["last_set_id"] = produces
+        st["__last_meta_status__"] = {
+            "set": produces,
+            "ok": bool(ok),
+            "reason": reason or "",
+        }
 
         sets_meta[produces] = candidate
         return ok or not enforce
@@ -901,6 +953,18 @@ class GraphAgent:
                 actual["value"] = value
                 meta_patch["value"] = value
 
+        summary, attr_hint = self._summarize_set_action(fn, args_local, fallback=fn)
+        if summary:
+            meta_patch["summary"] = summary
+            actual["summary"] = summary
+        if attr_hint:
+            meta_patch["attr_hint"] = attr_hint
+            actual["attr_hint"] = attr_hint
+        samples = self._sample_member_lines(members, attr_hint=attr_hint) if members else []
+        if samples:
+            meta_patch["samples"] = samples
+            meta_patch["preview"] = "; ".join(samples[:2])
+
         if members and "members" not in actual:
             actual["members"] = members
         if value_present and "value" not in actual:
@@ -927,11 +991,10 @@ class GraphAgent:
         if members_list and len(members_list) > 8:
             preview_members += " …"
         obs_lines = [f"{fn} results:"]
-        if members_list:
-            obs_lines.append(f"Members ({len(members_list)}): {preview_members or '∅'}")
+        obs_lines.append(f"Members ({len(members_list)}): {preview_members or '∅'}")
         if value_present:
             obs_lines.append(f"Value: {value}")
-        obs_text = "\n".join(obs_lines)
+        obs_text = self._compose_observation(st, fallback_lines=obs_lines)
 
         st.pop("last_err_code", None)
         st["last_valid_obs"] = obs_text
@@ -2138,7 +2201,10 @@ class GraphAgent:
             try:
                 counts = self.gfunc.list_relations_with_counts(n.id) or {}
                 items = sorted(counts.items(), key=lambda kv: (kv[1] == 0, kv[0]))
-                rel_show = ", ".join(f"{r}({c})" for r, c in items)
+                names = {r for r, _ in items}
+                missing = [rel for rel in sorted(n.relations) if rel not in names]
+                rel_parts = [f"{r}({c})" for r, c in items] + missing
+                rel_show = ", ".join(rel_parts)
             except AttributeError:
                 rel_show = ", ".join(sorted(n.relations))
             node_name = (
@@ -2158,6 +2224,213 @@ class GraphAgent:
             lines.append(self._format_features_line(n.id, node_name, node_type, feat_keys, pad))
 
         return "\n".join(lines)
+
+    def _shorten_value(self, val: Any, limit: int = 60) -> str:
+        if isinstance(val, (dict, list, tuple, set)):
+            try:
+                s = json.dumps(val, ensure_ascii=False, sort_keys=True)
+            except Exception:
+                s = str(val)
+        else:
+            s = "" if val is None else str(val)
+        s = s.strip()
+        if len(s) <= limit:
+            return s
+        return s[: limit - 1] + "…"
+
+    def _summarize_set_action(
+        self,
+        fn: str,
+        args: Dict[str, Any],
+        *,
+        fallback: Optional[str] = None,
+    ) -> Tuple[str, Optional[str]]:
+        raw_name = fn or ""
+        name = raw_name.lower()
+        norm = name.replace("_", "")
+        if norm == "filter":
+            from_set = args.get("from_set")
+            attr = args.get("attr")
+            op = args.get("op")
+            value = self._shorten_value(args.get("value"))
+            summary = f"Filter({from_set}, attr={attr}, op={op}, value={value})"
+            return summary, attr
+        if norm in {"orderby", "sort"}:
+            from_set = args.get("from_set")
+            attr = args.get("attr")
+            direction = (args.get("dir") or "ASC").upper()
+            summary = f"OrderBy({from_set}, attr={attr}, dir={direction})"
+            return summary, attr
+        if norm == "topk":
+            from_set = args.get("from_set")
+            k_val = args.get("k")
+            summary = f"TopK({from_set}, k={k_val})"
+            return summary, None
+        if norm in {"union", "intersect", "diff"}:
+            sets = args.get("sets") or args.get("requires") or []
+            sets_str = ", ".join(str(s) for s in sets)
+            op_name = norm.capitalize()
+            summary = f"{op_name}({sets_str})"
+            return summary, None
+        if norm in {"nodefeature", "nodefeaturescan"}:
+            ids = args.get("ids") or args.get("from_set")
+            attr = args.get("attr")
+            label = "NodeFeatureScan" if norm == "nodefeaturescan" else "NodeFeature"
+            summary = f"{label}(ids={ids}, attr={attr})"
+            return summary, attr
+        return fallback or raw_name, None
+
+    def _sample_member_lines(
+        self,
+        members: Iterable[Any],
+        *,
+        attr_hint: Optional[str] = None,
+        limit: int = 3,
+    ) -> List[str]:
+        samples: List[str] = []
+        if not members:
+            return samples
+        gfunc = getattr(self, "gfunc", None)
+        for item in list(members)[:limit]:
+            if isinstance(item, dict):
+                samples.append(self._format_preview_member(item))
+                continue
+            nid = str(item)
+            name = ""
+            node_type = ""
+            attr_val = None
+            if gfunc is not None:
+                info = gfunc.graph_index.get(nid, {}) if hasattr(gfunc, "graph_index") else {}
+                feats = info.get("features", {}) if isinstance(info, dict) else {}
+                raw_name = feats.get("name") or gfunc.get_feature(nid, "name") if hasattr(gfunc, "get_feature") else None
+                if isinstance(raw_name, (list, tuple)):
+                    raw_name = raw_name[0] if raw_name else ""
+                name = str(raw_name or "")
+                node_type = self._safe_node_type(nid)
+                if attr_hint:
+                    try:
+                        attr_val = gfunc.get_feature(nid, attr_hint)
+                    except Exception:
+                        attr_val = feats.get(attr_hint)
+                    if isinstance(attr_val, (list, tuple)):
+                        attr_val = attr_val[0] if attr_val else None
+            parts = [f"[{nid}]"]
+            if node_type:
+                parts.append(f"type={node_type}")
+            if name:
+                parts.append(f'name="{name}"')
+            if attr_hint and attr_val not in (None, ""):
+                parts.append(f"{attr_hint}={attr_val}")
+            samples.append(" ".join(parts))
+        return samples
+
+    def _next_stage_target(self) -> Optional[str]:
+        det = getattr(self, "detector", None)
+        if not det or not getattr(det, "enabled", False):
+            return None
+        try:
+            nxt = det.current_step()
+        except Exception:
+            nxt = None
+        if nxt:
+            return nxt.get("produces")
+        return None
+
+    def _stage_progress_line(self, st: dict) -> str:
+        det = getattr(self, "detector", None)
+        if not det or not getattr(det, "enabled", False):
+            return ""
+        total = getattr(det, "step_count", 0)
+        idx = getattr(det, "idx", -1)
+        done = max(idx + 1, 0)
+        if total <= 0:
+            return ""
+        done = min(done, total)
+        try:
+            nxt = det.current_step()
+        except Exception:
+            nxt = None
+        if nxt:
+            kind = str(nxt.get("kind") or "").replace("_", " ").title()
+            produces = nxt.get("produces") or "?"
+            uid = nxt.get("uid")
+            suffix = f"{kind} -> {produces}"
+            if uid is not None:
+                suffix += f" (uid={uid})"
+            return f"Stage progress: {done}/{total} | expecting {suffix}"
+        return f"Stage progress: {total}/{total} | plan complete — call Finish"
+
+    def _render_set_registry(self, st: dict, highlight: Optional[str] = None) -> List[str]:
+        sets_meta = st.get("sets_meta") or {}
+        if not sets_meta:
+            return []
+        target = self._next_stage_target()
+        lines = ["Set Registry:"]
+        for set_id, meta in sets_meta.items():
+            if not isinstance(meta, dict):
+                continue
+            size = meta.get("size")
+            summary = meta.get("summary") or meta.get("op") or ""
+            tags: List[str] = []
+            if highlight and set_id == highlight:
+                tags.append("latest")
+            if target and set_id == target:
+                tags.append("stage-target")
+            tag_str = f" [{' '.join(tags)}]" if tags else ""
+            size_text = f"size={size}" if size is not None else "size=?"
+            preview = meta.get("preview")
+            lines.append(f"- {set_id} | {size_text} | {summary}{tag_str}")
+            if preview:
+                lines.append(f"  {preview}")
+        return lines
+
+    def _compose_observation(
+        self,
+        st: dict,
+        *,
+        fallback_lines: Optional[List[str]] = None,
+    ) -> str:
+        lines: List[str] = []
+        stage_line = self._stage_progress_line(st)
+        if stage_line:
+            lines.append(stage_line)
+        sets_meta = st.get("sets_meta") or {}
+        last_set_id = st.get("last_set_id")
+        if last_set_id and last_set_id in sets_meta:
+            meta = sets_meta.get(last_set_id) or {}
+            summary = meta.get("summary") or meta.get("actual", {}).get("summary") or meta.get("op") or ""
+            size = meta.get("size")
+            size_text = f"size={size}" if size is not None else "size=?"
+            lines.append("")
+            lines.append("Last action result:")
+            lines.append(f"{last_set_id} := {summary} | {size_text}")
+            samples = meta.get("samples") or []
+            if samples:
+                lines.append("Samples:")
+                for idx, sample in enumerate(samples[:3], 1):
+                    lines.append(f"  {idx}. {sample}")
+            meta_status = st.get("__last_meta_status__") or {}
+            if meta_status.get("set") == last_set_id:
+                if meta_status.get("ok") is False:
+                    reason = meta_status.get("reason") or "mismatch"
+                    lines.append(f"Plan alignment: FAILED ({reason})")
+                elif meta_status.get("ok"):
+                    lines.append("Plan alignment: OK")
+        if sets_meta:
+            registry_lines = self._render_set_registry(st, highlight=last_set_id)
+            if registry_lines:
+                lines.append("")
+                lines.extend(registry_lines)
+        if fallback_lines:
+            if lines:
+                lines.append("")
+            lines.extend(fallback_lines)
+        text = "\n".join(lines).strip()
+        return text or "\n".join(fallback_lines or [])
+
+    def _wrap_observation(self, st: dict, raw_text: str) -> str:
+        lines = raw_text.splitlines() if raw_text else []
+        return self._compose_observation(st, fallback_lines=lines)
     def _log(self, phase: str, content: str):
         """Append a formatted line to debug log."""
         self.debug_log.append(f"{phase.capitalize()}: {content}")
@@ -2828,6 +3101,8 @@ class GraphAgent:
             obs_text = "PLAN COMPLETE — only `Finish` is allowed now. Output exactly ONE Finish JSON."
             self._log("action", "blocked non-Finish action after plan completion")
             return (obs_text, False, None, 0, False, [])
+        st["last_set_id"] = None
+        st["__last_meta_status__"] = {}
         # ------- 执行前，给步号 --------
         if not hasattr(self, "_step_no"):
             self._step_no = 0
@@ -2935,7 +3210,15 @@ class GraphAgent:
             st["used_keywords_global"].add(kw)
             self.used_keywords_global.add(kw)
 
-            pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
+            try:
+                pairs = self.retriever.search_and_filter(
+                    kw,
+                    k=3,
+                    min_score=0.50,
+                    question=getattr(self, "question", ""),
+                )[:4]
+            except TypeError:
+                pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
             if not pairs:
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
@@ -2978,7 +3261,8 @@ class GraphAgent:
                 nodes.append(node_obj)
             st["last_relations"] = sorted(relu)
             st["last_features"] = sorted(featu)
-            obs_text = self._format_candidates(nodes)
+            raw_obs = self._format_candidates(nodes)
+            obs_text = self._wrap_observation(st, raw_obs)
             st["last_features_map"] = {}
             st["last_features_raw_map"] = {}
             for n in nodes:
@@ -3176,12 +3460,13 @@ class GraphAgent:
                 union_lines.append(self._format_features_line(uid, uname, utype, feat_keys, pad))
                 self._remember_feature_keys(st, uid, feat_keys)
 
-            obs_text = (
+            raw_obs = (
                 f"Hop results via rel={rel} (reverse={rev}):\n"
                 + "\n".join(detail_lines)
                 + "\nUnion:\n"
                 + "\n".join(union_lines)
             )
+            obs_text = self._wrap_observation(st, raw_obs)
             st.pop("last_err_code", None)
             if st.get("last_err_code") is None:
                 st["last_valid_obs"] = obs_text
@@ -3271,7 +3556,8 @@ class GraphAgent:
                     False,
                     [],
                 )
-            obs_text = "NodeFeature results:\n" + "\n".join(lines)
+            raw_obs = "NodeFeature results:\n" + "\n".join(lines)
+            obs_text = self._wrap_observation(st, raw_obs)
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
