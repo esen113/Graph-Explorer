@@ -1,0 +1,1046 @@
+Question: What is the predominant religion where the leader is Ovadia Yosef?
+Step index: 7
+Step uid: s7
+Step kind: hop
+
+Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from m.0468s5y, m.04403k0 … via relation location.religion_percentage.religion.
+Action: {"name": "Hop", "args": {"src": ["m.0468s5y", "m.04403k0", "m.04406tf", "m.0440695", "m.04405dv", "m.04404p3", "m.04404qm", "m.0440517", "m.05cy75w", "m.010qt61r", "m.05crbkx", "m.059047m", "m.04g5rd_", "m.03q1lvh", "m.044048g", "m.0440571", "m.0440709", "m.04405w2", "m.04405v9", "m.04406c_", "m.04403vw", "m.04405q7", "m.04406j6", "m.0440497", "m.04405l9", "m.044045n", "m.04404z3", "m.044069t", "m.044070g", "m.044060q", "m.0440563", "m.047hrsh", "m.04lp_rz", "m.04nw57l", "m.04nw2s9", "m.04nw590", "m.0pkygs6", "m.09k2zj2", "m.012g9h_z", "m.0w3n7rw", "m.05bp67g", "m.04k6wt9"], "rel": "location.religion_percentage.religion", "k": 1, "reverse": false}}
+
+State before:
+Question: What is the predominant religion where the leader is Ovadia Yosef?
+
+GraphAgent (Freebase)
+You answer questions by issuing structured graph actions against the Freebase knowledge graph.
+
+You will answer a question by issuing ONE action at a time.
+
+Output format for EVERY action:
+Exactly ONE JSON object on a single line:
+{"name":"<ActionName>","args":{...}}
+
+Available actions (use these exact JSON shapes):
+{"name":"RetrieveNode","args":{"keyword":"<text>"}}
+{"name":"ForwardHop","args":{"src":["<mid>"],"rel":"domain.type.property","k":1}}
+{"name":"ReverseHop","args":{"src":["<mid>"],"rel":"domain.type.property","k":1}}
+{"name":"NodeFeature","args":{"ids":["<mid>"],"attr":"domain.type.property"}}
+{"name":"Filter","args":{"from_set":"<set>","attr":"<attr>","op":"==","value":"<value>"}}
+{"name":"OrderBy","args":{"from_set":"<set>","attr":"<attr>","dir":"ASC|DESC"}}
+{"name":"TopK","args":{"from_set":"<set>","k":1}}
+{"name":"Union","args":{"sets":["<set-a>","<set-b>"]}}
+{"name":"Intersect","args":{"sets":["<set-a>","<set-b>"]}}
+{"name":"Finish","args":{"final answer":"<text>"}}
+
+Direction tips for inverse relations:
+- Use **ForwardHop** to follow a relation exactly as it appears in the observation.
+- Use **ReverseHop** to traverse the opposite direction (or use an explicitly listed inverse predicate if available).
+- If a ForwardHop returns empty and the relation has a known inverse, retry once with ReverseHop.
+
+Observation highlights:
+- Every observation now begins with the stage progress plus the latest set that was produced (e.g. `S3 := OrderBy(S2, attr=..., dir=DESC) | size=4`).
+- A "Set Registry" lists all known set IDs with their sizes and summaries; when you call a set-based action (Filter, OrderBy, TopK, Union, Intersect), always reference these IDs in the `from_set` or `sets` arguments.
+- Legacy candidate lines follow underneath (relations and feature keys); NodeFeature may only read keys that appeared in the latest observation for that node.
+
+Graph function usage tips:
+- RetrieveNode accepts a natural-language keyword (or MID) and produces a new set Sx; every subsequent hop or feature read should build on that set.
+- Hop/ForwardHop/ReverseHop produce new sets; the Set Registry tells you the resulting ID (S2, S3, …).
+- Filter(`from_set`) narrows a set; `attr` must be a feature that appeared in the latest observation, and `value` can be a string, number, or list.
+- OrderBy(`from_set`) sorts the set by an attribute; `dir` must be ASC or DESC. Pair it with TopK to keep only a few entries.
+- TopK(`from_set`, `k`) returns the first k members of a set (keep k ≤ 3).
+- Union/Intersect/Diff merge or compare multiple sets. Diff may return empty; Union/Intersect should produce at least one member.
+- NodeFeature/NodeFeatureScan may only read attributes that appeared in the observation; ensure the target ID(s) are visible in the latest candidates or Set Registry.
+- Literal properties (dates/numbers/strings) are retrieved with NodeFeature or set operators, never by ForwardHop/ReverseHop.
+
+Workflow checklist:
+- Always begin with RetrieveNode to ground the subject of the question.
+- Inspect node_type and relation counts to decide the next predicate.
+- Keep every ForwardHop/ReverseHop k=1 and only reference IDs from the latest observation.
+- After RetrieveNode, the very next action must be ForwardHop (or ReverseHop) or NodeFeature.
+- Use Filter/OrderBy/TopK on sets when ranking or narrowing candidates.
+- As soon as the answer is known, call Finish with a concise statement.
+- Thoughts stay plain text; Actions are single-line JSON per the format above.
+
+
+
+You will answer a question by reasoning **step‑by‑step**.
+At each step, follow the **Phase‑Contract** appended at the end of the prompt:
+• **THOUGHT** → output exactly one line: `Thought: ...` (plain text, no braces). Do not output any JSON or Action here.
+• **ACTION** → output exactly **one** JSON object on a single line.
+• **REFLECTION THOUGHT** → output exactly one lines: `REFLECTION Thought: ...` (plain text, no braces). Do not output any JSON or Action here..
+• **REFLECTION ACTION**  → output exactly one lines: one** corrected Action JSON.
+
+Currently you can use **Five** graph actions
+
+1. RetrieveNode{"keyword":"..."}
+   ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
+
+2. ForwardHop{"src":[ids], "rel":"REL", "k":1}
+   ↔ follow REL exactly as printed in the Observation (forward direction).
+
+3. ReverseHop{"src":[ids], "rel":"REL", "k":1}
+   ↔ traverse the opposite direction of REL (use when you need the inverse, or after a maybe_you_need_reverse hint).
+
+4. NodeFeature{"id":"...","attr":"<feature_key>"} or NodeFeature{"ids":[...],"attr":"<feature_key>"}
+   ↔ return the value of that feature for the node(s).
+   When multiple ids are provided, the Observation prints:
+   `NodeFeature results:
+[ID] <feature_key>: <value>` (missing values show as `<MISSING>`).
+
+5. Finish{"final answer":"..."}
+   ↔ output the answer and stop.
+
+Observation format:
+- Each node prints two lines:
+  [ID] relations=[rel1, rel2, ...]
+           features=[name:"...", node_type:"...", featA, featB, ...]
+- Only `name` and `node_type` show values. All other feature keys are listed without values.
+- You may call NodeFeature only on feature keys that appear in the latest Observation for that node.
+
+### Workflow guideline
+
+1. **Start** with `RetrieveNode` to obtain the target ID(s).  
+2. Inspect the Observation (relations & features) that came back.  
+3. **Decide** your next step:  
+
+   • Explore neighbours with `ForwardHop{…}` or `ReverseHop{…}` or extract a feature with NodeFeature{}.
+   • If the Observation begins with  
+   `ERROR: maybe_you_need_reverse`
+   → immediately retry the *same* relation using `ReverseHop`.
+   • After the **first successful ForwardHop/ReverseHop** you may do *one* extra `RetrieveNode` (e.g. to switch keywords) **before** hopping again.
+
+4. When you are sure of the answer, call `Finish{…}`.
+
+---
+
+### Rules & Tips
+
+ 1. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
+ 2. After a `RetrieveNode`, the **very next Action** must be a `ForwardHop` (or `ReverseHop`) **or** `NodeFeature`. Two consecutive retrieves are forbidden
+ 5. `ForwardHop`/`ReverseHop` must keep `"k" = 1`
+ 6. **Honor the Phase‑Contract at the end of the prompt.** Thought lines are plain text (no `{` or `}`); Action is single‑line JSON only.  
+ 7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** (≤ 2 sentences) and propose **one** new Action JSON to fix it.  
+ Always give real IDs, not placeholders like `"id of X"`.
+ If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.
+ Keep Thoughts concise; reserve JSON only for Action lines.
+ Every `ForwardHop`/`ReverseHop` **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
+ – If the requested target appears under **Features** for the node → **do NOT ForwardHop/ReverseHop**; call **NodeFeature**.
+ – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **ForwardHop** or **ReverseHop**.
+ - If the needed Feature value is already visible in the latest Observation (e.g., `name`), 
+  do NOT call NodeFeature again for it.
+
+
+
+Below are example QA sessions:
+### Example: Lou Seal → latest World Series (Freebase) ###
+
+Question: Lou Seal is the mascot for the team that last won the World Series when?
+
+Thought: Retrieve the mascot to ground the subject.
+Action: {"name":"RetrieveNode","args":{"keyword":"Lou Seal"}}
+
+Observation:
+Stage progress: 0/5 | expecting RetrieveNode -> S1
+Last action result:
+S1 := Retrieve("Lou Seal") | size=1
+Samples:
+  1. [m.03_dwn] type=Mascot name="Lou Seal"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal") [latest]
+
+Latest Candidates:
+[m.03_dwn] node_type=Mascot relations=[sports.mascot.team(1)]
+           features=[name:"Lou Seal", node_type:"Mascot", type.object.name]
+
+Thought: Hop via sports.mascot.team to the team.
+Action: {"name":"ForwardHop","args":{"src":["m.03_dwn"],"rel":"sports.mascot.team","k":1}}
+
+Observation:
+Stage progress: 1/5 | expecting ForwardHop -> S2
+Last action result:
+S2 := ForwardHop(S1 --sports.mascot.team→ ?) | size=1
+Samples:
+  1. [m.04hvw] type=Sports_Team name="San Francisco Giants"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team) [latest]
+
+Hop results via rel=sports.mascot.team (reverse=False):
+Union:
+[m.04hvw] node_type=Sports_Team relations=[sports.sports_team.championships(3), sports.sports_team.team_mascot(1)]
+         features=[name:"San Francisco Giants", node_type:"Sports_Team"]
+
+Thought: Collect the championship events using sports.sports_team.championships.
+Action: {"name":"ForwardHop","args":{"src":["m.04hvw"],"rel":"sports.sports_team.championships","k":1}}
+
+Observation:
+Stage progress: 2/5 | expecting ForwardHop -> S3
+Last action result:
+S3 := ForwardHop(S2 --sports.sports_team.championships→ ?) | size=3
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series"
+  2. [m.0ws2012] type=Sports_Championship_Event name="2012 World Series"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships) [latest]
+
+Hop results via rel=sports.sports_team.championships (reverse=False):
+Union:
+[m.0ws2014] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2014 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+[m.0ws2012] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2012 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+[m.0ws2010] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2010 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+
+Thought: Sort S3 by time.event.start_date descending to find the latest event.
+Action: {"name":"OrderBy","args":{"from_set":"S3","attr":"time.event.start_date","dir":"DESC"}}
+
+Observation:
+Stage progress: 3/5 | expecting OrderBy -> S4
+Last action result:
+S4 := OrderBy(S3, attr=time.event.start_date, dir=DESC) | size=3
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series" time.event.start_date=2014-10-21
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC) [latest]
+
+OrderBy results (DESC on time.event.start_date):
+Members (3): m.0ws2014, m.0ws2012, m.0ws2010
+
+Thought: Keep only the top event from S4.
+Action: {"name":"TopK","args":{"from_set":"S4","k":1}}
+
+Observation:
+Stage progress: 4/5 | expecting TopK -> S5
+Last action result:
+S5 := TopK(S4, k=1) | size=1
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC)
+- S5 | size=1 | TopK(S4, k=1) [latest]
+
+Thought: Read the start date of S5 to answer the question.
+Action: {"name":"NodeFeature","args":{"ids":["m.0ws2014"],"attr":"time.event.start_date"}}
+
+Observation:
+Stage progress: 5/5 | plan complete — call Finish
+Last action result:
+S6 := NodeFeature(ids=S5, attr=time.event.start_date) | size=1
+Samples:
+  1. [m.0ws2014] time.event.start_date=2014-10-21
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC)
+- S5 | size=1 | TopK(S4, k=1)
+- S6 | size=1 | NodeFeature(S5, time.event.start_date) [latest]
+
+NodeFeature results:
+[m.0ws2014] time.event.start_date: 2014-10-21
+
+Thought: The latest championship start date is 2014-10-21; answer with that.
+Action: {"name":"Finish","args":{"final answer":"2014-10-21"}}
+
+Definition of the graph:
+
+
+
+[Plan]
+0. Retrieve  | uid=s0
+1. ForwardHop: s0 --religion.religious_leader.religious_leadership→ S1  | uid=s1
+2. ForwardHop: s1 --religion.religious_organization_leadership.jurisdiction→ S2  | uid=s2
+3. ForwardHop: s2 --location.statistical_region.religions→ S3  | uid=s3
+4. ForwardHop: s3 --location.religion_percentage.religion→ S4  | uid=s4
+5. ReverseHop: s4 --location.religion_percentage.religion→ S5  | uid=s5
+6. OrderBy attr=location.religion_percentage.percentage dir=DESC from s5 → S6  | uid=s6
+7. ForwardHop: s6 --location.religion_percentage.religion→ S7  | uid=s7
+8. Intersect([s4, s7]) → S8  | uid=s8
+9. TopK from=s8 k=1 → S9  | uid=s9
+10. NodeFeature id=S9 attr=name  →  Ans  | uid=s10
+
+You are on step 7: Next **Hop** | path: s6 --location.religion_percentage.religion→ S7 | rel: location.religion_percentage.religion (forward) | from: s6 | produces: S7 | uid=s7
+
+Action JSON reminder: output {"name":"...","args":{...}} as a single line.
+Literal attributes (dates/numbers/strings) should be read with NodeFeature after the hop, not by hopping on the attribute itself.Thought: Thought: Ground the question "What is the predominant religion where the leader is Ovadia Yosef" by retrieving entity "Ovadia Yosef (m.02qmnw)".
+Action: {"name":"RetrieveNode","args":{"keyword":"Ovadia Yosef"}}
+Observation: Stage progress: 0/11 | expecting Retrieve -> S0 (uid=s0)
+
+Candidates:
+[m.02qmnw] node_type=award.award_winner relations=[common.topic.article(1), common.topic.notable_for(1), common.topic.notable_types(1), http://www.w3.org/1999/02/22-rdf-syntax-ns#type(9), kg.object_profile.prominent_type(1), people.person.gender(1), people.person.nationality(1), people.person.place_of_birth(1), people.person.profession(1), award.award_winner.awards_won, common.topic.image, common.topic.topic_equivalent_webpage, freebase.valuenotation.has_value, freebase.valuenotation.is_reviewed, organization.organization_founder.organizations_founded, people.deceased_person.cause_of_death, people.deceased_person.place_of_burial, people.deceased_person.place_of_death, people.person.children, people.person.education, people.person.ethnicity, people.person.places_lived, people.person.religion, people.person.spouse_s, religion.religious_leader.religious_leadership, type.object.type]
+          features=[base.schemastaging.context_name.official_name:"Ovadia Yosef", common.identity.daylife_topic, common.topic.alias, common.topic.description, http://rdf.freebase.com/key/authority.daylife.topic, http://rdf.freebase.com/key/en, http://rdf.freebase.com/key/wikipedia.ar, http://rdf.freebase.com/key/wikipedia.ar_id, http://rdf.freebase.com/key/wikipedia.ar_title, http://rdf.freebase.com/key/wikipedia.cs, http://rdf.freebase.com/key/wikipedia.cs_id, http://rdf.freebase.com/key/wikipedia.cs_title, http://rdf.freebase.com/key/wikipedia.de, http://rdf.freebase.com/key/wikipedia.de_id, http://rdf.freebase.com/key/wikipedia.de_title, http://rdf.freebase.com/key/wikipedia.en, http://rdf.freebase.com/key/wikipedia.en_id, http://rdf.freebase.com/key/wikipedia.en_title, http://rdf.freebase.com/key/wikipedia.es, http://rdf.freebase.com/key/wikipedia.es_id, http://rdf.freebase.com/key/wikipedia.es_title, http://rdf.freebase.com/key/wikipedia.fa, http://rdf.freebase.com/key/wikipedia.fa_id, http://rdf.freebase.com/key/wikipedia.fa_title, http://rdf.freebase.com/key/wikipedia.fr, http://rdf.freebase.com/key/wikipedia.fr_id, http://rdf.freebase.com/key/wikipedia.fr_title, http://rdf.freebase.com/key/wikipedia.he, http://rdf.freebase.com/key/wikipedia.he_id, http://rdf.freebase.com/key/wikipedia.he_title, http://rdf.freebase.com/key/wikipedia.it, http://rdf.freebase.com/key/wikipedia.it_id, http://rdf.freebase.com/key/wikipedia.it_title, http://rdf.freebase.com/key/wikipedia.nl, http://rdf.freebase.com/key/wikipedia.nl_id, http://rdf.freebase.com/key/wikipedia.nl_title, http://rdf.freebase.com/key/wikipedia.pl, http://rdf.freebase.com/key/wikipedia.pl_id, http://rdf.freebase.com/key/wikipedia.pl_title, http://rdf.freebase.com/key/wikipedia.pt, http://rdf.freebase.com/key/wikipedia.pt_id, http://rdf.freebase.com/key/wikipedia.pt_title, http://rdf.freebase.com/key/wikipedia.ro, http://rdf.freebase.com/key/wikipedia.ro_id, http://rdf.freebase.com/key/wikipedia.ro_title, http://rdf.freebase.com/key/wikipedia.ru, http://rdf.freebase.com/key/wikipedia.ru_id, http://rdf.freebase.com/key/wikipedia.ru_title, http://rdf.freebase.com/key/wikipedia.uk, http://rdf.freebase.com/key/wikipedia.uk_id, http://rdf.freebase.com/key/wikipedia.uk_title, http://rdf.freebase.com/key/wikipedia.zh-cn, http://rdf.freebase.com/key/wikipedia.zh-cn_id, http://rdf.freebase.com/key/wikipedia.zh-cn_title, http://rdf.freebase.com/key/wikipedia.zh-tw, http://rdf.freebase.com/key/wikipedia.zh-tw_id, http://rdf.freebase.com/key/wikipedia.zh-tw_title, http://www.w3.org/2000/01/rdf-schema#label, people.deceased_person.date_of_burial, people.deceased_person.date_of_death, people.person.date_of_birth, type.object.key, type.object.name:"Ovadia Yosef"]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from Ovadia Yosef (m.02qmnw) via relation religion.religious_leader.religious_leadership.
+Action: {"name":"Hop","args":{"src":["m.02qmnw"],"rel":"religion.religious_leader.religious_leadership","k":1,"reverse":false}}
+Observation: Stage progress: 1/11 | expecting Hop -> S1 (uid=s1)
+
+Set Registry:
+- S0 | size=? | 
+
+Hop results via rel=religion.religious_leader.religious_leadership (reverse=False):
+✔ from m.02qmnw → 1 hits ['m.048bcbz']
+Union:
+[m.048bcbz] node_type=religion.religious_organization_leadership relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, religion.religious_organization_leadership.jurisdiction, religion.religious_organization_leadership.leader, religion.religious_organization_leadership.organization, religion.religious_organization_leadership.role, type.object.type]
+           features=[religion.religious_organization_leadership.end_date, religion.religious_organization_leadership.start_date]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from m.048bcbz via relation religion.religious_organization_leadership.jurisdiction.
+Action: {"name":"Hop","args":{"src":["m.048bcbz"],"rel":"religion.religious_organization_leadership.jurisdiction","k":1,"reverse":false}}
+Observation: Stage progress: 2/11 | expecting Hop -> S2 (uid=s2)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+
+Hop results via rel=religion.religious_organization_leadership.jurisdiction (reverse=False):
+✔ from m.048bcbz → 1 hits ['m.03spz']
+Union:
+[m.03spz] node_type=base.aareas.schema.earth.sovereign_state relations=[base.aareas.schema.administrative_area.administrative_area_type, base.aareas.schema.administrative_area.administrative_children, base.aareas.schema.administrative_area.administrative_parent, base.aareas.schema.administrative_area.pertinent_type, base.aareas.schema.administrative_area.subdividing_type, base.crime.crime_accuser.accusations_made, base.horticulture.cultivar_developer.developed, base.jewlib.jewish_studies_field.collections, base.jewlib.parent_institution.judaica_owning_units, base.locations.countries.cities_within, base.locations.countries.continent, base.locations.countries.counties_within, base.locations.countries.places_within, base.ontologies.ontology_instance.equivalent_instances, base.schemastaging.disputed_location_claimant.disputed_territories, base.uncommon.topic.exceptions, biology.breed_origin.breeds_originating_here, book.book_subject.works, common.topic.article, common.topic.image, common.topic.notable_for, common.topic.notable_types, common.topic.official_website, common.topic.social_media_presence, common.topic.topic_equivalent_webpage, common.topic.webpage, exhibitions.exhibition_subject.exhibitions_created_about_this_subject, film.film_location.featured_in_films, food.beer_country_region.beers_from_here, freebase.valuenotation.is_reviewed, government.governmental_jurisdiction.agencies, government.governmental_jurisdiction.governing_officials, government.governmental_jurisdiction.government, government.governmental_jurisdiction.government_bodies, government.governmental_jurisdiction.government_positions, http://www.w3.org/1999/02/22-rdf-syntax-ns#type, kg.object_profile.prominent_type, law.court_jurisdiction_area.courts, location.country.administrative_divisions, location.country.capital, location.country.currency_formerly_used, location.country.currency_used, location.country.first_level_divisions, location.country.form_of_government, location.country.internet_tld, location.country.languages_spoken, location.country.national_anthem, location.country.official_language, location.location.adjoin_s, location.location.containedby, location.location.contains, location.location.contains_major_portion_of, location.location.events, location.location.geolocation, location.location.nearby_airports, location.location.partially_contains, location.location.partiallycontains, location.location.people_born_here, location.location.time_zones, location.statistical_region.brain_drain_percent, location.statistical_region.co2_emissions_per_capita, location.statistical_region.consumer_price_index, location.statistical_region.cpi_inflation_rate, location.statistical_region.deposit_interest_rate, location.statistical_region.diesel_price_liter, location.statistical_region.electricity_consumption_per_capita, location.statistical_region.energy_use_per_capita, location.statistical_region.fertility_rate, location.statistical_region.foreign_direct_investment_net_inflows, location.statistical_region.gdp_growth_rate, location.statistical_region.gdp_nominal, location.statistical_region.gdp_nominal_per_capita, location.statistical_region.gdp_real, location.statistical_region.gender_balance_members_of_parliament, location.statistical_region.gni_in_ppp_dollars, location.statistical_region.gni_per_capita_in_ppp_dollars, location.statistical_region.gross_savings_as_percent_of_gdp, location.statistical_region.health_expenditure_as_percent_of_gdp, location.statistical_region.high_tech_as_percent_of_manufactured_exports, location.statistical_region.internet_users_percent_population, location.statistical_region.labor_participation_rate, location.statistical_region.life_expectancy, location.statistical_region.literacy_rate, location.statistical_region.long_term_unemployment_rate, location.statistical_region.market_cap_of_listed_companies_as_percent_of_gdp, location.statistical_region.merchandise_trade_percent_of_gdp, location.statistical_region.military_expenditure_percent_gdp, location.statistical_region.net_migration, location.statistical_region.official_development_assistance, location.statistical_region.part_time_employment_percent, location.statistical_region.population, location.statistical_region.population_growth_rate, location.statistical_region.poverty_rate_2dollars_per_day, location.statistical_region.religions, location.statistical_region.renewable_freshwater_per_capita, location.statistical_region.size_of_armed_forces, location.statistical_region.time_required_to_start_a_business, location.statistical_region.trade_balance_as_percent_of_gdp, media_common.netflix_genre.titles, media_common.quotation.author, military.military_combatant.casualties, military.military_combatant.force_deployments, military.military_combatant.military_commanders, military.military_combatant.military_conflicts, music.composer.compositions, olympics.olympic_participating_country.athletes, olympics.olympic_participating_country.medals_won, olympics.olympic_participating_country.olympics_participated_in, organization.organization_member.member_of, organization.organization_scope.organizations_with_this_scope, periodicals.newspaper_circulation_area.newspapers, projects.project_focus.projects, religion.religious_leadership_jurisdiction.leader, sports.sport_country.athletic_performances, sports.sports_team_location.teams, symbols.flag_referent.flag, symbols.namesake.named_after, travel.travel_destination.tour_operators, tv.tv_location.tv_shows_filmed_here, type.object.type, user.narphorium.default_domain.base_equivalent_location.base, user.tsegaran.random.taxonomy_subject.entry]
+         features=[http://www.w3.org/2000/01/rdf-schema#label, name:"Israel", type.object.name:"Israel"]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from Israel (m.03spz) via relation location.statistical_region.religions.
+Action: {"name":"Hop","args":{"src":["m.03spz"],"rel":"location.statistical_region.religions","k":1,"reverse":false}}
+Observation: Stage progress: 3/11 | expecting Hop -> S3 (uid=s3)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+
+Hop results via rel=location.statistical_region.religions (reverse=False):
+✔ from m.03spz → 1 hits ['m.0468s5y']
+Union:
+[m.0468s5y] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from m.0468s5y via relation location.religion_percentage.religion.
+Action: {"name":"Hop","args":{"src":["m.0468s5y"],"rel":"location.religion_percentage.religion","k":1,"reverse":false}}
+Observation: Stage progress: 4/11 | expecting Hop -> S4 (uid=s4)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+- S3 | size=1 | hop
+  [m.0468s5y] type=location.religion_percentage
+
+Hop results via rel=location.religion_percentage.religion (reverse=False):
+✔ from m.0468s5y → 1 hits ['m.03_gx']
+Union:
+[m.03_gx] node_type=base.jewlib.topic relations=[base.argumentmaps.thing_of_disputed_value.disparagement, base.elbogen.meeting_focus.focus_of, base.jewlib.jewish_studies_field.researchers, base.ontologies.ontology_instance.equivalent_instances, base.popstra.religion.membership, base.schemastaging.context_name.pronunciation, base.symbols.symbolized_concept.symbolized_by, book.book_subject.works, book.periodical_subject.periodicals, broadcast.genre.content, common.topic.article, common.topic.image, common.topic.notable_for, common.topic.notable_types, common.topic.subject_of, common.topic.subjects, common.topic.topic_equivalent_webpage, common.topic.topical_webpage, common.topic.webpage, dataworld.gardening_hint.split_to, education.field_of_study.journals_in_this_discipline, education.field_of_study.students_majoring, exhibitions.exhibition_subject.exhibitions_created_about_this_subject, film.film_subject.films, http://www.w3.org/1999/02/22-rdf-syntax-ns#type, kg.object_profile.prominent_type, media_common.netflix_genre.titles, organization.organization_sector.organizations_in_this_sector, religion.religion.beliefs, religion.religion.branched_into, religion.religion.deities, religion.religion.founding_figures, religion.religion.holidays, religion.religion.includes, religion.religion.is_part_of, religion.religion.notable_figures, religion.religion.number_of_adherents, religion.religion.organizations, religion.religion.places_of_worship, religion.religion.places_of_worship_historical, religion.religion.practices, religion.religion.sacred_sites, religion.religion.texts, religion.religion.types_of_places_of_worship, symbols.namesake.named_after, type.object.type, user.tsegaran.random.taxonomy_subject.entry]
+         features=[http://www.w3.org/2000/01/rdf-schema#label, name:"Agama Yahudi", type.object.name:"Agama Yahudi"]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", reverse hop from Agama Yahudi (m.03_gx) via relation location.religion_percentage.religion.
+Action: {"name":"Hop","args":{"src":["m.03_gx"],"rel":"location.religion_percentage.religion","k":1,"reverse":true}}
+Observation: Stage progress: 5/11 | expecting Hop -> S5 (uid=s5)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+- S3 | size=1 | hop
+  [m.0468s5y] type=location.religion_percentage
+- S4 | size=1 | hop
+  [m.03_gx] type=base.jewlib.topic name="Agama Yahudi"
+
+Hop results via rel=location.religion_percentage.religion (reverse=True):
+✔ from m.03_gx → 42 hits ['m.044048g', 'm.0440571', 'm.0440709', 'm.04nw57l', 'm.04403k0', 'm.04406tf', 'm.04404p3', 'm.0440695', 'm.0pkygs6', 'm.05cy75w', 'm.04405w2', 'm.04405v9', 'm.0468s5y', 'm.09k2zj2', 'm.04406c_', 'm.012g9h_z', 'm.010qt61r', 'm.0w3n7rw', 'm.04403vw', 'm.05bp67g', 'm.04405q7', 'm.04406j6', 'm.0440497', 'm.04405l9', 'm.04lp_rz', 'm.04k6wt9', 'm.04nw590', 'm.05crbkx', 'm.044045n', 'm.059047m', 'm.04404z3', 'm.04g5rd_', 'm.04nw2s9', 'm.04404qm', 'm.03q1lvh', 'm.047hrsh', 'm.0440517', 'm.04405dv', 'm.044069t', 'm.044070g', 'm.044060q', 'm.0440563']
+Union:
+[m.044048g] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440571] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440709] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04403k0] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04nw57l] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04406tf] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04404p3] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440695] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0pkygs6] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.05cy75w] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.04405w2] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04405v9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0468s5y] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.09k2zj2] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04406c_] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.012g9h_z] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+            features=[]
+[m.010qt61r] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+            features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0w3n7rw] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04403vw] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.05bp67g] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04405q7] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04406j6] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440497] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04lp_rz] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.04k6wt9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04nw590] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.05crbkx] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.044060q] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.044045n] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.059047m] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04404z3] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04g5rd_] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04nw2s9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04404qm] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.03q1lvh] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.047hrsh] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440517] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04405dv] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.044069t] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.044070g] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04405l9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440563] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+Thought: Thought: Sort S5=[m.044048g, m.0440571, m.0440709 …(+39)] by attribute location.religion_percentage.percentage in DESC order to prioritize relevant answers.
+Action: {"name":"OrderBy","args":{"from_set":"S5","attr":"location.religion_percentage.percentage","dir":"DESC"}}
+Observation: Stage progress: 6/11 | expecting Sort -> S6 (uid=s6)
+
+Last action result:
+S6 := OrderBy(S5, attr=location.religion_percentage.percentage, dir=DESC) | size=42
+Samples:
+  1. [m.0pkygs6] type=location.religion_percentage
+  2. [m.09k2zj2] type=location.religion_percentage
+  3. [m.012g9h_z] type=location.religion_percentage
+Plan alignment: OK
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+- S3 | size=1 | hop
+  [m.0468s5y] type=location.religion_percentage
+- S4 | size=1 | hop
+  [m.03_gx] type=base.jewlib.topic name="Agama Yahudi"
+- S5 | size=42 | hop
+  [m.044048g] type=location.religion_percentage; [m.0440571] type=location.religion_percentage
+- S6 | size=42 | OrderBy(S5, attr=location.religion_percentage.percentage, dir=DESC) [latest stage-target]
+  [m.0pkygs6] type=location.religion_percentage; [m.09k2zj2] type=location.religion_percentage
+
+OrderBy results:
+Members (42): m.0pkygs6, m.09k2zj2, m.012g9h_z, m.0w3n7rw, m.05bp67g, m.04k6wt9, m.05cy75w, m.010qt61r …
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from m.0468s5y, m.04403k0 … via relation location.religion_percentage.religion.
+
+Do not repeat any of the following actions:
+- {"name":"Hop","args":{"src":["m.0468s5y"],"rel":"location.religion_percentage.religion","k":1,"reverse":false}}
+- {"name":"Hop","args":{"src":["m.03_gx"],"rel":"location.religion_percentage.religion","k":1,"reverse":true}}
+- {"name":"Hop","args":{"src":["m.03spz"],"rel":"location.statistical_region.religions","k":1,"reverse":false}}
+- {"name":"Hop","args":{"src":["m.02qmnw"],"rel":"religion.religious_leader.religious_leadership","k":1,"reverse":false}}
+- {"name":"Hop","args":{"src":["m.048bcbz"],"rel":"religion.religious_organization_leadership.jurisdiction","k":1,"reverse":false}}
+- {"name":"OrderBy","args":{"from_set":"S5","attr":"location.religion_percentage.percentage","dir":"DESC"}}
+- {"name":"RetrieveNode","args":{"keyword":"Ovadia Yosef"}}
+
+System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.
+[CONTRACT–ACTION]
+Output exactly ONE JSON object on a single line.
+- Allowed names: RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish
+- Use double quotes; no trailing text.
+- INCREMENTAL ONLY: make the minimal change needed; do NOT repeat a previous action signature.
+
+Next state:
+Question: What is the predominant religion where the leader is Ovadia Yosef?
+
+GraphAgent (Freebase)
+You answer questions by issuing structured graph actions against the Freebase knowledge graph.
+
+You will answer a question by issuing ONE action at a time.
+
+Output format for EVERY action:
+Exactly ONE JSON object on a single line:
+{"name":"<ActionName>","args":{...}}
+
+Available actions (use these exact JSON shapes):
+{"name":"RetrieveNode","args":{"keyword":"<text>"}}
+{"name":"ForwardHop","args":{"src":["<mid>"],"rel":"domain.type.property","k":1}}
+{"name":"ReverseHop","args":{"src":["<mid>"],"rel":"domain.type.property","k":1}}
+{"name":"NodeFeature","args":{"ids":["<mid>"],"attr":"domain.type.property"}}
+{"name":"Filter","args":{"from_set":"<set>","attr":"<attr>","op":"==","value":"<value>"}}
+{"name":"OrderBy","args":{"from_set":"<set>","attr":"<attr>","dir":"ASC|DESC"}}
+{"name":"TopK","args":{"from_set":"<set>","k":1}}
+{"name":"Union","args":{"sets":["<set-a>","<set-b>"]}}
+{"name":"Intersect","args":{"sets":["<set-a>","<set-b>"]}}
+{"name":"Finish","args":{"final answer":"<text>"}}
+
+Direction tips for inverse relations:
+- Use **ForwardHop** to follow a relation exactly as it appears in the observation.
+- Use **ReverseHop** to traverse the opposite direction (or use an explicitly listed inverse predicate if available).
+- If a ForwardHop returns empty and the relation has a known inverse, retry once with ReverseHop.
+
+Observation highlights:
+- Every observation now begins with the stage progress plus the latest set that was produced (e.g. `S3 := OrderBy(S2, attr=..., dir=DESC) | size=4`).
+- A "Set Registry" lists all known set IDs with their sizes and summaries; when you call a set-based action (Filter, OrderBy, TopK, Union, Intersect), always reference these IDs in the `from_set` or `sets` arguments.
+- Legacy candidate lines follow underneath (relations and feature keys); NodeFeature may only read keys that appeared in the latest observation for that node.
+
+Graph function usage tips:
+- RetrieveNode accepts a natural-language keyword (or MID) and produces a new set Sx; every subsequent hop or feature read should build on that set.
+- Hop/ForwardHop/ReverseHop produce new sets; the Set Registry tells you the resulting ID (S2, S3, …).
+- Filter(`from_set`) narrows a set; `attr` must be a feature that appeared in the latest observation, and `value` can be a string, number, or list.
+- OrderBy(`from_set`) sorts the set by an attribute; `dir` must be ASC or DESC. Pair it with TopK to keep only a few entries.
+- TopK(`from_set`, `k`) returns the first k members of a set (keep k ≤ 3).
+- Union/Intersect/Diff merge or compare multiple sets. Diff may return empty; Union/Intersect should produce at least one member.
+- NodeFeature/NodeFeatureScan may only read attributes that appeared in the observation; ensure the target ID(s) are visible in the latest candidates or Set Registry.
+- Literal properties (dates/numbers/strings) are retrieved with NodeFeature or set operators, never by ForwardHop/ReverseHop.
+
+Workflow checklist:
+- Always begin with RetrieveNode to ground the subject of the question.
+- Inspect node_type and relation counts to decide the next predicate.
+- Keep every ForwardHop/ReverseHop k=1 and only reference IDs from the latest observation.
+- After RetrieveNode, the very next action must be ForwardHop (or ReverseHop) or NodeFeature.
+- Use Filter/OrderBy/TopK on sets when ranking or narrowing candidates.
+- As soon as the answer is known, call Finish with a concise statement.
+- Thoughts stay plain text; Actions are single-line JSON per the format above.
+
+
+
+You will answer a question by reasoning **step‑by‑step**.
+At each step, follow the **Phase‑Contract** appended at the end of the prompt:
+• **THOUGHT** → output exactly one line: `Thought: ...` (plain text, no braces). Do not output any JSON or Action here.
+• **ACTION** → output exactly **one** JSON object on a single line.
+• **REFLECTION THOUGHT** → output exactly one lines: `REFLECTION Thought: ...` (plain text, no braces). Do not output any JSON or Action here..
+• **REFLECTION ACTION**  → output exactly one lines: one** corrected Action JSON.
+
+Currently you can use **Five** graph actions
+
+1. RetrieveNode{"keyword":"..."}
+   ↔ fuzzy‑search and return the node ID  (Observation will also list Relations + Features)
+
+2. ForwardHop{"src":[ids], "rel":"REL", "k":1}
+   ↔ follow REL exactly as printed in the Observation (forward direction).
+
+3. ReverseHop{"src":[ids], "rel":"REL", "k":1}
+   ↔ traverse the opposite direction of REL (use when you need the inverse, or after a maybe_you_need_reverse hint).
+
+4. NodeFeature{"id":"...","attr":"<feature_key>"} or NodeFeature{"ids":[...],"attr":"<feature_key>"}
+   ↔ return the value of that feature for the node(s).
+   When multiple ids are provided, the Observation prints:
+   `NodeFeature results:
+[ID] <feature_key>: <value>` (missing values show as `<MISSING>`).
+
+5. Finish{"final answer":"..."}
+   ↔ output the answer and stop.
+
+Observation format:
+- Each node prints two lines:
+  [ID] relations=[rel1, rel2, ...]
+           features=[name:"...", node_type:"...", featA, featB, ...]
+- Only `name` and `node_type` show values. All other feature keys are listed without values.
+- You may call NodeFeature only on feature keys that appear in the latest Observation for that node.
+
+### Workflow guideline
+
+1. **Start** with `RetrieveNode` to obtain the target ID(s).  
+2. Inspect the Observation (relations & features) that came back.  
+3. **Decide** your next step:  
+
+   • Explore neighbours with `ForwardHop{…}` or `ReverseHop{…}` or extract a feature with NodeFeature{}.
+   • If the Observation begins with  
+   `ERROR: maybe_you_need_reverse`
+   → immediately retry the *same* relation using `ReverseHop`.
+   • After the **first successful ForwardHop/ReverseHop** you may do *one* extra `RetrieveNode` (e.g. to switch keywords) **before** hopping again.
+
+4. When you are sure of the answer, call `Finish{…}`.
+
+---
+
+### Rules & Tips
+
+ 1. Once you have answered, call `Finish` and stop—no extra Thoughts or Actions.  
+ 2. After a `RetrieveNode`, the **very next Action** must be a `ForwardHop` (or `ReverseHop`) **or** `NodeFeature`. Two consecutive retrieves are forbidden
+ 5. `ForwardHop`/`ReverseHop` must keep `"k" = 1`
+ 6. **Honor the Phase‑Contract at the end of the prompt.** Thought lines are plain text (no `{` or `}`); Action is single‑line JSON only.  
+ 7. If you get stuck (repeat errors or `ERROR:` prefixes), write a **Reflection** (≤ 2 sentences) and propose **one** new Action JSON to fix it.  
+ Always give real IDs, not placeholders like `"id of X"`.
+ If you must cite multiple IDs in a multi-src Hop, make sure they share the same node-type.
+ Keep Thoughts concise; reserve JSON only for Action lines.
+ Every `ForwardHop`/`ReverseHop` **`src` ID _must_ come from the _past_ Observation (either the “Candidates” list or the “Union” list).
+ – If the requested target appears under **Features** for the node → **do NOT ForwardHop/ReverseHop**; call **NodeFeature**.
+ – If the requested target is a graph neighbor (**author / publisher / series / similar_books**) → **do NOT NodeFeature**; **ForwardHop** or **ReverseHop**.
+ - If the needed Feature value is already visible in the latest Observation (e.g., `name`), 
+  do NOT call NodeFeature again for it.
+
+
+
+Below are example QA sessions:
+### Example: Lou Seal → latest World Series (Freebase) ###
+
+Question: Lou Seal is the mascot for the team that last won the World Series when?
+
+Thought: Retrieve the mascot to ground the subject.
+Action: {"name":"RetrieveNode","args":{"keyword":"Lou Seal"}}
+
+Observation:
+Stage progress: 0/5 | expecting RetrieveNode -> S1
+Last action result:
+S1 := Retrieve("Lou Seal") | size=1
+Samples:
+  1. [m.03_dwn] type=Mascot name="Lou Seal"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal") [latest]
+
+Latest Candidates:
+[m.03_dwn] node_type=Mascot relations=[sports.mascot.team(1)]
+           features=[name:"Lou Seal", node_type:"Mascot", type.object.name]
+
+Thought: Hop via sports.mascot.team to the team.
+Action: {"name":"ForwardHop","args":{"src":["m.03_dwn"],"rel":"sports.mascot.team","k":1}}
+
+Observation:
+Stage progress: 1/5 | expecting ForwardHop -> S2
+Last action result:
+S2 := ForwardHop(S1 --sports.mascot.team→ ?) | size=1
+Samples:
+  1. [m.04hvw] type=Sports_Team name="San Francisco Giants"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team) [latest]
+
+Hop results via rel=sports.mascot.team (reverse=False):
+Union:
+[m.04hvw] node_type=Sports_Team relations=[sports.sports_team.championships(3), sports.sports_team.team_mascot(1)]
+         features=[name:"San Francisco Giants", node_type:"Sports_Team"]
+
+Thought: Collect the championship events using sports.sports_team.championships.
+Action: {"name":"ForwardHop","args":{"src":["m.04hvw"],"rel":"sports.sports_team.championships","k":1}}
+
+Observation:
+Stage progress: 2/5 | expecting ForwardHop -> S3
+Last action result:
+S3 := ForwardHop(S2 --sports.sports_team.championships→ ?) | size=3
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series"
+  2. [m.0ws2012] type=Sports_Championship_Event name="2012 World Series"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships) [latest]
+
+Hop results via rel=sports.sports_team.championships (reverse=False):
+Union:
+[m.0ws2014] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2014 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+[m.0ws2012] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2012 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+[m.0ws2010] node_type=Sports_Championship_Event relations=[time.event.start_date(1)]
+           features=[name:"2010 World Series", node_type:"Sports_Championship_Event", time.event.start_date]
+
+Thought: Sort S3 by time.event.start_date descending to find the latest event.
+Action: {"name":"OrderBy","args":{"from_set":"S3","attr":"time.event.start_date","dir":"DESC"}}
+
+Observation:
+Stage progress: 3/5 | expecting OrderBy -> S4
+Last action result:
+S4 := OrderBy(S3, attr=time.event.start_date, dir=DESC) | size=3
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series" time.event.start_date=2014-10-21
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC) [latest]
+
+OrderBy results (DESC on time.event.start_date):
+Members (3): m.0ws2014, m.0ws2012, m.0ws2010
+
+Thought: Keep only the top event from S4.
+Action: {"name":"TopK","args":{"from_set":"S4","k":1}}
+
+Observation:
+Stage progress: 4/5 | expecting TopK -> S5
+Last action result:
+S5 := TopK(S4, k=1) | size=1
+Samples:
+  1. [m.0ws2014] type=Sports_Championship_Event name="2014 World Series"
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC)
+- S5 | size=1 | TopK(S4, k=1) [latest]
+
+Thought: Read the start date of S5 to answer the question.
+Action: {"name":"NodeFeature","args":{"ids":["m.0ws2014"],"attr":"time.event.start_date"}}
+
+Observation:
+Stage progress: 5/5 | plan complete — call Finish
+Last action result:
+S6 := NodeFeature(ids=S5, attr=time.event.start_date) | size=1
+Samples:
+  1. [m.0ws2014] time.event.start_date=2014-10-21
+Set Registry:
+- S1 | size=1 | Retrieve("Lou Seal")
+- S2 | size=1 | ForwardHop(S1, sports.mascot.team)
+- S3 | size=3 | ForwardHop(S2, sports.sports_team.championships)
+- S4 | size=3 | OrderBy(S3, time.event.start_date DESC)
+- S5 | size=1 | TopK(S4, k=1)
+- S6 | size=1 | NodeFeature(S5, time.event.start_date) [latest]
+
+NodeFeature results:
+[m.0ws2014] time.event.start_date: 2014-10-21
+
+Thought: The latest championship start date is 2014-10-21; answer with that.
+Action: {"name":"Finish","args":{"final answer":"2014-10-21"}}
+
+Definition of the graph:
+
+
+
+[Plan]
+0. Retrieve  | uid=s0
+1. ForwardHop: s0 --religion.religious_leader.religious_leadership→ S1  | uid=s1
+2. ForwardHop: s1 --religion.religious_organization_leadership.jurisdiction→ S2  | uid=s2
+3. ForwardHop: s2 --location.statistical_region.religions→ S3  | uid=s3
+4. ForwardHop: s3 --location.religion_percentage.religion→ S4  | uid=s4
+5. ReverseHop: s4 --location.religion_percentage.religion→ S5  | uid=s5
+6. OrderBy attr=location.religion_percentage.percentage dir=DESC from s5 → S6  | uid=s6
+7. ForwardHop: s6 --location.religion_percentage.religion→ S7  | uid=s7
+8. Intersect([s4, s7]) → S8  | uid=s8
+9. TopK from=s8 k=1 → S9  | uid=s9
+10. NodeFeature id=S9 attr=name  →  Ans  | uid=s10
+
+You are on step 8: Next **Intersect** | sets: [s4, s7] | produces: S8 | uid=s8
+
+Action JSON reminder: output {"name":"...","args":{...}} as a single line.Thought: Thought: Ground the question "What is the predominant religion where the leader is Ovadia Yosef" by retrieving entity "Ovadia Yosef (m.02qmnw)".
+Action: {"name":"RetrieveNode","args":{"keyword":"Ovadia Yosef"}}
+Observation: Stage progress: 0/11 | expecting Retrieve -> S0 (uid=s0)
+
+Candidates:
+[m.02qmnw] node_type=award.award_winner relations=[common.topic.article(1), common.topic.notable_for(1), common.topic.notable_types(1), http://www.w3.org/1999/02/22-rdf-syntax-ns#type(9), kg.object_profile.prominent_type(1), people.person.gender(1), people.person.nationality(1), people.person.place_of_birth(1), people.person.profession(1), award.award_winner.awards_won, common.topic.image, common.topic.topic_equivalent_webpage, freebase.valuenotation.has_value, freebase.valuenotation.is_reviewed, organization.organization_founder.organizations_founded, people.deceased_person.cause_of_death, people.deceased_person.place_of_burial, people.deceased_person.place_of_death, people.person.children, people.person.education, people.person.ethnicity, people.person.places_lived, people.person.religion, people.person.spouse_s, religion.religious_leader.religious_leadership, type.object.type]
+          features=[base.schemastaging.context_name.official_name:"Ovadia Yosef", common.identity.daylife_topic, common.topic.alias, common.topic.description, http://rdf.freebase.com/key/authority.daylife.topic, http://rdf.freebase.com/key/en, http://rdf.freebase.com/key/wikipedia.ar, http://rdf.freebase.com/key/wikipedia.ar_id, http://rdf.freebase.com/key/wikipedia.ar_title, http://rdf.freebase.com/key/wikipedia.cs, http://rdf.freebase.com/key/wikipedia.cs_id, http://rdf.freebase.com/key/wikipedia.cs_title, http://rdf.freebase.com/key/wikipedia.de, http://rdf.freebase.com/key/wikipedia.de_id, http://rdf.freebase.com/key/wikipedia.de_title, http://rdf.freebase.com/key/wikipedia.en, http://rdf.freebase.com/key/wikipedia.en_id, http://rdf.freebase.com/key/wikipedia.en_title, http://rdf.freebase.com/key/wikipedia.es, http://rdf.freebase.com/key/wikipedia.es_id, http://rdf.freebase.com/key/wikipedia.es_title, http://rdf.freebase.com/key/wikipedia.fa, http://rdf.freebase.com/key/wikipedia.fa_id, http://rdf.freebase.com/key/wikipedia.fa_title, http://rdf.freebase.com/key/wikipedia.fr, http://rdf.freebase.com/key/wikipedia.fr_id, http://rdf.freebase.com/key/wikipedia.fr_title, http://rdf.freebase.com/key/wikipedia.he, http://rdf.freebase.com/key/wikipedia.he_id, http://rdf.freebase.com/key/wikipedia.he_title, http://rdf.freebase.com/key/wikipedia.it, http://rdf.freebase.com/key/wikipedia.it_id, http://rdf.freebase.com/key/wikipedia.it_title, http://rdf.freebase.com/key/wikipedia.nl, http://rdf.freebase.com/key/wikipedia.nl_id, http://rdf.freebase.com/key/wikipedia.nl_title, http://rdf.freebase.com/key/wikipedia.pl, http://rdf.freebase.com/key/wikipedia.pl_id, http://rdf.freebase.com/key/wikipedia.pl_title, http://rdf.freebase.com/key/wikipedia.pt, http://rdf.freebase.com/key/wikipedia.pt_id, http://rdf.freebase.com/key/wikipedia.pt_title, http://rdf.freebase.com/key/wikipedia.ro, http://rdf.freebase.com/key/wikipedia.ro_id, http://rdf.freebase.com/key/wikipedia.ro_title, http://rdf.freebase.com/key/wikipedia.ru, http://rdf.freebase.com/key/wikipedia.ru_id, http://rdf.freebase.com/key/wikipedia.ru_title, http://rdf.freebase.com/key/wikipedia.uk, http://rdf.freebase.com/key/wikipedia.uk_id, http://rdf.freebase.com/key/wikipedia.uk_title, http://rdf.freebase.com/key/wikipedia.zh-cn, http://rdf.freebase.com/key/wikipedia.zh-cn_id, http://rdf.freebase.com/key/wikipedia.zh-cn_title, http://rdf.freebase.com/key/wikipedia.zh-tw, http://rdf.freebase.com/key/wikipedia.zh-tw_id, http://rdf.freebase.com/key/wikipedia.zh-tw_title, http://www.w3.org/2000/01/rdf-schema#label, people.deceased_person.date_of_burial, people.deceased_person.date_of_death, people.person.date_of_birth, type.object.key, type.object.name:"Ovadia Yosef"]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from Ovadia Yosef (m.02qmnw) via relation religion.religious_leader.religious_leadership.
+Action: {"name":"Hop","args":{"src":["m.02qmnw"],"rel":"religion.religious_leader.religious_leadership","k":1,"reverse":false}}
+Observation: Stage progress: 1/11 | expecting Hop -> S1 (uid=s1)
+
+Set Registry:
+- S0 | size=? | 
+
+Hop results via rel=religion.religious_leader.religious_leadership (reverse=False):
+✔ from m.02qmnw → 1 hits ['m.048bcbz']
+Union:
+[m.048bcbz] node_type=religion.religious_organization_leadership relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, religion.religious_organization_leadership.jurisdiction, religion.religious_organization_leadership.leader, religion.religious_organization_leadership.organization, religion.religious_organization_leadership.role, type.object.type]
+           features=[religion.religious_organization_leadership.end_date, religion.religious_organization_leadership.start_date]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from m.048bcbz via relation religion.religious_organization_leadership.jurisdiction.
+Action: {"name":"Hop","args":{"src":["m.048bcbz"],"rel":"religion.religious_organization_leadership.jurisdiction","k":1,"reverse":false}}
+Observation: Stage progress: 2/11 | expecting Hop -> S2 (uid=s2)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+
+Hop results via rel=religion.religious_organization_leadership.jurisdiction (reverse=False):
+✔ from m.048bcbz → 1 hits ['m.03spz']
+Union:
+[m.03spz] node_type=base.aareas.schema.earth.sovereign_state relations=[base.aareas.schema.administrative_area.administrative_area_type, base.aareas.schema.administrative_area.administrative_children, base.aareas.schema.administrative_area.administrative_parent, base.aareas.schema.administrative_area.pertinent_type, base.aareas.schema.administrative_area.subdividing_type, base.crime.crime_accuser.accusations_made, base.horticulture.cultivar_developer.developed, base.jewlib.jewish_studies_field.collections, base.jewlib.parent_institution.judaica_owning_units, base.locations.countries.cities_within, base.locations.countries.continent, base.locations.countries.counties_within, base.locations.countries.places_within, base.ontologies.ontology_instance.equivalent_instances, base.schemastaging.disputed_location_claimant.disputed_territories, base.uncommon.topic.exceptions, biology.breed_origin.breeds_originating_here, book.book_subject.works, common.topic.article, common.topic.image, common.topic.notable_for, common.topic.notable_types, common.topic.official_website, common.topic.social_media_presence, common.topic.topic_equivalent_webpage, common.topic.webpage, exhibitions.exhibition_subject.exhibitions_created_about_this_subject, film.film_location.featured_in_films, food.beer_country_region.beers_from_here, freebase.valuenotation.is_reviewed, government.governmental_jurisdiction.agencies, government.governmental_jurisdiction.governing_officials, government.governmental_jurisdiction.government, government.governmental_jurisdiction.government_bodies, government.governmental_jurisdiction.government_positions, http://www.w3.org/1999/02/22-rdf-syntax-ns#type, kg.object_profile.prominent_type, law.court_jurisdiction_area.courts, location.country.administrative_divisions, location.country.capital, location.country.currency_formerly_used, location.country.currency_used, location.country.first_level_divisions, location.country.form_of_government, location.country.internet_tld, location.country.languages_spoken, location.country.national_anthem, location.country.official_language, location.location.adjoin_s, location.location.containedby, location.location.contains, location.location.contains_major_portion_of, location.location.events, location.location.geolocation, location.location.nearby_airports, location.location.partially_contains, location.location.partiallycontains, location.location.people_born_here, location.location.time_zones, location.statistical_region.brain_drain_percent, location.statistical_region.co2_emissions_per_capita, location.statistical_region.consumer_price_index, location.statistical_region.cpi_inflation_rate, location.statistical_region.deposit_interest_rate, location.statistical_region.diesel_price_liter, location.statistical_region.electricity_consumption_per_capita, location.statistical_region.energy_use_per_capita, location.statistical_region.fertility_rate, location.statistical_region.foreign_direct_investment_net_inflows, location.statistical_region.gdp_growth_rate, location.statistical_region.gdp_nominal, location.statistical_region.gdp_nominal_per_capita, location.statistical_region.gdp_real, location.statistical_region.gender_balance_members_of_parliament, location.statistical_region.gni_in_ppp_dollars, location.statistical_region.gni_per_capita_in_ppp_dollars, location.statistical_region.gross_savings_as_percent_of_gdp, location.statistical_region.health_expenditure_as_percent_of_gdp, location.statistical_region.high_tech_as_percent_of_manufactured_exports, location.statistical_region.internet_users_percent_population, location.statistical_region.labor_participation_rate, location.statistical_region.life_expectancy, location.statistical_region.literacy_rate, location.statistical_region.long_term_unemployment_rate, location.statistical_region.market_cap_of_listed_companies_as_percent_of_gdp, location.statistical_region.merchandise_trade_percent_of_gdp, location.statistical_region.military_expenditure_percent_gdp, location.statistical_region.net_migration, location.statistical_region.official_development_assistance, location.statistical_region.part_time_employment_percent, location.statistical_region.population, location.statistical_region.population_growth_rate, location.statistical_region.poverty_rate_2dollars_per_day, location.statistical_region.religions, location.statistical_region.renewable_freshwater_per_capita, location.statistical_region.size_of_armed_forces, location.statistical_region.time_required_to_start_a_business, location.statistical_region.trade_balance_as_percent_of_gdp, media_common.netflix_genre.titles, media_common.quotation.author, military.military_combatant.casualties, military.military_combatant.force_deployments, military.military_combatant.military_commanders, military.military_combatant.military_conflicts, music.composer.compositions, olympics.olympic_participating_country.athletes, olympics.olympic_participating_country.medals_won, olympics.olympic_participating_country.olympics_participated_in, organization.organization_member.member_of, organization.organization_scope.organizations_with_this_scope, periodicals.newspaper_circulation_area.newspapers, projects.project_focus.projects, religion.religious_leadership_jurisdiction.leader, sports.sport_country.athletic_performances, sports.sports_team_location.teams, symbols.flag_referent.flag, symbols.namesake.named_after, travel.travel_destination.tour_operators, tv.tv_location.tv_shows_filmed_here, type.object.type, user.narphorium.default_domain.base_equivalent_location.base, user.tsegaran.random.taxonomy_subject.entry]
+         features=[http://www.w3.org/2000/01/rdf-schema#label, name:"Israel", type.object.name:"Israel"]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from Israel (m.03spz) via relation location.statistical_region.religions.
+Action: {"name":"Hop","args":{"src":["m.03spz"],"rel":"location.statistical_region.religions","k":1,"reverse":false}}
+Observation: Stage progress: 3/11 | expecting Hop -> S3 (uid=s3)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+
+Hop results via rel=location.statistical_region.religions (reverse=False):
+✔ from m.03spz → 1 hits ['m.0468s5y']
+Union:
+[m.0468s5y] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from m.0468s5y via relation location.religion_percentage.religion.
+Action: {"name":"Hop","args":{"src":["m.0468s5y"],"rel":"location.religion_percentage.religion","k":1,"reverse":false}}
+Observation: Stage progress: 4/11 | expecting Hop -> S4 (uid=s4)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+- S3 | size=1 | hop
+  [m.0468s5y] type=location.religion_percentage
+
+Hop results via rel=location.religion_percentage.religion (reverse=False):
+✔ from m.0468s5y → 1 hits ['m.03_gx']
+Union:
+[m.03_gx] node_type=base.jewlib.topic relations=[base.argumentmaps.thing_of_disputed_value.disparagement, base.elbogen.meeting_focus.focus_of, base.jewlib.jewish_studies_field.researchers, base.ontologies.ontology_instance.equivalent_instances, base.popstra.religion.membership, base.schemastaging.context_name.pronunciation, base.symbols.symbolized_concept.symbolized_by, book.book_subject.works, book.periodical_subject.periodicals, broadcast.genre.content, common.topic.article, common.topic.image, common.topic.notable_for, common.topic.notable_types, common.topic.subject_of, common.topic.subjects, common.topic.topic_equivalent_webpage, common.topic.topical_webpage, common.topic.webpage, dataworld.gardening_hint.split_to, education.field_of_study.journals_in_this_discipline, education.field_of_study.students_majoring, exhibitions.exhibition_subject.exhibitions_created_about_this_subject, film.film_subject.films, http://www.w3.org/1999/02/22-rdf-syntax-ns#type, kg.object_profile.prominent_type, media_common.netflix_genre.titles, organization.organization_sector.organizations_in_this_sector, religion.religion.beliefs, religion.religion.branched_into, religion.religion.deities, religion.religion.founding_figures, religion.religion.holidays, religion.religion.includes, religion.religion.is_part_of, religion.religion.notable_figures, religion.religion.number_of_adherents, religion.religion.organizations, religion.religion.places_of_worship, religion.religion.places_of_worship_historical, religion.religion.practices, religion.religion.sacred_sites, religion.religion.texts, religion.religion.types_of_places_of_worship, symbols.namesake.named_after, type.object.type, user.tsegaran.random.taxonomy_subject.entry]
+         features=[http://www.w3.org/2000/01/rdf-schema#label, name:"Agama Yahudi", type.object.name:"Agama Yahudi"]
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", reverse hop from Agama Yahudi (m.03_gx) via relation location.religion_percentage.religion.
+Action: {"name":"Hop","args":{"src":["m.03_gx"],"rel":"location.religion_percentage.religion","k":1,"reverse":true}}
+Observation: Stage progress: 5/11 | expecting Hop -> S5 (uid=s5)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+- S3 | size=1 | hop
+  [m.0468s5y] type=location.religion_percentage
+- S4 | size=1 | hop
+  [m.03_gx] type=base.jewlib.topic name="Agama Yahudi"
+
+Hop results via rel=location.religion_percentage.religion (reverse=True):
+✔ from m.03_gx → 42 hits ['m.044048g', 'm.0440571', 'm.0440709', 'm.04nw57l', 'm.04403k0', 'm.04406tf', 'm.04404p3', 'm.0440695', 'm.0pkygs6', 'm.05cy75w', 'm.04405w2', 'm.04405v9', 'm.0468s5y', 'm.09k2zj2', 'm.04406c_', 'm.012g9h_z', 'm.010qt61r', 'm.0w3n7rw', 'm.04403vw', 'm.05bp67g', 'm.04405q7', 'm.04406j6', 'm.0440497', 'm.04405l9', 'm.04lp_rz', 'm.04k6wt9', 'm.04nw590', 'm.05crbkx', 'm.044045n', 'm.059047m', 'm.04404z3', 'm.04g5rd_', 'm.04nw2s9', 'm.04404qm', 'm.03q1lvh', 'm.047hrsh', 'm.0440517', 'm.04405dv', 'm.044069t', 'm.044070g', 'm.044060q', 'm.0440563']
+Union:
+[m.044048g] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440571] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440709] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04403k0] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04nw57l] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04406tf] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04404p3] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440695] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0pkygs6] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.05cy75w] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.04405w2] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04405v9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0468s5y] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.09k2zj2] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04406c_] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.012g9h_z] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+            features=[]
+[m.010qt61r] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+            features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0w3n7rw] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04403vw] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.05bp67g] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04405q7] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04406j6] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440497] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04lp_rz] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.04k6wt9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[]
+[m.04nw590] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.05crbkx] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.percentage]
+[m.044060q] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.044045n] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.059047m] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04404z3] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04g5rd_] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04nw2s9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04404qm] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.03q1lvh] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.047hrsh] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440517] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04405dv] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.044069t] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.044070g] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.04405l9] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+[m.0440563] node_type=location.religion_percentage relations=[http://www.w3.org/1999/02/22-rdf-syntax-ns#type, location.religion_percentage.religion, type.object.type]
+           features=[location.religion_percentage.date, location.religion_percentage.percentage]
+Thought: Thought: Sort S5=[m.044048g, m.0440571, m.0440709 …(+39)] by attribute location.religion_percentage.percentage in DESC order to prioritize relevant answers.
+Action: {"name":"OrderBy","args":{"from_set":"S5","attr":"location.religion_percentage.percentage","dir":"DESC"}}
+Observation: Stage progress: 6/11 | expecting Sort -> S6 (uid=s6)
+
+Last action result:
+S6 := OrderBy(S5, attr=location.religion_percentage.percentage, dir=DESC) | size=42
+Samples:
+  1. [m.0pkygs6] type=location.religion_percentage
+  2. [m.09k2zj2] type=location.religion_percentage
+  3. [m.012g9h_z] type=location.religion_percentage
+Plan alignment: OK
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+- S3 | size=1 | hop
+  [m.0468s5y] type=location.religion_percentage
+- S4 | size=1 | hop
+  [m.03_gx] type=base.jewlib.topic name="Agama Yahudi"
+- S5 | size=42 | hop
+  [m.044048g] type=location.religion_percentage; [m.0440571] type=location.religion_percentage
+- S6 | size=42 | OrderBy(S5, attr=location.religion_percentage.percentage, dir=DESC) [latest stage-target]
+  [m.0pkygs6] type=location.religion_percentage; [m.09k2zj2] type=location.religion_percentage
+
+OrderBy results:
+Members (42): m.0pkygs6, m.09k2zj2, m.012g9h_z, m.0w3n7rw, m.05bp67g, m.04k6wt9, m.05cy75w, m.010qt61r …
+Thought: Thought: To progress on "What is the predominant religion where the leader is Ovadia Yosef", forward hop from m.0468s5y, m.04403k0 … via relation location.religion_percentage.religion.
+Action: {"name":"Hop","args":{"src":["m.0468s5y","m.04403k0","m.04406tf","m.0440695","m.04405dv","m.04404p3","m.04404qm","m.0440517","m.05cy75w","m.010qt61r","m.05crbkx","m.059047m","m.04g5rd_","m.03q1lvh","m.044048g","m.0440571","m.0440709","m.04405w2","m.04405v9","m.04406c_","m.04403vw","m.04405q7","m.04406j6","m.0440497","m.04405l9","m.044045n","m.04404z3","m.044069t","m.044070g","m.044060q","m.0440563","m.047hrsh","m.04lp_rz","m.04nw57l","m.04nw2s9","m.04nw590","m.0pkygs6","m.09k2zj2","m.012g9h_z","m.0w3n7rw","m.05bp67g","m.04k6wt9"],"rel":"location.religion_percentage.religion","k":1,"reverse":false}}
+Observation: Stage progress: 7/11 | expecting Hop -> S7 (uid=s7)
+
+Set Registry:
+- S0 | size=? | 
+- S1 | size=1 | hop
+  [m.048bcbz] type=religion.religious_organization_leadership
+- S2 | size=1 | hop
+  [m.03spz] type=base.aareas.schema.earth.sovereign_state name="Israel"
+- S3 | size=1 | hop
+  [m.0468s5y] type=location.religion_percentage
+- S4 | size=1 | hop
+  [m.03_gx] type=base.jewlib.topic name="Agama Yahudi"
+- S5 | size=42 | hop
+  [m.044048g] type=location.religion_percentage; [m.0440571] type=location.religion_percentage
+- S6 | size=42 | OrderBy(S5, attr=location.religion_percentage.percentage, dir=DESC)
+  [m.0pkygs6] type=location.religion_percentage; [m.09k2zj2] type=location.religion_percentage
+
+Hop results via rel=location.religion_percentage.religion (reverse=False):
+✔ from m.0468s5y → 1 hits ['m.03_gx']
+✔ from m.04403k0 → 1 hits ['m.03_gx']
+✔ from m.04406tf → 1 hits ['m.03_gx']
+✔ from m.0440695 → 1 hits ['m.03_gx']
+✔ from m.04405dv → 1 hits ['m.03_gx']
+✔ from m.04404p3 → 1 hits ['m.03_gx']
+✔ from m.04404qm → 1 hits ['m.03_gx']
+✔ from m.0440517 → 1 hits ['m.03_gx']
+✔ from m.05cy75w → 1 hits ['m.03_gx']
+✔ from m.010qt61r → 1 hits ['m.03_gx']
+✔ from m.05crbkx → 1 hits ['m.03_gx']
+✔ from m.059047m → 1 hits ['m.03_gx']
+✔ from m.04g5rd_ → 1 hits ['m.03_gx']
+✔ from m.03q1lvh → 1 hits ['m.03_gx']
+✔ from m.044048g → 1 hits ['m.03_gx']
+✔ from m.0440571 → 1 hits ['m.03_gx']
+✔ from m.0440709 → 1 hits ['m.03_gx']
+✔ from m.04405w2 → 1 hits ['m.03_gx']
+✔ from m.04405v9 → 1 hits ['m.03_gx']
+✔ from m.04406c_ → 1 hits ['m.03_gx']
+✔ from m.04403vw → 1 hits ['m.03_gx']
+✔ from m.04405q7 → 1 hits ['m.03_gx']
+✔ from m.04406j6 → 1 hits ['m.03_gx']
+✔ from m.0440497 → 1 hits ['m.03_gx']
+✔ from m.04405l9 → 1 hits ['m.03_gx']
+✔ from m.044045n → 1 hits ['m.03_gx']
+✔ from m.04404z3 → 1 hits ['m.03_gx']
+✔ from m.044069t → 1 hits ['m.03_gx']
+✔ from m.044070g → 1 hits ['m.03_gx']
+✔ from m.044060q → 1 hits ['m.03_gx']
+✔ from m.0440563 → 1 hits ['m.03_gx']
+✔ from m.047hrsh → 1 hits ['m.03_gx']
+✔ from m.04lp_rz → 1 hits ['m.03_gx']
+✔ from m.04nw57l → 1 hits ['m.03_gx']
+✔ from m.04nw2s9 → 1 hits ['m.03_gx']
+✔ from m.04nw590 → 1 hits ['m.03_gx']
+✔ from m.0pkygs6 → 1 hits ['m.03_gx']
+✔ from m.09k2zj2 → 1 hits ['m.03_gx']
+✔ from m.012g9h_z → 1 hits ['m.03_gx']
+✔ from m.0w3n7rw → 1 hits ['m.03_gx']
+✔ from m.05bp67g → 1 hits ['m.03_gx']
+✔ from m.04k6wt9 → 1 hits ['m.03_gx']
+Union:
+[m.03_gx] node_type=base.jewlib.topic relations=[base.argumentmaps.thing_of_disputed_value.disparagement, base.elbogen.meeting_focus.focus_of, base.jewlib.jewish_studies_field.researchers, base.ontologies.ontology_instance.equivalent_instances, base.popstra.religion.membership, base.schemastaging.context_name.pronunciation, base.symbols.symbolized_concept.symbolized_by, book.book_subject.works, book.periodical_subject.periodicals, broadcast.genre.content, common.topic.article, common.topic.image, common.topic.notable_for, common.topic.notable_types, common.topic.subject_of, common.topic.subjects, common.topic.topic_equivalent_webpage, common.topic.topical_webpage, common.topic.webpage, dataworld.gardening_hint.split_to, education.field_of_study.journals_in_this_discipline, education.field_of_study.students_majoring, exhibitions.exhibition_subject.exhibitions_created_about_this_subject, film.film_subject.films, http://www.w3.org/1999/02/22-rdf-syntax-ns#type, kg.object_profile.prominent_type, media_common.netflix_genre.titles, organization.organization_sector.organizations_in_this_sector, religion.religion.beliefs, religion.religion.branched_into, religion.religion.deities, religion.religion.founding_figures, religion.religion.holidays, religion.religion.includes, religion.religion.is_part_of, religion.religion.notable_figures, religion.religion.number_of_adherents, religion.religion.organizations, religion.religion.places_of_worship, religion.religion.places_of_worship_historical, religion.religion.practices, religion.religion.sacred_sites, religion.religion.texts, religion.religion.types_of_places_of_worship, symbols.namesake.named_after, type.object.type, user.tsegaran.random.taxonomy_subject.entry]
+         features=[http://www.w3.org/2000/01/rdf-schema#label, name:"Agama Yahudi", type.object.name:"Agama Yahudi"]
+
+Do not repeat any of the following actions:
+- {"name":"Hop","args":{"src":["m.0468s5y","m.04403k0","m.04406tf","m.0440695","m.04405dv","m.04404p3","m.04404qm","m.0440517","m.05cy75w","m.010qt61r","m.05crbkx","m.059047m","m.04g5rd_","m.03q1lvh","m.044048g","m.0440571","m.0440709","m.04405w2","m.04405v9","m.04406c_","m.04403vw","m.04405q7","m.04406j6","m.0440497","m.04405l9","m.044045n","m.04404z3","m.044069t","m.044070g","m.044060q","m.0440563","m.047hrsh","m.04lp_rz","m.04nw57l","m.04nw2s9","m.04nw590","m.0pkygs6","m.09k2zj2","m.012g9h_z","m.0w3n7rw","m.05bp67g","m.04k6wt9"],"rel":"location.religion_percentage.religion","k":1,"reverse":false}}
+- {"name":"Hop","args":{"src":["m.0468s5y"],"rel":"location.religion_percentage.religion","k":1,"reverse":false}}
+- {"name":"Hop","args":{"src":["m.03_gx"],"rel":"location.religion_percentage.religion","k":1,"reverse":true}}
+- {"name":"Hop","args":{"src":["m.03spz"],"rel":"location.statistical_region.religions","k":1,"reverse":false}}
+- {"name":"Hop","args":{"src":["m.02qmnw"],"rel":"religion.religious_leader.religious_leadership","k":1,"reverse":false}}
+- {"name":"Hop","args":{"src":["m.048bcbz"],"rel":"religion.religious_organization_leadership.jurisdiction","k":1,"reverse":false}}
+- {"name":"OrderBy","args":{"from_set":"S5","attr":"location.religion_percentage.percentage","dir":"DESC"}}
+- {"name":"RetrieveNode","args":{"keyword":"Ovadia Yosef"}}
+
+Do not repeat any of the following thoughts:
+- Thought: thought: ground the question "what is the predominant religion where the leader is ovadia yosef" by retrieving entity "ovadia yosef (m.02qmnw
+- Thought: thought: sort s5=[m.044048g, m.0440571, m.0440709 …(+39)] by attribute location.religion_percentage.percentage in desc order to prioritize relevant answers
+- Thought: thought: to progress on "what is the predominant religion where the leader is ovadia yosef", forward hop from israel (m.03spz) via relation location.statistical_region.religions
+- Thought: thought: to progress on "what is the predominant religion where the leader is ovadia yosef", forward hop from m.0468s5y via relation location.religion_percentage.religion
+- Thought: thought: to progress on "what is the predominant religion where the leader is ovadia yosef", forward hop from m.0468s5y, m.04403k0 … via relation location.religion_percentage.religion
+- Thought: thought: to progress on "what is the predominant religion where the leader is ovadia yosef", forward hop from m.048bcbz via relation religion.religious_organization_leadership.jurisdiction
+- Thought: thought: to progress on "what is the predominant religion where the leader is ovadia yosef", forward hop from ovadia yosef (m.02qmnw) via relation religion.religious_leader.religious_leadership
+- Thought: thought: to progress on "what is the predominant religion where the leader is ovadia yosef", reverse hop from agama yahudi (m.03_gx) via relation location.religion_percentage.religion
+
+System: Respond with 'Thought: <your thought>' only.
+[CONTRACT–THOUGHT]
+Output exactly ONE line matching: ^Thought: [^\n]+$
+- ONE line only; no JSON/Action/Reflection/Observation or code fences.
+- Planning only. If you can answer now, say you will call `Finish` next (do NOT output JSON here).
+- INCREMENTAL ONLY: smallest next step; do NOT restate or retract earlier content.
+
+Thought: 
+
+Reward: 0.0
+Done: False
+Err code: None
+Phase after: thought

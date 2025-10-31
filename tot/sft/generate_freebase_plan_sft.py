@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -212,32 +213,41 @@ def topk(ids: Sequence[str], k: int) -> List[str]:
 
 
 class PlanRollout:
-    def __init__(self, env: GraphAgentEnv, question: str, qid: str):
+    def __init__(
+        self,
+        env: GraphAgentEnv,
+        question: str,
+        qid: str,
+        text_output_dir: Optional[Path] = None,
+    ):
         self.env = env
         self.agent = env.agent
         self.question = question
         self.qid = qid
         self.sets: Dict[str, List[str]] = {}
         self.records: List[Dict[str, Any]] = []
+        self.text_output_dir = text_output_dir
+        self._question_dir: Optional[Path] = None
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
 
-        if plan_steps and (info.get("phase") == "thought") and not done:
-            obs, info, done = ensure_action_phase(self.env, "Thought: Following planner instructions.")
-
         for idx, step in enumerate(plan_steps):
             if done:
                 break
-            state_before = obs
             action = self._materialise_action(step)
             if action is None:
                 logging.warning("skip step uid=%s kind=%s (unsupported)", step.get("uid"), step.get("kind"))
                 continue
-            next_obs, reward, done, step_info = self.env.step(action)
             thought = self._generate_thought(step, action)
+            if not done:
+                obs, info, done = ensure_action_phase(self.env, thought)
+            if done:
+                break
+            state_before = obs
+            next_obs, reward, done, step_info = self.env.step(action)
             self.records.append(
                 {
                     "qid": self.qid,
@@ -256,8 +266,17 @@ class PlanRollout:
                 }
             )
             obs, info = next_obs, step_info
-            if not done and info.get("phase") == "thought":
-            obs, info, done = ensure_action_phase(self.env, "Thought: Following planner instructions.")
+            self._write_step_log(
+                step_index=idx,
+                step=step,
+                action=action,
+                thought=thought,
+                state_before=state_before,
+                next_state=next_obs,
+                reward=reward,
+                done=done,
+                info=step_info,
+            )
 
     # --- helpers ---------------------------------------------------------
     def _node_label(self, node_id: str) -> str:
@@ -319,8 +338,8 @@ class PlanRollout:
             from_set = top_cfg.get("from_set") or (step.get("requires") or [None])[-1]
             k = int(top_cfg.get("k", 1))
             base = self.sets.get(from_set, [])
-                self.sets[produces] = topk(base, k)
-                return {"name": "TopK", "args": {"from_set": from_set, "k": k}}
+            self.sets[produces] = topk(base, k)
+            return {"name": "TopK", "args": {"from_set": from_set, "k": k}}
 
         if kind == "filter":
             filt_cfg = step.get("filter") or {}
@@ -450,6 +469,64 @@ class PlanRollout:
 
         return "Thought: Execute the planned action to continue solving the question."
 
+    def _ensure_question_dir(self) -> Optional[Path]:
+        if not self.text_output_dir:
+            return None
+        if self._question_dir is None:
+            safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self.qid).strip("_") or "question"
+            qdir = self.text_output_dir / safe
+            qdir.mkdir(parents=True, exist_ok=True)
+            meta_path = qdir / "question.txt"
+            meta_path.write_text(f"Question: {self.question}\n", encoding="utf-8")
+            self._question_dir = qdir
+        return self._question_dir
+
+    def _write_step_log(
+        self,
+        *,
+        step_index: int,
+        step: Dict[str, Any],
+        action: Dict[str, Any],
+        thought: str,
+        state_before: Any,
+        next_state: Any,
+        reward: float,
+        done: bool,
+        info: Dict[str, Any],
+    ) -> None:
+        qdir = self._ensure_question_dir()
+        if qdir is None:
+            return
+        fname = qdir / f"step_{step_index:03d}.txt"
+        nice_thought = thought
+        if isinstance(nice_thought, str) and nice_thought.lower().startswith("thought:"):
+            nice_thought = nice_thought[len("thought:"):].lstrip()
+        if nice_thought:
+            nice_thought = f"Thought: {nice_thought}"
+        else:
+            nice_thought = "Thought: "
+        lines = [
+            f"Question: {self.question}",
+            f"Step index: {step_index}",
+            f"Step uid: {step.get('uid')}",
+            f"Step kind: {step.get('kind')}",
+            "",
+            nice_thought,
+            f"Action: {json.dumps(action, ensure_ascii=False)}",
+            "",
+            "State before:",
+            state_before if isinstance(state_before, str) else json.dumps(state_before, ensure_ascii=False, indent=2),
+            "",
+            "Next state:",
+            next_state if isinstance(next_state, str) else json.dumps(next_state, ensure_ascii=False, indent=2),
+            "",
+            f"Reward: {reward}",
+            f"Done: {done}",
+            f"Err code: {info.get('err_code')}",
+            f"Phase after: {info.get('phase')}",
+        ]
+        fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate Freebase SFT data by replaying planner actions.")
@@ -484,13 +561,15 @@ def main() -> None:
     written = 0
     skipped = 0
 
-    text_handle = args.text_output.open("w", encoding="utf-8") if args.text_output else None
+    text_root: Optional[Path] = None
+    if args.text_output:
+        text_root = args.text_output
+        text_root.mkdir(parents=True, exist_ok=True)
+    text_handle: Optional[Any] = None  # legacy compat; no longer used
 
     try:
         fout = out_path.open("w", encoding="utf-8")
     except Exception as exc:
-        if text_handle:
-            text_handle.close()
         raise exc
 
     with fout:
@@ -510,7 +589,12 @@ def main() -> None:
                 skipped += 1
                 continue
 
-            rollout = PlanRollout(env, sample.question, str(sample.qid))
+            rollout = PlanRollout(
+                env,
+                sample.question,
+                str(sample.qid),
+                text_output_dir=text_root,
+            )
             rollout.run(plan_steps)
             if not rollout.records:
                 skipped += 1
@@ -519,19 +603,6 @@ def main() -> None:
             for rec in rollout.records:
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
             written += len(rollout.records)
-
-            if text_handle:
-                qid = rollout.records[0]["qid"]
-                text_handle.write(f"Question [{qid}]: {sample.question}\n")
-                text_handle.write(f"Plan steps: {len(plan_steps)} | Recorded actions: {len(rollout.records)}\n")
-                for rec in rollout.records:
-                    text_handle.write(
-                        f"  Step {rec['step_index']} ({rec['step_kind']} uid={rec['step_uid']}):\n"
-                        f"    Thought: {rec['thought']}\n"
-                        f"    Action: {json.dumps(rec['action'], ensure_ascii=False)}\n"
-                        f"    Done={rec['done']} Reward={rec['reward']} Err={rec['err_code']}\n"
-                    )
-                text_handle.write("\n")
 
             if processed % max(1, args.log_every) == 0:
                 logging.info(
@@ -549,8 +620,6 @@ def main() -> None:
         skipped,
         out_path,
     )
-    if text_handle:
-        text_handle.close()
 
 
 if __name__ == "__main__":
