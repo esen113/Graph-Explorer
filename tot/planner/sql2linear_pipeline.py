@@ -22,18 +22,28 @@ sql2linear_pipeline.py — SPARQL 原生线性 plan + “极简 Gate” 可见 p
 
 from __future__ import annotations
 from dataclasses import dataclass, field
+from pathlib import Path
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple, Set
 
-from .linear_plan_generator import convert_minimal_to_stage_steps, _load_property_types as _lp_load_property_types
+from .linear_plan_generator import (
+    convert_minimal_to_stage_steps,
+    _load_property_types as _lp_load_property_types,
+    _load_reverse_map,
+)
 import re
 import collections
 
 # ==============================
 # 0) 目录/渲染辅助
 # ==============================
+def _default_reverse_map() -> Dict[str, str]:
+    return dict(_load_reverse_map())
+
+
 @dataclass
 class GraphCatalog:
-    reverse_map: Dict[str, str] = field(default_factory=dict)   # 渲染 ReverseHop → ForwardHop
+    reverse_map: Dict[str, str] = field(default_factory=_default_reverse_map)  # 渲染 ReverseHop → ForwardHop
     type_predicate: str = "common.topic.notable_types"
     name_predicate: str = "type.object.name"
 
@@ -410,6 +420,7 @@ def _new_sid(counter: Dict[str,int]) -> str:
 
 def _is_mid(x: str) -> bool: return isinstance(x,str) and (x.startswith("ns:m.") or x.startswith("ns:g."))
 def _mid_val(x: str) -> str: return x.replace("ns:","") if x.startswith("ns:") else x
+def _strip_ns_prefix(x: str) -> str: return x[3:] if x.startswith("ns:") else x
 def _is_var(x: str) -> bool: return isinstance(x,str) and x.startswith("?")
 def _first_var_in_expr(expr: str) -> Optional[str]:
     m = re.search(r"\?[A-Za-z0-9_]+", expr or ""); return m.group(0) if m else None
@@ -447,6 +458,80 @@ def _extract_var_lit_filters(filters: List[FilterAST]) -> List[Tuple[str,str,str
             elif op == ">=": op = "<="
             out.append((m.group(3), op, m.group(1))); continue
     return out
+
+# ----- Freebase ontology 辅助：识别“类型谓词” -----
+_ONTOLOGY_DIR = (Path(__file__).resolve().parent.parent / "ontology")
+_FB_ROLES_PATH = _ONTOLOGY_DIR / "fb_roles.tsv"
+_FB_TYPES_PATH = _ONTOLOGY_DIR / "fb_types.tsv"
+_TYPE_KEYWORDS = ("type", "category", "classification", "degree", "kind", "genre", "status")
+_TYPE_META_ROOTS = {"common.topic", "type.type"}
+
+@lru_cache(maxsize=1)
+def _load_property_range_map() -> Dict[str, str]:
+    mapping: Dict[str, str] = {}
+    if not _FB_ROLES_PATH.exists():
+        return mapping
+    with _FB_ROLES_PATH.open(encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            cols = line.split()
+            if len(cols) != 3:
+                continue
+            _, prop, rng = cols
+            mapping[prop] = rng
+    return mapping
+
+@lru_cache(maxsize=1)
+def _load_type_parent_map() -> Dict[str, Set[str]]:
+    parents: Dict[str, Set[str]] = collections.defaultdict(set)
+    if not _FB_TYPES_PATH.exists():
+        return parents
+    with _FB_TYPES_PATH.open(encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            cols = line.split()
+            if len(cols) >= 3 and cols[1] == "meta.subclassOf":
+                parents[cols[0]].add(cols[2])
+    return parents
+
+@lru_cache(maxsize=None)
+def _type_ancestors(type_id: str) -> Set[str]:
+    parents = _load_type_parent_map()
+    if not parents:
+        return {type_id}
+    res: Set[str] = set()
+    stack: List[str] = [type_id]
+    while stack:
+        cur = stack.pop()
+        if cur in res:
+            continue
+        res.add(cur)
+        stack.extend(parents.get(cur, ()))
+    return res
+
+def _is_probable_type_predicate(predicate: str) -> bool:
+    pred_clean = _strip_ns_prefix(predicate)
+    range_map = _load_property_range_map()
+    range_type = range_map.get(pred_clean)
+    if not range_type:
+        return False
+
+    ancestors = _type_ancestors(range_type)
+    non_meta = {a for a in ancestors if a not in _TYPE_META_ROOTS and a != range_type}
+    if non_meta:
+        return False
+
+    last_token = pred_clean.split(".")[-1]
+    range_token = range_type.split(".")[-1]
+    has_keyword = any(kw in last_token for kw in _TYPE_KEYWORDS) or any(kw in range_token for kw in _TYPE_KEYWORDS)
+    if not has_keyword and range_type not in {"type.type"}:
+        return False
+
+    return True
 
 @dataclass
 class BuildCtx:
@@ -556,6 +641,7 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
     var_edges: List[Tuple[str,str,str]] = []        # (u, pred, v)
     var_from_pred: Dict[str,str] = {}               # ?x p ?v  ->  {?v: p}
     literal_triples: List[Tuple[str,str,str]] = []  # (s, pred, lit_str)
+    enum_triples: List[Tuple[str,str,str]] = []     # (s, pred, mid)
     value_to_owner: Dict[str, Tuple[str,str]] = {}  # ?valVar -> (ownerVar, ownerPred)
 
     for (s,p,o) in triples:
@@ -563,6 +649,9 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
             anchors.append((s,p,"fwd",o))
             if s == target: var_from_pred[o] = p
         elif _is_var(s) and _is_mid(o):
+            if _is_probable_type_predicate(p):
+                enum_triples.append((s, p, o))
+                continue
             anchors.append((o,p,"rev",s))
         elif _is_var(s) and _is_var(o):
             var_edges.append((s,p,o))
@@ -628,6 +717,35 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
         out_alias = u
     elif len(branch_out_aliases) == 1:
         out_alias = branch_out_aliases[0]
+
+    # —— 类型常量约束：直接 Filter —— 
+    if out_alias:
+        for (s, q_pred, mid) in enum_triples:
+            filter_args = {"attr": q_pred, "op": "==", "value": mid}
+            if s == target:
+                nf = _new_sid(counter)
+                steps.append(Step("FILTER", filter_args, nf, [out_alias]))
+                out_alias = nf
+            elif _is_var(s):
+                path = bfs_path(target, s)
+                if not path:
+                    continue
+                cur = out_alias
+                for (pp, dd) in path:
+                    nb = _new_sid(counter)
+                    steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
+                    cur = nb
+                nf = _new_sid(counter)
+                steps.append(Step("FILTER", filter_args, nf, [cur]))
+                back = nf
+                for (pp, dd) in reversed(path):
+                    nb = _new_sid(counter)
+                    rev = "rev" if dd == "fwd" else "fwd"
+                    steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back]))
+                    back = nb
+                ni = _new_sid(counter)
+                steps.append(Step("INTERSECT", {"sets": [out_alias, back]}, ni, [out_alias, back]))
+                out_alias = ni
 
     # —— 三元组对象字面量：半连接模板 / 直接 FILTER —— 
     if out_alias:
@@ -801,7 +919,12 @@ def render_visible_text(steps: List[Step], catalog: GraphCatalog, *,
         elif op == "NODE_FEATURE":
             arg_str = f"\"{args.get('attr')}\", scope={args.get('scope', 'to')}"
         elif op == "FILTER":
-            v = str(args.get("value")).replace('"', '\\"')
+            raw_val = args.get("value")
+            if isinstance(raw_val, str) and raw_val.startswith("ns:"):
+                display_val = args.get("value_label") or _mid_val(raw_val)
+            else:
+                display_val = raw_val
+            v = str(display_val).replace('"', '\\"')
             arg_str = f"\"{args.get('attr')}\", \"{args.get('op')}\", \"{v}\""
         else:
             kv = [f"{k}={v}" for k, v in args.items()]
