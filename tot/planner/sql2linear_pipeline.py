@@ -432,6 +432,7 @@ def _strip_literal(o: str) -> Optional[str]:
 # —— 从 FILTER 中抽取 “变量 vs 字面量” 比较（含 xsd:*()）——
 _VAR = r"\?[A-Za-z0-9_]+"
 _LIT = r'"[^"]*"(?:\^\^xsd:[A-Za-z:]+|@[A-Za-z\-]+)?'
+_NUM = r'-?\d+(?:\.\d+)?'
 _CAST = r"xsd:[A-Za-z_]+\s*\(\s*(?P<var>%s)\s*\)" % _VAR
 
 def _extract_var_lit_filters(filters: List[FilterAST]) -> List[Tuple[str,str,str]]:
@@ -443,13 +444,36 @@ def _extract_var_lit_filters(filters: List[FilterAST]) -> List[Tuple[str,str,str
         m = re.search(rf"({_CAST})\s*(=|!=|<=|>=|<|>)\s*({_LIT})", expr, re.I)
         if m:
             out.append((m.group("var"), m.group(2), m.group(3))); continue
+        m = re.search(rf"({_CAST})\s*(=|!=|<=|>=|<|>)\s*({_NUM})", expr, re.I)
+        if m:
+            groups = m.groups()
+            op = groups[-2]
+            lit = groups[-1]
+            out.append((m.group("var"), op, lit)); continue
         m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*xsd:[A-Za-z_]+\(\s*({_LIT})\s*\)", expr, re.I)
         if m:
             out.append((m.group(1), m.group(2), m.group(3))); continue
+        m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*xsd:[A-Za-z_]+\(\s*({_NUM})\s*\)", expr, re.I)
+        if m:
+            groups = m.groups()
+            op = groups[-2]
+            lit = groups[-1]
+            out.append((m.group(1), op, lit)); continue
         m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*({_LIT})", expr, re.I)
         if m:
             out.append((m.group(1), m.group(2), m.group(3))); continue
+        m = re.search(rf"({_VAR})\s*(=|!=|<=|>=|<|>)\s*({_NUM})", expr, re.I)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3))); continue
         m = re.search(rf"({_LIT})\s*(=|!=|<=|>=|<|>)\s*({_VAR})", expr, re.I)
+        if m:
+            op = m.group(2)
+            if op == "<": op = ">"
+            elif op == ">": op = "<"
+            elif op == "<=": op = ">="
+            elif op == ">=": op = "<="
+            out.append((m.group(3), op, m.group(1))); continue
+        m = re.search(rf"({_NUM})\s*(=|!=|<=|>=|<|>)\s*({_VAR})", expr, re.I)
         if m:
             op = m.group(2)
             if op == "<": op = ">"
@@ -539,6 +563,7 @@ class BuildCtx:
     steps: List[Step]
     const_pool: Dict[str,str] = field(default_factory=dict)   # mid -> alias
     post_diff_set: Set[str] = field(default_factory=set)      # mids（不带 ns:）
+    used_var_edges: Set[Tuple[str,str,str]] = field(default_factory=set)  # 已使用的变量边（subject,predicate,object）
 
     def get_const_alias(self, mid: str) -> str:
         m = _mid_val(mid)
@@ -660,22 +685,26 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
         elif o.startswith('"'):
             literal_triples.append((s,p,o))
 
-    def bfs_path(src: str, dst: str) -> Optional[List[Tuple[str,str]]]:
+    def bfs_path(src: str, dst: str) -> Optional[List[Tuple[str,str,Tuple[str,str,str]]]]:
         adj = collections.defaultdict(list)
         for u,pp,v in var_edges:
-            adj[u].append((v,pp,"fwd")); adj[v].append((u,pp,"rev"))
+            edge_key = (u, pp, v)
+            adj[u].append((v,pp,"fwd",edge_key))
+            adj[v].append((u,pp,"rev",edge_key))
         q = collections.deque([src]); prev={src:None}; pe={}
         while q:
             u=q.popleft()
             if u==dst: break
-            for (w,pp,dd) in adj.get(u,[]):
+            neighbors = adj.get(u,[])
+            neighbors = sorted(neighbors, key=lambda item: (item[3] in ctx.used_var_edges))
+            for (w,pp,dd,edge_key) in neighbors:
                 if w in prev: continue
-                prev[w]=u; pe[(u,w)]=(pp,dd); q.append(w)
+                prev[w]=u; pe[(u,w)]=(pp,dd,edge_key); q.append(w)
         if dst not in prev: return None
         seq=[]; cur=dst
         while prev[cur] is not None:
-            u=prev[cur]; pp,dd=pe[(u,cur)]
-            seq.append((pp,dd)); cur=u
+            u=prev[cur]; pp,dd,edge_key=pe[(u,cur)]
+            seq.append((pp,dd,edge_key)); cur=u
         seq.reverse(); return seq
 
     # 常量互斥收集（全部放到尾部一次 DIFF）
@@ -694,9 +723,10 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
         if cur_var != target:
             path = bfs_path(cur_var, target)
             if path:
-                for (pp,dd) in path:
+                for (pp,dd,edge_key) in path:
                     nb = _new_sid(counter)
                     steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur_alias]))
+                    ctx.used_var_edges.add(edge_key)
                     cur_alias = nb
         branch_out_aliases.append(cur_alias)
 
@@ -731,14 +761,14 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                 if not path:
                     continue
                 cur = out_alias
-                for (pp, dd) in path:
+                for (pp, dd, _) in path:
                     nb = _new_sid(counter)
                     steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
                     cur = nb
                 nf = _new_sid(counter)
                 steps.append(Step("FILTER", filter_args, nf, [cur]))
                 back = nf
-                for (pp, dd) in reversed(path):
+                for (pp, dd, _) in reversed(path):
                     nb = _new_sid(counter)
                     rev = "rev" if dd == "fwd" else "fwd"
                     steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back]))
@@ -760,12 +790,12 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                 path = bfs_path(target, s)
                 if not path: continue
                 cur = out_alias
-                for (pp,dd) in path:
+                for (pp,dd,_) in path:
                     nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
                 nf=_new_sid(counter)
                 steps.append(Step("FILTER", {"attr": q_pred, "op":"==", "value": lit_val}, nf, [cur]))
                 back=nf
-                for (pp,dd) in reversed(path):
+                for (pp,dd,_) in reversed(path):
                     nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
                     steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
                 ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
@@ -785,11 +815,11 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                 path = bfs_path(target, owner)
                 if not path: continue
                 cur = out_alias
-                for (pp,dd) in path:
+                for (pp,dd,_) in path:
                     nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
                 nf=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [cur]))
                 back=nf
-                for (pp,dd) in reversed(path):
+                for (pp,dd,_) in reversed(path):
                     nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
                     steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
                 ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
@@ -806,12 +836,12 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                 path = bfs_path(target, owner)
                 if not path: continue
                 cur = out_alias
-                for (pp,dd) in path:
+                for (pp,dd,_) in path:
                     nb = _new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur = nb
                 nf = _new_sid(counter)
                 steps.append(Step("FILTER", {"attr":"overlap", "op":"", "value": (start_pred, end_pred, L, R)}, nf, [cur]))
                 back = nf
-                for (pp,dd) in reversed(path):
+                for (pp,dd,_) in reversed(path):
                     nb = _new_sid(counter); rev = "rev" if dd=="fwd" else "fwd"
                     steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back = nb
                 ni = _new_sid(counter)
@@ -832,11 +862,11 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                 path = bfs_path(target, owner)
                 if path:
                     cur = out_alias
-                    for (pp,dd) in path:
+                    for (pp,dd,_) in path:
                         nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
                     so=_new_sid(counter); steps.append(Step("ORDER_BY", {"attr": owner_pred, "dir": dir_}, so, [cur]))
                     back=so
-                    for (pp,dd) in reversed(path):
+                    for (pp,dd,_) in reversed(path):
                         nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
                         steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
                     si=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, si, [out_alias, back])); out_alias=si
