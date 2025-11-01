@@ -244,28 +244,32 @@ class PlanRollout:
                 logging.warning("skip step uid=%s kind=%s (unsupported)", step.get("uid"), step.get("kind"))
                 continue
             thought = self._generate_thought(step, action)
+            needs_thought = not done and (info or {}).get("phase") == "thought"
+            if needs_thought:
+                self._append_sft_record(
+                    step_index=idx,
+                    phase="thought",
+                    state=obs,
+                    action_text=thought,
+                    step_kind=step.get("kind"),
+                )
             if not done:
                 obs, info, done = ensure_action_phase(self.env, thought)
             if done:
                 break
-            state_before = obs
+            state_before_action = obs
+            action_text = json.dumps(action, ensure_ascii=False)
             next_obs, reward, done, step_info = self.env.step(action)
-            self.records.append(
-                {
-                    "qid": self.qid,
-                    "question": self.question,
-                    "step_index": idx,
-                    "step_uid": step.get("uid"),
-                    "step_kind": step.get("kind"),
-                    "thought": thought,
-                    "state": state_before,
-                    "action": action,
-                    "next_state": next_obs,
-                    "reward": reward,
-                    "done": bool(done),
-                    "err_code": step_info.get("err_code"),
-                    "phase_after": step_info.get("phase"),
-                }
+            self._append_sft_record(
+                step_index=idx,
+                phase="action",
+                state=state_before_action,
+                action_text=action_text,
+                step_kind=step.get("kind"),
+                action_json=action,
+                reward=reward,
+                done=done,
+                err_code=step_info.get("err_code"),
             )
             obs, info = next_obs, step_info
             self._write_step_log(
@@ -273,7 +277,7 @@ class PlanRollout:
                 step=step,
                 action=action,
                 thought=thought,
-                state_before=state_before,
+                state_before=state_before_action,
                 next_state=next_obs,
                 reward=reward,
                 done=done,
@@ -419,6 +423,44 @@ class PlanRollout:
         if clean[-1] not in ".!?":
             clean += "."
         return f"Thought: {clean}"
+    
+    def _stringify_state(self, state: Any) -> str:
+        if isinstance(state, str):
+            return state
+        return json.dumps(state, ensure_ascii=False)
+
+    def _append_sft_record(
+        self,
+        *,
+        step_index: int,
+        phase: str,
+        state: Any,
+        action_text: str,
+        step_kind: Optional[str] = None,
+        action_json: Optional[Dict[str, Any]] = None,
+        reward: Optional[float] = None,
+        done: Optional[bool] = None,
+        err_code: Optional[Any] = None,
+    ) -> None:
+        record: Dict[str, Any] = {
+            "qid": self.qid,
+            "question": self.question,
+            "step_index": step_index,
+            "phase": phase,
+            "state": self._stringify_state(state),
+            "action": action_text,
+        }
+        if step_kind is not None:
+            record["step_kind"] = step_kind
+        if action_json is not None:
+            record["action_json"] = action_json
+        if reward is not None:
+            record["reward"] = reward
+        if done is not None:
+            record["done"] = bool(done)
+        if err_code is not None:
+            record["err_code"] = err_code
+        self.records.append(record)
 
     def _materialise_action(self, step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         kind = step.get("kind")
