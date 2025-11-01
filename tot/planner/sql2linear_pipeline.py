@@ -748,14 +748,27 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
     elif len(branch_out_aliases) == 1:
         out_alias = branch_out_aliases[0]
 
-    # —— 类型常量约束：直接 Filter —— 
+    # —— 类型常量约束：Hop → Filter(id) → ReverseHop —— 
     if out_alias:
         for (s, q_pred, mid) in enum_triples:
-            filter_args = {"attr": q_pred, "op": "==", "value": mid}
+            if not q_pred:
+                continue
             if s == target:
-                nf = _new_sid(counter)
-                steps.append(Step("FILTER", filter_args, nf, [out_alias]))
-                out_alias = nf
+                hop_alias = _new_sid(counter)
+                steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [out_alias]))
+                filtered_alias = _new_sid(counter)
+                steps.append(
+                    Step("FILTER", {"attr": "id", "op": "==", "value": mid}, filtered_alias, [hop_alias])
+                )
+                back_alias = _new_sid(counter)
+                steps.append(
+                    Step("HOP", {"pred": q_pred, "direction": "rev"}, back_alias, [filtered_alias])
+                )
+                intersect_alias = _new_sid(counter)
+                steps.append(
+                    Step("INTERSECT", {"sets": [out_alias, back_alias]}, intersect_alias, [out_alias, back_alias])
+                )
+                out_alias = intersect_alias
             elif _is_var(s):
                 path = bfs_path(target, s)
                 if not path:
@@ -765,17 +778,26 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                     nb = _new_sid(counter)
                     steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
                     cur = nb
-                nf = _new_sid(counter)
-                steps.append(Step("FILTER", filter_args, nf, [cur]))
-                back = nf
+                hop_alias = _new_sid(counter)
+                steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [cur]))
+                filtered_alias = _new_sid(counter)
+                steps.append(
+                    Step("FILTER", {"attr": "id", "op": "==", "value": mid}, filtered_alias, [hop_alias])
+                )
+                back_alias = _new_sid(counter)
+                steps.append(
+                    Step("HOP", {"pred": q_pred, "direction": "rev"}, back_alias, [filtered_alias])
+                )
                 for (pp, dd, _) in reversed(path):
                     nb = _new_sid(counter)
                     rev = "rev" if dd == "fwd" else "fwd"
-                    steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back]))
-                    back = nb
-                ni = _new_sid(counter)
-                steps.append(Step("INTERSECT", {"sets": [out_alias, back]}, ni, [out_alias, back]))
-                out_alias = ni
+                    steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back_alias]))
+                    back_alias = nb
+                intersect_alias = _new_sid(counter)
+                steps.append(
+                    Step("INTERSECT", {"sets": [out_alias, back_alias]}, intersect_alias, [out_alias, back_alias])
+                )
+                out_alias = intersect_alias
 
     # —— 三元组对象字面量：半连接模板 / 直接 FILTER —— 
     if out_alias:

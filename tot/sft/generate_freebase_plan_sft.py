@@ -228,6 +228,8 @@ class PlanRollout:
         self.records: List[Dict[str, Any]] = []
         self.text_output_dir = text_output_dir
         self._question_dir: Optional[Path] = None
+        self._question_hint = (question or "").strip().rstrip("?")
+        self._value_label_cache: Dict[str, str] = {}
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         obs = self.env.obs
@@ -293,6 +295,131 @@ class PlanRollout:
         suffix = "" if len(nodes) <= limit else f" …(+{len(nodes)-limit})"
         return f"{set_name}=[{', '.join(labels)}{suffix}]"
 
+    def _normalize_mid(self, value: str) -> str:
+        val = str(value or "").strip()
+        if val.startswith("ns:"):
+            val = val[3:]
+        return val
+
+    def _value_label(self, value: str) -> Optional[str]:
+        mid = self._normalize_mid(value)
+        if not mid.startswith(("m.", "g.")):
+            return None
+        if mid in self._value_label_cache:
+            return self._value_label_cache[mid]
+        label = fetch_name(self.agent.gfunc, mid)
+        if label:
+            self._value_label_cache[mid] = label
+            return label
+        return None
+
+    def _format_value(self, attr: Optional[str], value: Any) -> str:
+        if isinstance(value, str):
+            label = self._value_label(value)
+            mid = self._normalize_mid(value)
+            if label and label != mid:
+                return f'"{label}" ({mid})'
+            if mid.startswith(("m.", "g.")):
+                return mid
+            return f'"{value}"'
+        if isinstance(value, (int, float)):
+            return str(value)
+        return json.dumps(value, ensure_ascii=False)
+
+    def _relation_hint(self, rel: str, reverse: bool) -> str:
+        if not rel:
+            return "the relation"
+        direction = "reverse " if reverse else ""
+        return f"{direction}{rel}"
+
+    def _describe_retrieve(self, action: Dict[str, Any]) -> str:
+        keyword = action.get("args", {}).get("keyword") or ""
+        return (
+            f'Ground the question "{self._question_hint}" by retrieving entity "{keyword}".'
+            if keyword
+            else f'Ground the question "{self._question_hint}" by retrieving the main entity.'
+        )
+
+    def _describe_hop(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        rel = args.get("rel", "")
+        reverse = bool(args.get("reverse", False))
+        src_ids = args.get("src") or []
+        if src_ids:
+            src_preview = ", ".join(self._node_label(n) for n in src_ids[:2])
+            if len(src_ids) > 2:
+                src_preview += " …"
+        else:
+            src_preview = "current candidates"
+        hint = self._relation_hint(rel, reverse)
+        return f'Traverse {hint} starting from {src_preview} to reach new candidates.'
+
+    def _describe_filter(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        from_set = args.get("from_set")
+        attr = args.get("attr")
+        op = args.get("op", "==")
+        value = args.get("value")
+        from_text = self._set_preview(from_set) if from_set else "current candidates"
+        if attr in {"id", "mid", "node_id"}:
+            mid = self._normalize_mid(str(value))
+            label = self._value_label(value) if isinstance(value, str) else None
+            if label:
+                return (
+                    f'Keep nodes in {from_text} whose identifiers match "{label}" ({mid}).'
+                )
+            return f"Keep nodes in {from_text} whose identifier {op} {mid}."
+        formatted_value = self._format_value(attr, value)
+        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}."
+
+    def _describe_order(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        attr = args.get("attr")
+        direction = str(args.get("dir", "ASC")).upper()
+        from_set = args.get("from_set")
+        from_text = self._set_preview(from_set) if from_set else "current candidates"
+        return (
+            f"Sort {from_text} by {attr} in {direction} order to align with the question."
+        )
+
+    def _describe_topk(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        k = int(args.get("k", 1))
+        from_set = args.get("from_set")
+        from_text = self._set_preview(from_set) if from_set else "the sorted candidates"
+        return f"Keep the top {k} entries from {from_text} to focus on the most relevant nodes."
+
+    def _describe_set_op(self, name: str, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        sets = args.get("sets") or []
+        previews = [self._set_preview(s) for s in sets]
+        joined = ", ".join(previews)
+        if name == "Union":
+            return f"Combine sets {joined} to gather all supporting candidates."
+        if name == "Intersect":
+            return f"Keep the overlap of sets {joined} so only jointly supported nodes remain."
+        return f"Remove later sets from {joined} to eliminate already-handled nodes."
+
+    def _describe_node_feature(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        ids = args.get("ids") or []
+        attr = args.get("attr")
+        if ids:
+            labels = ", ".join(self._node_label(n) for n in ids[:2])
+            if len(ids) > 2:
+                labels += " …"
+        else:
+            labels = "the target node"
+        return f"Read attribute {attr} from {labels} to answer the question."
+
+    def _wrap_thought(self, text: str) -> str:
+        clean = (text or "").strip()
+        if not clean:
+            clean = "Execute the planned action to continue solving the question."
+        if clean[-1] not in ".!?":
+            clean += "."
+        return f"Thought: {clean}"
+
     def _materialise_action(self, step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         kind = step.get("kind")
         produces = step.get("produces")
@@ -350,6 +477,10 @@ class PlanRollout:
             base = self.sets.get(from_set, [])
             filtered = compute_filter(self.agent.gfunc, base, attr, op, value)
             self.sets[produces] = filtered
+            if isinstance(value, str):
+                label = self._value_label(value)
+                if label:
+                    self._value_label_cache[self._normalize_mid(value)] = label
             return {"name": "Filter", "args": {"from_set": from_set, "attr": attr, "op": op, "value": value}}
 
         if kind in {"union", "intersect", "diff"}:
@@ -391,83 +522,24 @@ class PlanRollout:
 
     def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any]) -> str:
         name = action.get("name")
-        args = action.get("args", {})
-        question_hint = self.question.strip().rstrip("?")
-
+        text: Optional[str] = None
         if name == "RetrieveNode":
-            keyword = args.get("keyword") or ""
-            anchor_id = (step.get("retrieve") or {}).get("anchor_id")
-            anchor_label = self._node_label(anchor_id) if anchor_id else keyword
-            return f'Thought: Ground the question "{question_hint}" by retrieving entity "{anchor_label}".'
-
-        if name == "Hop":
-            rel = args.get("rel", "")
-            reverse = bool(args.get("reverse", False))
-            dir_text = "reverse" if reverse else "forward"
-            src_ids = args.get("src") or []
-            if src_ids:
-                src_preview = ", ".join(self._node_label(n) for n in src_ids[:2])
-                if len(src_ids) > 2:
-                    src_preview += " …"
-                src_text = f"from {src_preview}"
-            else:
-                src_text = "from current candidates"
-            return (
-                f'Thought: To progress on "{question_hint}", {dir_text} hop {src_text} '
-                f'via relation {rel}.'
-            )
-
-        if name == "OrderBy":
-            attr = args.get("attr")
-            direction = str(args.get("dir", "ASC")).upper()
-            from_set = args.get("from_set")
-            from_text = self._set_preview(from_set) if from_set else "current candidates"
-            return (
-                f"Thought: Sort {from_text} by attribute {attr} in {direction} order "
-                f"to prioritize relevant answers."
-            )
-
-        if name == "TopK":
-            k = int(args.get("k", 1))
-            from_set = args.get("from_set")
-            from_text = self._set_preview(from_set) if from_set else "the sorted candidates"
-            return (
-                f"Thought: Take the top {k} entries from {from_text} to narrow down the answer set."
-            )
-
-        if name == "Filter":
-            from_set = args.get("from_set")
-            attr = args.get("attr")
-            op = args.get("op")
-            val = args.get("value")
-            from_text = self._set_preview(from_set) if from_set else "current candidates"
-            return (
-                f"Thought: Filter {from_text} keeping nodes where {attr} {op} {val}."
-            )
-
-        if name in {"Union", "Intersect", "Diff"}:
-            sets = args.get("sets") or []
-            set_text = ", ".join(self._set_preview(s) for s in sets)
-            op_desc = {
-                "Union": "combine",
-                "Intersect": "keep common elements of",
-                "Diff": "subtract later sets from",
-            }[name]
-            return f"Thought: {op_desc.capitalize()} sets {set_text} to refine candidates."
-
-        if name == "NodeFeature":
-            ids = args.get("ids") or []
-            attr = args.get("attr")
-            if ids:
-                labels = ", ".join(self._node_label(n) for n in ids[:2])
-                if len(ids) > 2:
-                    labels += " …"
-                target = labels
-            else:
-                target = "the selected node"
-            return f"Thought: Read attribute {attr} from {target} to form the final answer."
-
-        return "Thought: Execute the planned action to continue solving the question."
+            text = self._describe_retrieve(action)
+        elif name == "Hop":
+            text = self._describe_hop(action)
+        elif name == "Filter":
+            text = self._describe_filter(action)
+        elif name == "OrderBy":
+            text = self._describe_order(action)
+        elif name == "TopK":
+            text = self._describe_topk(action)
+        elif name in {"Union", "Intersect", "Diff"}:
+            text = self._describe_set_op(name, action)
+        elif name == "NodeFeature":
+            text = self._describe_node_feature(action)
+        if not text:
+            text = "Execute the planned action to continue solving the question."
+        return self._wrap_thought(text)
 
     def _ensure_question_dir(self) -> Optional[Path]:
         if not self.text_output_dir:

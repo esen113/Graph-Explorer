@@ -973,6 +973,12 @@ class GraphAgent:
             mid = self._normalize_member_id(mid_raw)
             if not mid:
                 continue
+            if attr_clean in {"id", "mid", "node_id"}:
+                display_vals = [mid]
+                cache.setdefault(mid, {})[attr_clean] = display_vals
+                st.setdefault("last_features_map", {}).setdefault(mid, set()).add(attr)
+                lines.append(f"[{mid}] {attr}: {', '.join(display_vals)}")
+                continue
             per_mid = cache.setdefault(mid, {})
             if attr_clean in per_mid:
                 display_vals = per_mid[attr_clean]

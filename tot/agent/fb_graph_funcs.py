@@ -198,6 +198,19 @@ def _get_from_record_or_node(
     - 记录：优先 mid_features[predicate]，其次 to_features[predicate]（必要时懒加载）。
     - 节点：读取该节点 features[predicate]。
     """
+    pred_clean = str(predicate or "").strip()
+    if pred_clean in ("id", "mid", "node_id"):
+        if isinstance(item, dict):
+            if "to" in item and item["to"] is not None:
+                return str(item["to"])
+            if "src" in item and item["src"] is not None:
+                return str(item["src"])
+            if "id" in item and item["id"] is not None:
+                return str(item["id"])
+            return None
+        if item is None:
+            return None
+        return str(item)
     if isinstance(item, dict):
         if predicate in ("edge", "pred"):
             val = item.get(predicate)
