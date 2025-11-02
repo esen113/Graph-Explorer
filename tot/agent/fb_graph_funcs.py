@@ -867,9 +867,13 @@ class FBGraphFuncs:
             return kept
 
         out: Set[str] = set()
+        id_like_keys = {"id", "mid", "node_id"}
         for nid in set(map(str, items)):
-            data = self._get_node_data(nid) or {}
-            lhs = (data.get("features") or {}).get(pred)
+            if pred in id_like_keys:
+                lhs = nid.replace("ns:", "") if nid.startswith("ns:") else nid
+            else:
+                data = self._get_node_data(nid) or {}
+                lhs = (data.get("features") or {}).get(pred)
             if _op_compare(lhs, op, value):
                 out.add(nid)
         return out
