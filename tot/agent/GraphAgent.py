@@ -1052,12 +1052,16 @@ class GraphAgent:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])
             attr_samples_after = self._ensure_filter_attr_exposed(st, members, attr_name)
+            if isinstance(raw_value, str):
+                spec_value = raw_value
+            else:
+                spec_value = mid_value
             actual.update(
                 {
                     "from_set": from_set,
                     "attr": attr_name,
                     "op": args_local.get("op"),
-                    "value": mid_value,
+                    "value": spec_value,
                     "src_ids": self._first_ids(base_members),
                     "members": members,
                 }
@@ -1067,6 +1071,7 @@ class GraphAgent:
                 meta_patch["value_label"] = label_value
             actual["value_mid"] = mid_value
             meta_patch["value_mid"] = mid_value
+            meta_patch["value"] = spec_value
             meta_patch["members"] = members
             meta_patch["requires"] = [str(from_set)]
             value_present = True
