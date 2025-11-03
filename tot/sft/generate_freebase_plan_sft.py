@@ -140,7 +140,25 @@ def compute_filter(
     value: Any,
 ) -> List[str]:
     out: List[str] = []
+    attr_key = (attr or "").strip().lower()
+    normalized_value = value
+    if isinstance(value, str):
+        normalized_value = value.strip()
+        if normalized_value.startswith("ns:"):
+            normalized_value = normalized_value[3:]
+
     for nid in node_ids:
+        nid_norm = nid
+        if isinstance(nid_norm, str) and nid_norm.startswith("ns:"):
+            nid_norm = nid_norm[3:]
+        if attr_key in {"id", "mid", "node_id"} or attr_key.endswith(".id"):
+            if not isinstance(normalized_value, str):
+                continue
+            lhs = nid_norm
+            rhs = normalized_value
+            if lhs == rhs:
+                out.append(nid_norm if attr_key == "id" else nid)
+            continue
         try:
             val = gfunc.get_feature(nid, attr)
         except Exception:
@@ -322,6 +340,7 @@ class PlanRollout:
                 done=done,
                 info=step_info,
             )
+            self._sync_sets_from_agent()
             last_step = step
             last_step_idx = idx
 
@@ -413,6 +432,7 @@ class PlanRollout:
                     info=step_info,
                 )
                 obs, info = next_obs, step_info
+                self._sync_sets_from_agent()
 
     # --- helpers ---------------------------------------------------------
     def _node_label(self, node_id: str) -> str:
@@ -622,6 +642,54 @@ class PlanRollout:
                 return mapped
         return key
 
+    def _extract_members(self, members: Any) -> List[str]:
+        if members is None:
+            return []
+        if isinstance(members, (set, tuple)):
+            members = list(members)
+        if not isinstance(members, list):
+            return [str(members)]
+        out: List[str] = []
+        for item in members:
+            if isinstance(item, dict):
+                sig = None
+                for key in ("mid", "id", "to", "src", "value"):
+                    val = item.get(key)
+                    if val:
+                        sig = val
+                        break
+                if sig is None and hasattr(self.agent, "_record_signature"):
+                    try:
+                        sig = self.agent._record_signature(item)
+                    except Exception:
+                        sig = None
+                if sig is not None:
+                    out.append(str(sig))
+                    continue
+            out.append(str(item))
+        return out
+
+    def _sync_sets_from_agent(self) -> None:
+        cur = getattr(self.agent, "_current", None)
+        state = getattr(cur, "state", None) if cur is not None else None
+        if not isinstance(state, dict):
+            return
+        sets_meta = state.get("sets_meta") or {}
+        if not isinstance(sets_meta, dict):
+            return
+        for name, meta in sets_meta.items():
+            if not name or not isinstance(meta, dict):
+                continue
+            members = meta.get("members")
+            if members is None:
+                actual = meta.get("actual")
+                if isinstance(actual, dict):
+                    members = actual.get("members")
+            if members is None:
+                continue
+            extracted = self._extract_members(members)
+            self.sets[str(name)] = extracted
+
     def _materialise_action(self, step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         kind = step.get("kind")
         produces = step.get("produces")
@@ -654,17 +722,27 @@ class PlanRollout:
                     bind_from = fallback
             if not src_nodes or not rel:
                 logging.warning(
-                    "hop unsupported (missing data) uid=%s bind_from_raw=%s bind_from=%s rel=%s reverse=%s available_sets=%s",
+                    "hop unsupported (missing data) uid=%s bind_from_raw=%s bind_from=%s rel=%s reverse=%s src_nodes=%s available_sets=%s",
                     step.get("uid"),
                     bind_from_raw,
                     bind_from,
                     rel,
                     reverse,
+                    src_nodes,
                     sorted(self.sets.keys()),
                 )
                 return None
             dest_nodes = compute_hop_targets(self.agent.gfunc, src_nodes, rel, reverse, k)
             self.sets[produces] = dest_nodes
+            logging.info(
+                "hop materialised uid=%s from=%s rel=%s reverse=%s src_size=%d dest_size=%d",
+                step.get("uid"),
+                bind_from,
+                rel,
+                reverse,
+                len(src_nodes),
+                len(dest_nodes),
+            )
             return {
                 "name": "Hop",
                 "args": {"src": src_nodes, "rel": rel, "k": k, "reverse": reverse},
@@ -700,6 +778,16 @@ class PlanRollout:
             base = self.sets.get(from_set, [])
             filtered = compute_filter(self.agent.gfunc, base, attr, op, value)
             self.sets[produces] = filtered
+            logging.info(
+                "filter materialised uid=%s from=%s attr=%s op=%s value=%s base_size=%d kept=%d",
+                step.get("uid"),
+                from_set,
+                attr,
+                op,
+                value,
+                len(base),
+                len(filtered),
+            )
             if isinstance(value, str):
                 label = self._value_label(value)
                 if label:
