@@ -963,6 +963,34 @@ def _extract_from_requires(step: Dict[str, Any]) -> Optional[str]:
 
 def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     stage_steps: List[Dict[str, Any]] = []
+    uid_to_produces: Dict[str, str] = {}
+    for st in min_steps or []:
+        uid = st.get("uid")
+        produces = st.get("produces")
+        if uid and produces:
+            uid_to_produces[str(uid)] = produces
+
+    def _resolve_ref(ref: Any) -> Any:
+        if isinstance(ref, list):
+            return [_resolve_ref(r) for r in ref]
+        if isinstance(ref, tuple):
+            return tuple(_resolve_ref(list(ref)))
+        if not isinstance(ref, str):
+            return ref
+        if ref in uid_to_produces:
+            resolved = uid_to_produces[ref]
+            if resolved:
+                return resolved
+        if ref.startswith("ret:"):
+            core = ref[4:]
+            resolved = uid_to_produces.get(core)
+            if resolved:
+                return resolved
+        if len(ref) >= 2 and ref[0] in {"s", "S"} and ref[1:].isdigit():
+            alt = "S" + ref[1:]
+            return uid_to_produces.get(ref, alt)
+        return ref
+
     for st in min_steps or []:
         op = (st.get("op") or "").upper()
         uid = st.get("uid")
@@ -984,6 +1012,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 tc = args.get("type_chain") or []
                 if isinstance(tc, list) and tc:
                     produces_type = tc[-1]
+            raw_bind = _extract_from_requires(st) or args.get("from_set")
             stage_steps.append({
                 "uid": uid,
                 "kind": "hop",
@@ -991,7 +1020,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces_type": produces_type,
                 "requires": requires,
                 "hop": {
-                    "bind_from": _extract_from_requires(st) or args.get("from_set"),
+                    "bind_from": _resolve_ref(raw_bind),
                     "rel": args.get("pred"),
                     "reverse": (args.get("direction") or "fwd").lower() == "rev",
                     "k": int(args.get("k", 1)),
@@ -999,6 +1028,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 },
             })
         elif op == "FILTER":
+            raw_from = args.get("from_set") or _extract_from_requires(st)
             stage_steps.append({
                 "uid": uid,
                 "kind": "filter",
@@ -1006,13 +1036,14 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces_type": produces_type,
                 "requires": requires,
                 "filter": {
-                    "from_set": args.get("from_set") or _extract_from_requires(st),
+                    "from_set": _resolve_ref(raw_from),
                     "attr": args.get("attr"),
                     "op": args.get("op"),
                     "value": args.get("value"),
                 },
             })
         elif op == "ORDER_BY":
+            raw_from = args.get("from_set") or _extract_from_requires(st)
             stage_steps.append({
                 "uid": uid,
                 "kind": "sort",
@@ -1020,12 +1051,13 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces_type": produces_type,
                 "requires": requires,
                 "sort": {
-                    "from_set": args.get("from_set") or _extract_from_requires(st),
+                    "from_set": _resolve_ref(raw_from),
                     "attr": args.get("attr"),
                     "dir": (args.get("dir") or "ASC").upper(),
                 },
             })
         elif op == "TOPK":
+            raw_from = args.get("from_set") or _extract_from_requires(st)
             stage_steps.append({
                 "uid": uid,
                 "kind": "topk",
@@ -1033,7 +1065,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces_type": produces_type,
                 "requires": requires,
                 "topk": {
-                    "from_set": args.get("from_set") or _extract_from_requires(st),
+                    "from_set": _resolve_ref(raw_from),
                     "k": int(args.get("k", 1)),
                 },
             })
@@ -1045,7 +1077,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces": produces,
                 "produces_type": produces_type,
                 "requires": requires,
-                "union": {"sets": [s for s in sets if s]},
+                "union": {"sets": [_resolve_ref(s) for s in sets if s]},
             })
         elif op == "INTERSECT":
             sets = args.get("sets") or [args.get("a"), args.get("b")]
@@ -1055,7 +1087,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces": produces,
                 "produces_type": produces_type,
                 "requires": requires,
-                "intersect": {"sets": [s for s in sets if s]},
+                "intersect": {"sets": [_resolve_ref(s) for s in sets if s]},
             })
         elif op == "DIFF":
             sets = args.get("sets") or [args.get("a"), args.get("b")]
@@ -1065,9 +1097,10 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces": produces,
                 "produces_type": produces_type,
                 "requires": requires,
-                "diff": {"sets": [s for s in sets if s]},
+                "diff": {"sets": [_resolve_ref(s) for s in sets if s]},
             })
         elif op == "NODE_FEATURE":
+            raw_id = args.get("id") or args.get("from_set") or _extract_from_requires(st)
             stage_steps.append({
                 "uid": uid,
                 "kind": "node_feature",
@@ -1075,7 +1108,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces_type": produces_type,
                 "requires": requires,
                 "node_feature": {
-                    "id": args.get("id") or args.get("from_set") or _extract_from_requires(st),
+                    "id": _resolve_ref(raw_id),
                     "attr": args.get("attr"),
                 },
             })

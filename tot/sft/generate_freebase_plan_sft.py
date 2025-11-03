@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 from pathlib import Path
+import os
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -138,7 +140,25 @@ def compute_filter(
     value: Any,
 ) -> List[str]:
     out: List[str] = []
+    attr_key = (attr or "").strip().lower()
+    normalized_value = value
+    if isinstance(value, str):
+        normalized_value = value.strip()
+        if normalized_value.startswith("ns:"):
+            normalized_value = normalized_value[3:]
+
     for nid in node_ids:
+        nid_norm = nid
+        if isinstance(nid_norm, str) and nid_norm.startswith("ns:"):
+            nid_norm = nid_norm[3:]
+        if attr_key in {"id", "mid", "node_id"} or attr_key.endswith(".id"):
+            if not isinstance(normalized_value, str):
+                continue
+            lhs = nid_norm
+            rhs = normalized_value
+            if lhs == rhs:
+                out.append(nid_norm if attr_key == "id" else nid)
+            continue
         try:
             val = gfunc.get_feature(nid, attr)
         except Exception:
@@ -212,52 +232,207 @@ def topk(ids: Sequence[str], k: int) -> List[str]:
 
 
 class PlanRollout:
-    def __init__(self, env: GraphAgentEnv, question: str, qid: str):
+    def __init__(
+        self,
+        env: GraphAgentEnv,
+        question: str,
+        qid: str,
+        text_output_dir: Optional[Path] = None,
+    ):
         self.env = env
         self.agent = env.agent
         self.question = question
         self.qid = qid
         self.sets: Dict[str, List[str]] = {}
+        self.uid_to_set: Dict[str, str] = {}
         self.records: List[Dict[str, Any]] = []
+        self.text_output_dir = text_output_dir
+        self._question_dir: Optional[Path] = None
+        self._question_hint = (question or "").strip().rstrip("?")
+        self._value_label_cache: Dict[str, str] = {}
+        flag = False
+        agent_args = getattr(self.agent, "args", None)
+        if agent_args is not None:
+            flag = bool(getattr(agent_args, "plan_retrieve_use_mid", False))
+        env_flag = os.getenv("PLAN_RETRIEVE_USE_MID")
+        if env_flag is not None:
+            flag = env_flag.lower() in {"1", "true", "yes", "on"}
+        self._retrieve_use_mid = flag
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
 
-        if plan_steps and (info.get("phase") == "thought") and not done:
-            obs, info, done = ensure_action_phase(self.env, "Thought: Following planner instructions.")
+        qdir = self._ensure_question_dir()
+        if qdir is not None:
+            plan_path = qdir / "plan.json"
+            try:
+                plan_path.write_text(json.dumps(plan_steps, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                logging.debug("failed to write plan metadata for %s", self.qid)
+
+        self.uid_to_set.clear()
+        for step in plan_steps or []:
+            uid = step.get("uid")
+            produces = step.get("produces")
+            if not uid or produces is None:
+                continue
+            uid_str = str(uid)
+            prod_str = str(produces)
+            if not uid_str:
+                continue
+            self.uid_to_set[uid_str] = prod_str
+            if uid_str.startswith(("s", "S")) and uid_str[1:].isdigit():
+                canonical = "S" + uid_str[1:]
+                self.uid_to_set.setdefault(canonical, prod_str)
+                self.uid_to_set.setdefault(uid_str.lower(), prod_str)
+                self.uid_to_set.setdefault(uid_str.upper(), prod_str)
+            self.uid_to_set.setdefault(f"ret:{uid_str}", prod_str)
+
+        last_step: Optional[Dict[str, Any]] = None
+        last_step_idx = -1
 
         for idx, step in enumerate(plan_steps):
             if done:
                 break
-            state_before = obs
             action = self._materialise_action(step)
             if action is None:
                 logging.warning("skip step uid=%s kind=%s (unsupported)", step.get("uid"), step.get("kind"))
                 continue
-            next_obs, reward, done, step_info = self.env.step(action)
             thought = self._generate_thought(step, action)
-            self.records.append(
-                {
-                    "qid": self.qid,
-                    "question": self.question,
-                    "step_index": idx,
-                    "step_uid": step.get("uid"),
-                    "step_kind": step.get("kind"),
-                    "thought": thought,
-                    "state": state_before,
-                    "action": action,
-                    "next_state": next_obs,
-                    "reward": reward,
-                    "done": bool(done),
-                    "err_code": step_info.get("err_code"),
-                    "phase_after": step_info.get("phase"),
-                }
+            needs_thought = not done and (info or {}).get("phase") == "thought"
+            if needs_thought:
+                self._append_sft_record(
+                    step_index=idx,
+                    phase="thought",
+                    state=obs,
+                    action_text=thought,
+                    step_kind=step.get("kind"),
+                )
+            if not done:
+                obs, info, done = ensure_action_phase(self.env, thought)
+            if done:
+                break
+            state_before_action = obs
+            action_text = json.dumps(action, ensure_ascii=False)
+            next_obs, reward, done, step_info = self.env.step(action)
+            self._append_sft_record(
+                step_index=idx,
+                phase="action",
+                state=state_before_action,
+                action_text=action_text,
+                step_kind=step.get("kind"),
+                action_json=action,
+                reward=reward,
+                done=done,
+                err_code=step_info.get("err_code"),
             )
             obs, info = next_obs, step_info
-            if not done and info.get("phase") == "thought":
-            obs, info, done = ensure_action_phase(self.env, "Thought: Following planner instructions.")
+            self._write_step_log(
+                step_index=idx,
+                step=step,
+                action=action,
+                thought=thought,
+                state_before=state_before_action,
+                next_state=next_obs,
+                reward=reward,
+                done=done,
+                info=step_info,
+            )
+            self._sync_sets_from_agent()
+            last_step = step
+            last_step_idx = idx
+
+        if not done:
+            produces = (last_step or {}).get("produces")
+            final_nodes = self.sets.get(produces, []) if produces else []
+            final_attr = None
+            if (last_step or {}).get("kind") == "node_feature":
+                final_attr = (last_step.get("node_feature") or {}).get("attr")
+
+            final_values: List[str] = []
+            for mid in final_nodes:
+                value_text: Optional[str] = None
+                if final_attr and final_attr != "name":
+                    try:
+                        raw_value = self.agent.gfunc.get_feature(mid, final_attr)
+                    except Exception:
+                        raw_value = None
+                    if isinstance(raw_value, list):
+                        raw_value = raw_value[0] if raw_value else None
+                    if raw_value:
+                        value_text = str(raw_value)
+                if not value_text:
+                    value_text = self._node_label(mid)
+                if value_text:
+                    final_values.append(value_text)
+
+            if final_values:
+                ordered_unique = list(dict.fromkeys(final_values))
+                final_answer = ", ".join(ordered_unique)
+            else:
+                final_answer = ""
+
+            answer_hint = final_answer or "the derived answer"
+            finish_thought = self._wrap_thought(f"Confirm {answer_hint} and finish the task.")
+            finish_step_idx = last_step_idx + 1 if last_step_idx >= 0 else 0
+            finish_step = {"kind": "finish", "uid": "finish"}
+
+            thought_logged = False
+            needs_thought = (info or {}).get("phase") == "thought"
+            if needs_thought:
+                self._append_sft_record(
+                    step_index=finish_step_idx,
+                    phase="thought",
+                    state=obs,
+                    action_text=finish_thought,
+                    step_kind="finish",
+                )
+                thought_logged = True
+                obs, info, done = ensure_action_phase(self.env, finish_thought)
+            else:
+                self._append_sft_record(
+                    step_index=finish_step_idx,
+                    phase="thought",
+                    state=obs,
+                    action_text=finish_thought,
+                    step_kind="finish",
+                )
+                thought_logged = True
+
+            if not done:
+                finish_action = {
+                    "name": "Finish",
+                    "args": {"final answer": final_answer},
+                }
+                action_text = json.dumps(finish_action, ensure_ascii=False)
+                state_before_action = obs
+                next_obs, reward, done, step_info = self.env.step(finish_action)
+                self._append_sft_record(
+                    step_index=finish_step_idx,
+                    phase="action",
+                    state=state_before_action,
+                    action_text=action_text,
+                    step_kind="finish",
+                    action_json=finish_action,
+                    reward=reward,
+                    done=done,
+                    err_code=step_info.get("err_code"),
+                )
+                self._write_step_log(
+                    step_index=finish_step_idx,
+                    step=finish_step,
+                    action=finish_action,
+                    thought=finish_thought if thought_logged else "",
+                    state_before=state_before_action,
+                    next_state=next_obs,
+                    reward=reward,
+                    done=done,
+                    info=step_info,
+                )
+                obs, info = next_obs, step_info
+                self._sync_sets_from_agent()
 
     # --- helpers ---------------------------------------------------------
     def _node_label(self, node_id: str) -> str:
@@ -274,6 +449,247 @@ class PlanRollout:
         suffix = "" if len(nodes) <= limit else f" …(+{len(nodes)-limit})"
         return f"{set_name}=[{', '.join(labels)}{suffix}]"
 
+    def _normalize_mid(self, value: str) -> str:
+        val = str(value or "").strip()
+        if val.startswith("ns:"):
+            val = val[3:]
+        return val
+
+    def _value_label(self, value: str) -> Optional[str]:
+        mid = self._normalize_mid(value)
+        if not mid.startswith(("m.", "g.")):
+            return None
+        if mid in self._value_label_cache:
+            return self._value_label_cache[mid]
+        label = fetch_name(self.agent.gfunc, mid)
+        if label:
+            self._value_label_cache[mid] = label
+            return label
+        return None
+
+    def _format_value(self, attr: Optional[str], value: Any) -> str:
+        if isinstance(value, str):
+            label = self._value_label(value)
+            mid = self._normalize_mid(value)
+            if label and label != mid:
+                return f'"{label}" ({mid})'
+            if mid.startswith(("m.", "g.")):
+                return mid
+            return f'"{value}"'
+        if isinstance(value, (int, float)):
+            return str(value)
+        return json.dumps(value, ensure_ascii=False)
+
+    def _relation_hint(self, rel: str, reverse: bool) -> str:
+        if not rel:
+            return "the relation"
+        direction = "reverse " if reverse else ""
+        return f"{direction}{rel}"
+
+    def _describe_retrieve(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        display = args.get("display")
+        keyword = args.get("keyword") or ""
+        target = display or keyword
+        if target:
+            return f'Ground the question "{self._question_hint}" by retrieving entity "{target}".'
+        return f'Ground the question "{self._question_hint}" by retrieving the main entity.'
+
+    def _describe_hop(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        rel = args.get("rel", "")
+        reverse = bool(args.get("reverse", False))
+        src_ids = args.get("src") or []
+        if src_ids:
+            src_preview = ", ".join(self._node_label(n) for n in src_ids[:2])
+            if len(src_ids) > 2:
+                src_preview += " …"
+        else:
+            src_preview = "current candidates"
+        hint = self._relation_hint(rel, reverse)
+        return f'Traverse {hint} starting from {src_preview} to reach new candidates.'
+
+    def _describe_filter(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        from_set = args.get("from_set")
+        attr = args.get("attr")
+        op = args.get("op", "==")
+        value = args.get("value")
+        from_text = self._set_preview(from_set) if from_set else "current candidates"
+        if attr in {"id", "mid", "node_id"}:
+            mid = self._normalize_mid(str(value))
+            label = self._value_label(value) if isinstance(value, str) else None
+            if label:
+                return (
+                    f'Keep nodes in {from_text} whose identifiers match "{label}" ({mid}).'
+                )
+            return f"Keep nodes in {from_text} whose identifier {op} {mid}."
+        formatted_value = self._format_value(attr, value)
+        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}."
+
+    def _describe_order(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        attr = args.get("attr")
+        direction = str(args.get("dir", "ASC")).upper()
+        from_set = args.get("from_set")
+        from_text = self._set_preview(from_set) if from_set else "current candidates"
+        return (
+            f"Sort {from_text} by {attr} in {direction} order to align with the question."
+        )
+
+    def _describe_topk(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        k = int(args.get("k", 1))
+        from_set = args.get("from_set")
+        from_text = self._set_preview(from_set) if from_set else "the sorted candidates"
+        return f"Keep the top {k} entries from {from_text} to focus on the most relevant nodes."
+
+    def _describe_set_op(self, name: str, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        sets = args.get("sets") or []
+        previews = [self._set_preview(s) for s in sets]
+        joined = ", ".join(previews)
+        if name == "Union":
+            return f"Combine sets {joined} to gather all supporting candidates."
+        if name == "Intersect":
+            return f"Keep the overlap of sets {joined} so only jointly supported nodes remain."
+        return f"Remove later sets from {joined} to eliminate already-handled nodes."
+
+    def _describe_node_feature(self, action: Dict[str, Any]) -> str:
+        args = action.get("args", {})
+        ids = args.get("ids") or []
+        attr = args.get("attr")
+        if ids:
+            labels = ", ".join(self._node_label(n) for n in ids[:2])
+            if len(ids) > 2:
+                labels += " …"
+        else:
+            labels = "the target node"
+        return f"Read attribute {attr} from {labels} to answer the question."
+
+    def _wrap_thought(self, text: str) -> str:
+        clean = (text or "").strip()
+        if not clean:
+            clean = "Execute the planned action to continue solving the question."
+        if clean[-1] not in ".!?":
+            clean += "."
+        return f"Thought: {clean}"
+    
+    def _stringify_state(self, state: Any) -> str:
+        if isinstance(state, str):
+            return state
+        return json.dumps(state, ensure_ascii=False)
+
+    def _append_sft_record(
+        self,
+        *,
+        step_index: int,
+        phase: str,
+        state: Any,
+        action_text: str,
+        step_kind: Optional[str] = None,
+        action_json: Optional[Dict[str, Any]] = None,
+        reward: Optional[float] = None,
+        done: Optional[bool] = None,
+        err_code: Optional[Any] = None,
+    ) -> None:
+        record: Dict[str, Any] = {
+            "qid": self.qid,
+            "question": self.question,
+            "step_index": step_index,
+            "phase": phase,
+            "state": self._stringify_state(state),
+            "action": action_text,
+        }
+        if step_kind is not None:
+            record["step_kind"] = step_kind
+        if action_json is not None:
+            record["action_json"] = action_json
+        if reward is not None:
+            record["reward"] = reward
+        if done is not None:
+            record["done"] = bool(done)
+        if err_code is not None:
+            record["err_code"] = err_code
+        self.records.append(record)
+
+    def _resolve_ref(self, ref: Any) -> Any:
+        if isinstance(ref, list):
+            return [self._resolve_ref(r) for r in ref]
+        if isinstance(ref, tuple):
+            return tuple(self._resolve_ref(list(ref)))
+        if not isinstance(ref, str):
+            return ref
+        key = ref
+        if key in self.sets:
+            return key
+        if key in self.uid_to_set:
+            mapped = self.uid_to_set[key]
+            if mapped in self.sets:
+                return mapped
+            return mapped
+        if key.startswith("ret:"):
+            inner = key[4:]
+            mapped = self.uid_to_set.get(inner)
+            if mapped:
+                return mapped
+        if key and key[0] in {"s", "S"} and key[1:].isdigit():
+            alt = "S" + key[1:]
+            if alt in self.sets:
+                return alt
+            mapped = self.uid_to_set.get(alt) or self.uid_to_set.get(key)
+            if mapped:
+                return mapped
+        return key
+
+    def _extract_members(self, members: Any) -> List[str]:
+        if members is None:
+            return []
+        if isinstance(members, (set, tuple)):
+            members = list(members)
+        if not isinstance(members, list):
+            return [str(members)]
+        out: List[str] = []
+        for item in members:
+            if isinstance(item, dict):
+                sig = None
+                for key in ("mid", "id", "to", "src", "value"):
+                    val = item.get(key)
+                    if val:
+                        sig = val
+                        break
+                if sig is None and hasattr(self.agent, "_record_signature"):
+                    try:
+                        sig = self.agent._record_signature(item)
+                    except Exception:
+                        sig = None
+                if sig is not None:
+                    out.append(str(sig))
+                    continue
+            out.append(str(item))
+        return out
+
+    def _sync_sets_from_agent(self) -> None:
+        cur = getattr(self.agent, "_current", None)
+        state = getattr(cur, "state", None) if cur is not None else None
+        if not isinstance(state, dict):
+            return
+        sets_meta = state.get("sets_meta") or {}
+        if not isinstance(sets_meta, dict):
+            return
+        for name, meta in sets_meta.items():
+            if not name or not isinstance(meta, dict):
+                continue
+            members = meta.get("members")
+            if members is None:
+                actual = meta.get("actual")
+                if isinstance(actual, dict):
+                    members = actual.get("members")
+            if members is None:
+                continue
+            extracted = self._extract_members(members)
+            self.sets[str(name)] = extracted
+
     def _materialise_action(self, step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         kind = step.get("kind")
         produces = step.get("produces")
@@ -283,19 +699,50 @@ class PlanRollout:
                 return None
             name = fetch_name(self.agent.gfunc, anchor_id)
             self.sets[produces] = [anchor_id]
-            return {"name": "RetrieveNode", "args": {"keyword": name}}
+            if self._retrieve_use_mid:
+                args_payload: Dict[str, Any] = {"keyword": anchor_id}
+                if name and name != anchor_id:
+                    args_payload["display"] = name
+            else:
+                args_payload = {"keyword": name or anchor_id}
+            return {"name": "RetrieveNode", "args": args_payload}
 
         if kind == "hop":
             hop_cfg = step.get("hop") or {}
-            bind_from = hop_cfg.get("bind_from")
+            bind_from_raw = hop_cfg.get("bind_from")
+            bind_from = self._resolve_ref(bind_from_raw)
             rel = hop_cfg.get("rel")
             reverse = bool(hop_cfg.get("reverse", False))
             k = int(hop_cfg.get("k", 1))
             src_nodes = list(self.sets.get(bind_from, []))
+            if not src_nodes:
+                fallback = self._resolve_ref((step.get("requires") or [None])[-1])
+                src_nodes = list(self.sets.get(fallback, []))
+                if src_nodes:
+                    bind_from = fallback
             if not src_nodes or not rel:
+                logging.warning(
+                    "hop unsupported (missing data) uid=%s bind_from_raw=%s bind_from=%s rel=%s reverse=%s src_nodes=%s available_sets=%s",
+                    step.get("uid"),
+                    bind_from_raw,
+                    bind_from,
+                    rel,
+                    reverse,
+                    src_nodes,
+                    sorted(self.sets.keys()),
+                )
                 return None
             dest_nodes = compute_hop_targets(self.agent.gfunc, src_nodes, rel, reverse, k)
             self.sets[produces] = dest_nodes
+            logging.info(
+                "hop materialised uid=%s from=%s rel=%s reverse=%s src_size=%d dest_size=%d",
+                step.get("uid"),
+                bind_from,
+                rel,
+                reverse,
+                len(src_nodes),
+                len(dest_nodes),
+            )
             return {
                 "name": "Hop",
                 "args": {"src": src_nodes, "rel": rel, "k": k, "reverse": reverse},
@@ -303,7 +750,7 @@ class PlanRollout:
 
         if kind == "sort":
             sort_cfg = step.get("sort") or {}
-            from_set = sort_cfg.get("from_set") or (step.get("requires") or [None])[-1]
+            from_set = self._resolve_ref(sort_cfg.get("from_set") or (step.get("requires") or [None])[-1])
             attr = sort_cfg.get("attr")
             direction = sort_cfg.get("dir", "ASC")
             base = self.sets.get(from_set, [])
@@ -316,26 +763,41 @@ class PlanRollout:
 
         if kind == "topk":
             top_cfg = step.get("topk") or {}
-            from_set = top_cfg.get("from_set") or (step.get("requires") or [None])[-1]
+            from_set = self._resolve_ref(top_cfg.get("from_set") or (step.get("requires") or [None])[-1])
             k = int(top_cfg.get("k", 1))
             base = self.sets.get(from_set, [])
-                self.sets[produces] = topk(base, k)
-                return {"name": "TopK", "args": {"from_set": from_set, "k": k}}
+            self.sets[produces] = topk(base, k)
+            return {"name": "TopK", "args": {"from_set": from_set, "k": k}}
 
         if kind == "filter":
             filt_cfg = step.get("filter") or {}
-            from_set = filt_cfg.get("from_set") or (step.get("requires") or [None])[-1]
+            from_set = self._resolve_ref(filt_cfg.get("from_set") or (step.get("requires") or [None])[-1])
             attr = filt_cfg.get("attr")
             op = filt_cfg.get("op", "==")
             value = filt_cfg.get("value")
             base = self.sets.get(from_set, [])
             filtered = compute_filter(self.agent.gfunc, base, attr, op, value)
             self.sets[produces] = filtered
+            logging.info(
+                "filter materialised uid=%s from=%s attr=%s op=%s value=%s base_size=%d kept=%d",
+                step.get("uid"),
+                from_set,
+                attr,
+                op,
+                value,
+                len(base),
+                len(filtered),
+            )
+            if isinstance(value, str):
+                label = self._value_label(value)
+                if label:
+                    self._value_label_cache[self._normalize_mid(value)] = label
             return {"name": "Filter", "args": {"from_set": from_set, "attr": attr, "op": op, "value": value}}
 
         if kind in {"union", "intersect", "diff"}:
             sets = (step.get(kind) or {}).get("sets") or list(step.get("requires") or [])
-            expanded = [self.sets.get(s, []) for s in sets]
+            resolved_sets = [self._resolve_ref(s) for s in sets]
+            expanded = [self.sets.get(s, []) for s in resolved_sets]
             if not expanded:
                 return None
             base = set(expanded[0])
@@ -355,12 +817,12 @@ class PlanRollout:
                 result = list(base)
                 op_name = "Diff"
             self.sets[produces] = result
-            return {"name": op_name, "args": {"sets": sets}}
+            return {"name": op_name, "args": {"sets": resolved_sets}}
 
         if kind == "node_feature":
             nf_cfg = step.get("node_feature") or {}
             attr = nf_cfg.get("attr")
-            id_ref = nf_cfg.get("id") or (step.get("requires") or [None])[-1]
+            id_ref = self._resolve_ref(nf_cfg.get("id") or (step.get("requires") or [None])[-1])
             ids = list(self.sets.get(id_ref, []))
             if not ids:
                 return None
@@ -372,83 +834,82 @@ class PlanRollout:
 
     def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any]) -> str:
         name = action.get("name")
-        args = action.get("args", {})
-        question_hint = self.question.strip().rstrip("?")
-
+        text: Optional[str] = None
         if name == "RetrieveNode":
-            keyword = args.get("keyword") or ""
-            anchor_id = (step.get("retrieve") or {}).get("anchor_id")
-            anchor_label = self._node_label(anchor_id) if anchor_id else keyword
-            return f'Thought: Ground the question "{question_hint}" by retrieving entity "{anchor_label}".'
+            text = self._describe_retrieve(action)
+        elif name == "Hop":
+            text = self._describe_hop(action)
+        elif name == "Filter":
+            text = self._describe_filter(action)
+        elif name == "OrderBy":
+            text = self._describe_order(action)
+        elif name == "TopK":
+            text = self._describe_topk(action)
+        elif name in {"Union", "Intersect", "Diff"}:
+            text = self._describe_set_op(name, action)
+        elif name == "NodeFeature":
+            text = self._describe_node_feature(action)
+        if not text:
+            text = "Execute the planned action to continue solving the question."
+        return self._wrap_thought(text)
 
-        if name == "Hop":
-            rel = args.get("rel", "")
-            reverse = bool(args.get("reverse", False))
-            dir_text = "reverse" if reverse else "forward"
-            src_ids = args.get("src") or []
-            if src_ids:
-                src_preview = ", ".join(self._node_label(n) for n in src_ids[:2])
-                if len(src_ids) > 2:
-                    src_preview += " …"
-                src_text = f"from {src_preview}"
-            else:
-                src_text = "from current candidates"
-            return (
-                f'Thought: To progress on "{question_hint}", {dir_text} hop {src_text} '
-                f'via relation {rel}.'
-            )
+    def _ensure_question_dir(self) -> Optional[Path]:
+        if not self.text_output_dir:
+            return None
+        if self._question_dir is None:
+            safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self.qid).strip("_") or "question"
+            qdir = self.text_output_dir / safe
+            qdir.mkdir(parents=True, exist_ok=True)
+            meta_path = qdir / "question.txt"
+            meta_path.write_text(f"Question: {self.question}\n", encoding="utf-8")
+            self._question_dir = qdir
+        return self._question_dir
 
-        if name == "OrderBy":
-            attr = args.get("attr")
-            direction = str(args.get("dir", "ASC")).upper()
-            from_set = args.get("from_set")
-            from_text = self._set_preview(from_set) if from_set else "current candidates"
-            return (
-                f"Thought: Sort {from_text} by attribute {attr} in {direction} order "
-                f"to prioritize relevant answers."
-            )
-
-        if name == "TopK":
-            k = int(args.get("k", 1))
-            from_set = args.get("from_set")
-            from_text = self._set_preview(from_set) if from_set else "the sorted candidates"
-            return (
-                f"Thought: Take the top {k} entries from {from_text} to narrow down the answer set."
-            )
-
-        if name == "Filter":
-            from_set = args.get("from_set")
-            attr = args.get("attr")
-            op = args.get("op")
-            val = args.get("value")
-            from_text = self._set_preview(from_set) if from_set else "current candidates"
-            return (
-                f"Thought: Filter {from_text} keeping nodes where {attr} {op} {val}."
-            )
-
-        if name in {"Union", "Intersect", "Diff"}:
-            sets = args.get("sets") or []
-            set_text = ", ".join(self._set_preview(s) for s in sets)
-            op_desc = {
-                "Union": "combine",
-                "Intersect": "keep common elements of",
-                "Diff": "subtract later sets from",
-            }[name]
-            return f"Thought: {op_desc.capitalize()} sets {set_text} to refine candidates."
-
-        if name == "NodeFeature":
-            ids = args.get("ids") or []
-            attr = args.get("attr")
-            if ids:
-                labels = ", ".join(self._node_label(n) for n in ids[:2])
-                if len(ids) > 2:
-                    labels += " …"
-                target = labels
-            else:
-                target = "the selected node"
-            return f"Thought: Read attribute {attr} from {target} to form the final answer."
-
-        return "Thought: Execute the planned action to continue solving the question."
+    def _write_step_log(
+        self,
+        *,
+        step_index: int,
+        step: Dict[str, Any],
+        action: Dict[str, Any],
+        thought: str,
+        state_before: Any,
+        next_state: Any,
+        reward: float,
+        done: bool,
+        info: Dict[str, Any],
+    ) -> None:
+        qdir = self._ensure_question_dir()
+        if qdir is None:
+            return
+        fname = qdir / f"step_{step_index:03d}.txt"
+        nice_thought = thought
+        if isinstance(nice_thought, str) and nice_thought.lower().startswith("thought:"):
+            nice_thought = nice_thought[len("thought:"):].lstrip()
+        if nice_thought:
+            nice_thought = f"Thought: {nice_thought}"
+        else:
+            nice_thought = "Thought: "
+        lines = [
+            f"Question: {self.question}",
+            f"Step index: {step_index}",
+            f"Step uid: {step.get('uid')}",
+            f"Step kind: {step.get('kind')}",
+            "",
+            nice_thought,
+            f"Action: {json.dumps(action, ensure_ascii=False)}",
+            "",
+            "State before:",
+            state_before if isinstance(state_before, str) else json.dumps(state_before, ensure_ascii=False, indent=2),
+            "",
+            "Next state:",
+            next_state if isinstance(next_state, str) else json.dumps(next_state, ensure_ascii=False, indent=2),
+            "",
+            f"Reward: {reward}",
+            f"Done: {done}",
+            f"Err code: {info.get('err_code')}",
+            f"Phase after: {info.get('phase')}",
+        ]
+        fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -459,6 +920,11 @@ def main() -> None:
     parser.add_argument("--text-output", type=Path, help="Optional human-readable log file for quick inspection.")
     parser.add_argument("--limit", type=int, default=0, help="Number of questions to process (0 = all).")
     parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument(
+        "--plan-retrieve-use-mid",
+        action="store_true",
+        help="Use planner anchor MIDs as RetrieveNode keywords to skip keyword search.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -468,6 +934,8 @@ def main() -> None:
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
     agent = build_agent(args.dataset_name, data_dir)
+    if args.plan_retrieve_use_mid:
+        setattr(agent.args, "plan_retrieve_use_mid", True)
     env = GraphAgentEnv(
         agent=agent,
         stage_reward=0.0,
@@ -484,13 +952,15 @@ def main() -> None:
     written = 0
     skipped = 0
 
-    text_handle = args.text_output.open("w", encoding="utf-8") if args.text_output else None
+    text_root: Optional[Path] = None
+    if args.text_output:
+        text_root = args.text_output
+        text_root.mkdir(parents=True, exist_ok=True)
+    text_handle: Optional[Any] = None  # legacy compat; no longer used
 
     try:
         fout = out_path.open("w", encoding="utf-8")
     except Exception as exc:
-        if text_handle:
-            text_handle.close()
         raise exc
 
     with fout:
@@ -510,7 +980,12 @@ def main() -> None:
                 skipped += 1
                 continue
 
-            rollout = PlanRollout(env, sample.question, str(sample.qid))
+            rollout = PlanRollout(
+                env,
+                sample.question,
+                str(sample.qid),
+                text_output_dir=text_root,
+            )
             rollout.run(plan_steps)
             if not rollout.records:
                 skipped += 1
@@ -519,19 +994,6 @@ def main() -> None:
             for rec in rollout.records:
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
             written += len(rollout.records)
-
-            if text_handle:
-                qid = rollout.records[0]["qid"]
-                text_handle.write(f"Question [{qid}]: {sample.question}\n")
-                text_handle.write(f"Plan steps: {len(plan_steps)} | Recorded actions: {len(rollout.records)}\n")
-                for rec in rollout.records:
-                    text_handle.write(
-                        f"  Step {rec['step_index']} ({rec['step_kind']} uid={rec['step_uid']}):\n"
-                        f"    Thought: {rec['thought']}\n"
-                        f"    Action: {json.dumps(rec['action'], ensure_ascii=False)}\n"
-                        f"    Done={rec['done']} Reward={rec['reward']} Err={rec['err_code']}\n"
-                    )
-                text_handle.write("\n")
 
             if processed % max(1, args.log_every) == 0:
                 logging.info(
@@ -549,8 +1011,6 @@ def main() -> None:
         skipped,
         out_path,
     )
-    if text_handle:
-        text_handle.close()
 
 
 if __name__ == "__main__":

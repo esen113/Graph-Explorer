@@ -1,6 +1,6 @@
 
 
-import os, re, json, copy, logging, random, datetime, uuid, string, time
+import os, re, json, copy, logging, random, datetime, uuid, string, time, collections
 import importlib.util
 from typing import List, Dict, Any, Set, Optional, Tuple, Iterable
 from gpt4_eval import gpt4_score
@@ -309,6 +309,10 @@ class GraphAgent:
         self.strict_nf = sp or (os.getenv("TOT_STRICT_PLAN_NODEFEATURE", "0") == "1")
         # Optional: gate writing by_step/members only when aligned with plan
         self.strict_write = os.getenv("TOT_STRICT_BYSTEP_WRITE", "0") == "1"
+
+        # 缓存 MID → label（及反向映射）
+        self._label_cache: Dict[str, str] = {}
+        self._label_reverse: Dict[str, Set[str]] = collections.defaultdict(set)
 
         # 加载图 / 选择后端（backend 已在前面标准化）
         # schema 校验模式：json 默认 strict；freebase 默认 light
@@ -814,6 +818,187 @@ class GraphAgent:
             return [str(x) for x in seq]
         return [str(result)]
 
+    def _normalize_label_value(self, value: Any) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                cand = self._normalize_label_value(item)
+                if cand:
+                    return cand
+            return ""
+        if isinstance(value, dict):
+            if "value" in value:
+                return self._normalize_label_value(value["value"])
+        return ""
+
+    def _remember_label(self, mid: str, label: str) -> None:
+        mid = str(mid or "").strip()
+        if mid.startswith("ns:"):
+            mid = mid[3:]
+        label = self._normalize_label_value(label)
+        if not mid or not label:
+            return
+        existing = self._label_cache.get(mid)
+        if existing == label:
+            return
+        if existing:
+            self._label_reverse[existing.lower()].discard(mid)
+        self._label_cache[mid] = label
+        self._label_reverse[label.lower()].add(mid)
+
+    def _label_for(self, mid: str) -> str:
+        mid = str(mid or "").strip()
+        if mid.startswith("ns:"):
+            mid = mid[3:]
+        if not mid:
+            return ""
+        cached = self._label_cache.get(mid)
+        if cached:
+            return cached
+        gfunc = getattr(self, "gfunc", None)
+        if not gfunc:
+            return ""
+        try:
+            val = gfunc.get_feature(mid, "name")
+        except Exception:
+            val = None
+        label = self._normalize_label_value(val)
+        if label:
+            self._remember_label(mid, label)
+        return label or ""
+
+    def _lookup_mid_by_label(self, label: str) -> Optional[str]:
+        lab = self._normalize_label_value(label)
+        if not lab:
+            return None
+        mids = self._label_reverse.get(lab.lower())
+        if mids:
+            for mid in mids:
+                if mid:
+                    return mid
+        return None
+
+    def _resolve_filter_value(self, value: Any) -> Tuple[str, str, Optional[str]]:
+        raw = value
+        mid = None
+        if isinstance(raw, str):
+            candidate = raw.strip()
+            prefix = "ns:"
+            if candidate.startswith(prefix):
+                candidate = candidate[len(prefix):]
+            if candidate.startswith(("m.", "g.")):
+                mid = candidate
+            else:
+                looked = self._lookup_mid_by_label(candidate)
+                if looked:
+                    mid = looked
+        if mid:
+            label = self._label_for(mid)
+            display = f"{label} ({mid})" if label else mid
+            return mid, display, label or None
+        text = str(value)
+        return text, text, None
+
+    @staticmethod
+    def _extract_member_id(item: Any) -> Optional[str]:
+        if isinstance(item, dict):
+            for key in ("to", "mid", "id", "src"):
+                val = item.get(key)
+                if val:
+                    return str(val)
+            return None
+        if item is None:
+            return None
+        return str(item)
+
+    @staticmethod
+    def _normalize_member_id(mid: str) -> str:
+        if not mid:
+            return ""
+        s = str(mid)
+        if s.startswith("ret:"):
+            s = s.split(":", 1)[1]
+        if s.startswith("ns:"):
+            s = s[3:]
+        return s.strip()
+
+    def _display_feature_values(self, raw: Any) -> List[str]:
+        values: List[str] = []
+        if raw is None:
+            return values
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                values.extend(self._display_feature_values(item))
+            return values
+        if isinstance(raw, dict):
+            for key in ("value", "id", "name"):
+                if key in raw:
+                    return self._display_feature_values(raw[key])
+            return [json.dumps(raw, ensure_ascii=False)]
+        if isinstance(raw, str):
+            val = raw.strip()
+            if val.startswith("ns:"):
+                val = val[3:]
+            if val.startswith(("m.", "g.")):
+                label = self._label_for(val)
+                if label:
+                    return [f"{label} ({val})"]
+                return [val]
+            return [val]
+        return [str(raw)]
+
+    def _ensure_filter_attr_exposed(
+        self,
+        st: dict,
+        members: List[Any],
+        attr: str,
+        limit: int = 6,
+    ) -> List[str]:
+        attr = str(attr or "").strip()
+        if not attr or not members:
+            return []
+        gfunc = getattr(self, "gfunc", None)
+        if gfunc is None:
+            return []
+        attr_clean = self._clean_key(attr)
+        cache = st.setdefault("_feature_value_cache", {})
+        lines: List[str] = []
+        for item in members:
+            if len(lines) >= limit:
+                break
+            mid_raw = self._extract_member_id(item)
+            if not mid_raw:
+                continue
+            mid = self._normalize_member_id(mid_raw)
+            if not mid:
+                continue
+            if attr_clean in {"id", "mid", "node_id"}:
+                display_vals = [mid]
+                cache.setdefault(mid, {})[attr_clean] = display_vals
+                st.setdefault("last_features_map", {}).setdefault(mid, set()).add(attr)
+                lines.append(f"[{mid}] {attr}: {', '.join(display_vals)}")
+                continue
+            per_mid = cache.setdefault(mid, {})
+            if attr_clean in per_mid:
+                display_vals = per_mid[attr_clean]
+            else:
+                raw_map = st.get("last_features_raw_map", {}).get(mid, {}) or {}
+                raw_attr = raw_map.get(attr_clean, attr)
+                try:
+                    raw_value = gfunc.get_feature(mid, raw_attr)
+                except Exception:
+                    raw_value = None
+                display_vals = self._display_feature_values(raw_value)
+                if display_vals:
+                    display_vals = list(dict.fromkeys(display_vals))
+                per_mid[attr_clean] = display_vals
+                if display_vals:
+                    st.setdefault("last_features_map", {}).setdefault(mid, set()).add(attr)
+            if display_vals:
+                lines.append(f"[{mid}] {attr}: {', '.join(display_vals)}")
+        return lines
+
     def _exec_dynamic(
         self,
         fn: str,
@@ -844,10 +1029,18 @@ class GraphAgent:
         members: List[Any] = []
         value_present = False
         value = None
+        attr_name = ""
+        attr_samples_before: List[str] = []
+        attr_samples_after: List[str] = []
 
         if fn == "Filter":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
+            attr_name = str(args_local.get("attr") or "")
+            attr_samples_before = self._ensure_filter_attr_exposed(st, base_members, attr_name)
+            raw_value = args_local.get("value")
+            mid_value, display_value, label_value = self._resolve_filter_value(raw_value)
+            args_local["value"] = mid_value
             filtered = handler(
                 base_members,
                 args_local.get("attr"),
@@ -858,18 +1051,38 @@ class GraphAgent:
             if not members:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])
+            attr_samples_after = self._ensure_filter_attr_exposed(st, members, attr_name)
+            if isinstance(raw_value, str):
+                spec_value = raw_value
+            else:
+                spec_value = mid_value
             actual.update(
                 {
                     "from_set": from_set,
-                    "attr": args_local.get("attr"),
+                    "attr": attr_name,
                     "op": args_local.get("op"),
-                    "value": args_local.get("value"),
+                    "value": spec_value,
                     "src_ids": self._first_ids(base_members),
                     "members": members,
                 }
             )
+            if label_value:
+                actual["value_label"] = label_value
+                meta_patch["value_label"] = label_value
+            actual["value_mid"] = mid_value
+            meta_patch["value_mid"] = mid_value
+            meta_patch["value"] = spec_value
             meta_patch["members"] = members
             meta_patch["requires"] = [str(from_set)]
+            value_present = True
+            value = display_value
+            meta_patch["value_display"] = display_value
+            if attr_samples_before:
+                actual["attr_samples_before"] = list(attr_samples_before)
+                meta_patch["attr_samples_before"] = list(attr_samples_before)
+            if attr_samples_after:
+                actual["attr_samples_after"] = list(attr_samples_after)
+                meta_patch["attr_samples_after"] = list(attr_samples_after)
         elif fn == "OrderBy":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
@@ -994,6 +1207,12 @@ class GraphAgent:
         obs_lines.append(f"Members ({len(members_list)}): {preview_members or '∅'}")
         if value_present:
             obs_lines.append(f"Value: {value}")
+        if attr_name and attr_samples_before:
+            obs_lines.append(f"{attr_name} preview:")
+            obs_lines.extend(f"  {line}" for line in attr_samples_before)
+        if attr_name and attr_samples_after:
+            obs_lines.append(f"{attr_name} after filter:")
+            obs_lines.extend(f"  {line}" for line in attr_samples_after)
         obs_text = self._compose_observation(st, fallback_lines=obs_lines)
 
         st.pop("last_err_code", None)
@@ -3257,6 +3476,13 @@ class GraphAgent:
                     relations=r_,
                     features=f_,
                 )
+                label_candidate = (
+                    self._normalize_label_value(node_obj.name)
+                    or self._normalize_label_value((feats or {}).get("type.object.name"))
+                    or self._normalize_label_value((feats or {}).get("fb:type.object.name"))
+                )
+                if label_candidate:
+                    self._remember_label(nid, label_candidate)
                 st.setdefault("retrieved_nodes", []).append(node_obj)
                 nodes.append(node_obj)
             st["last_relations"] = sorted(relu)
@@ -3364,6 +3590,13 @@ class GraphAgent:
                         relations=r_,
                         features=f_,
                     )
+                    label_candidate = (
+                        self._normalize_label_value(node.name)
+                        or self._normalize_label_value((feats or {}).get("type.object.name"))
+                        or self._normalize_label_value((feats or {}).get("fb:type.object.name"))
+                    )
+                    if label_candidate:
+                        self._remember_label(d, label_candidate)
                     st.setdefault("retrieved_nodes", []).append(node)
                 relu, featu = set(), set()
                 for d in results[:3]:
@@ -3544,7 +3777,15 @@ class GraphAgent:
                 if val is None or val == "":
                     lines.append(f"[{nid}] {raw_attr}: <MISSING>")
                     continue
-                lines.append(f"[{nid}] {raw_attr}: {val}")
+                display_val = val
+                if isinstance(val, (list, tuple)):
+                    display_val = ", ".join(str(x) for x in val)
+                elif isinstance(val, dict):
+                    display_val = val.get("value", val)
+                normalized_label = self._normalize_label_value(val)
+                lines.append(f"[{nid}] {raw_attr}: {display_val}")
+                if raw_attr in {"name", "type.object.name", "fb:type.object.name"} and normalized_label:
+                    self._remember_label(nid, normalized_label)
                 ok_cnt += 1
             if ok_cnt == 0:
                 st["last_err_code"] = "value_missing"

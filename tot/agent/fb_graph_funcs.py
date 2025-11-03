@@ -26,6 +26,7 @@ Freebase 图函数（Virtuoso/HTTP SPARQL），对齐“最小原语”执行接
 from __future__ import annotations
 import os
 import re
+from collections import defaultdict
 from typing import Dict, List, Set, Optional, Union, Iterable, Tuple, Any
 from datetime import datetime
 
@@ -197,6 +198,19 @@ def _get_from_record_or_node(
     - 记录：优先 mid_features[predicate]，其次 to_features[predicate]（必要时懒加载）。
     - 节点：读取该节点 features[predicate]。
     """
+    pred_clean = str(predicate or "").strip()
+    if pred_clean in ("id", "mid", "node_id"):
+        if isinstance(item, dict):
+            if "to" in item and item["to"] is not None:
+                return str(item["to"])
+            if "src" in item and item["src"] is not None:
+                return str(item["src"])
+            if "id" in item and item["id"] is not None:
+                return str(item["id"])
+            return None
+        if item is None:
+            return None
+        return str(item)
     if isinstance(item, dict):
         if predicate in ("edge", "pred"):
             val = item.get(predicate)
@@ -322,6 +336,8 @@ class FBGraphFuncs:
         # 4) 缓存与接口
         self._node_cache: Dict[str, Dict[str, Dict[str, List[str]] | Dict[str, Any]]] = {}
         self.graph_index = _NodeIndexProxy(self)
+        self._label_to_mid: Dict[str, Set[str]] = defaultdict(set)
+        self._mid_to_label: Dict[str, str] = {}
 
         # 5) 关系全集
         self.rel_types: List[str] = []
@@ -357,6 +373,73 @@ class FBGraphFuncs:
 
     def set_id_prefix_fallback(self, enabled: bool) -> None:  # 接口占位
         pass
+
+    # ---------- 标签缓存 ----------
+    def _normalize_label_value(self, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            s = value.strip()
+            if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+                s = s[1:-1]
+            return s
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                cand = self._normalize_label_value(item)
+                if cand:
+                    return cand
+            return ""
+        if isinstance(value, dict):
+            for key in ("value", "name", "text", "label"):
+                if key in value:
+                    cand = self._normalize_label_value(value[key])
+                    if cand:
+                        return cand
+            return ""
+        return str(value).strip()
+
+    def _remember_label(self, mid: str, label: Any) -> None:
+        mid_clean = str(mid or "").strip()
+        if mid_clean.startswith("ns:"):
+            mid_clean = mid_clean[3:]
+        if not mid_clean or not mid_clean.startswith(("m.", "g.")):
+            return
+        label_norm = self._normalize_label_value(label)
+        if not label_norm:
+            return
+        prev = self._mid_to_label.get(mid_clean)
+        if prev and prev.lower() != label_norm.lower():
+            bucket = self._label_to_mid.get(prev.lower())
+            if bucket:
+                bucket.discard(mid_clean)
+        self._mid_to_label[mid_clean] = label_norm
+        self._label_to_mid[label_norm.lower()].add(mid_clean)
+
+    def _lookup_mid_by_label(self, label: Any) -> Optional[str]:
+        lab = self._normalize_label_value(label)
+        if not lab:
+            return None
+        mids = self._label_to_mid.get(lab.lower())
+        if not mids:
+            return None
+        for mid in mids:
+            if mid:
+                return mid
+        return None
+
+    def _canonical_filter_value(self, predicate: str, value: Any) -> str:
+        raw = value
+        if not isinstance(raw, str):
+            raw = str(raw)
+        cand = raw.strip()
+        if cand.startswith("ns:"):
+            cand = cand[3:]
+        if cand.startswith(("m.", "g.")):
+            return cand
+        mid = self._lookup_mid_by_label(cand)
+        if mid:
+            return mid
+        return cand
 
     def ensure_node_type(self, node_id: str) -> str:
         info = self._get_node_data(node_id) or {}
@@ -465,6 +548,11 @@ class FBGraphFuncs:
         if seen:
             self.rel_types = sorted(set(self.rel_types + list(seen)))
 
+        if "name" in features:
+            self._remember_label(nid, features["name"])
+        elif "type.object.name" in features:
+            self._remember_label(nid, features["type.object.name"])
+
         info = {"neighbors": neighbors, "features": features}
         self._node_cache[nid] = info
         return info
@@ -500,6 +588,8 @@ class FBGraphFuncs:
             feats[actual_pred] = list(dict.fromkeys(vals))  # 去重保序
             if actual_pred == "type.object.name" and "name" not in feats:
                 feats["name"] = feats[actual_pred][:1]
+        if actual_pred in {"name", "type.object.name"} and feats.get(actual_pred):
+            self._remember_label(nid, feats[actual_pred])
         self._node_cache[nid] = info
 
     # ---------- 已有 API ----------
@@ -756,7 +846,8 @@ class FBGraphFuncs:
         if attr == "overlap" and isinstance(value, (tuple, list)) and len(value) == 4:
             a, b, l, r = value
             return self.filter_interval_overlap(items, a, b, l, r)
-        return self.filter_value(items, attr, op, str(value))
+        canonical = self._canonical_filter_value(attr, value)
+        return self.filter_value(items, attr, op, canonical)
 
     def filter_value(
         self,
@@ -766,6 +857,7 @@ class FBGraphFuncs:
         value: str,
     ) -> Union[Set[str], List[Dict[str, Any]]]:
         pred = str(predicate)
+        value = self._canonical_filter_value(pred, value)
         if isinstance(items, list) and items and isinstance(items[0], dict):
             kept: List[Dict[str, Any]] = []
             for rec in items:
@@ -775,9 +867,13 @@ class FBGraphFuncs:
             return kept
 
         out: Set[str] = set()
+        id_like_keys = {"id", "mid", "node_id"}
         for nid in set(map(str, items)):
-            data = self._get_node_data(nid) or {}
-            lhs = (data.get("features") or {}).get(pred)
+            if pred in id_like_keys:
+                lhs = nid.replace("ns:", "") if nid.startswith("ns:") else nid
+            else:
+                data = self._get_node_data(nid) or {}
+                lhs = (data.get("features") or {}).get(pred)
             if _op_compare(lhs, op, value):
                 out.add(nid)
         return out
