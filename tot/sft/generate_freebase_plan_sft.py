@@ -236,6 +236,9 @@ class PlanRollout:
         info = self.env.info
         done = self.env.done
 
+        last_step: Optional[Dict[str, Any]] = None
+        last_step_idx = -1
+
         for idx, step in enumerate(plan_steps):
             if done:
                 break
@@ -283,6 +286,97 @@ class PlanRollout:
                 done=done,
                 info=step_info,
             )
+            last_step = step
+            last_step_idx = idx
+
+        if not done:
+            produces = (last_step or {}).get("produces")
+            final_nodes = self.sets.get(produces, []) if produces else []
+            final_attr = None
+            if (last_step or {}).get("kind") == "node_feature":
+                final_attr = (last_step.get("node_feature") or {}).get("attr")
+
+            final_values: List[str] = []
+            for mid in final_nodes:
+                value_text: Optional[str] = None
+                if final_attr and final_attr != "name":
+                    try:
+                        raw_value = self.agent.gfunc.get_feature(mid, final_attr)
+                    except Exception:
+                        raw_value = None
+                    if isinstance(raw_value, list):
+                        raw_value = raw_value[0] if raw_value else None
+                    if raw_value:
+                        value_text = str(raw_value)
+                if not value_text:
+                    value_text = self._node_label(mid)
+                if value_text:
+                    final_values.append(value_text)
+
+            if final_values:
+                ordered_unique = list(dict.fromkeys(final_values))
+                final_answer = ", ".join(ordered_unique)
+            else:
+                final_answer = ""
+
+            answer_hint = final_answer or "the derived answer"
+            finish_thought = self._wrap_thought(f"Confirm {answer_hint} and finish the task.")
+            finish_step_idx = last_step_idx + 1 if last_step_idx >= 0 else 0
+            finish_step = {"kind": "finish", "uid": "finish"}
+
+            thought_logged = False
+            needs_thought = (info or {}).get("phase") == "thought"
+            if needs_thought:
+                self._append_sft_record(
+                    step_index=finish_step_idx,
+                    phase="thought",
+                    state=obs,
+                    action_text=finish_thought,
+                    step_kind="finish",
+                )
+                thought_logged = True
+                obs, info, done = ensure_action_phase(self.env, finish_thought)
+            else:
+                self._append_sft_record(
+                    step_index=finish_step_idx,
+                    phase="thought",
+                    state=obs,
+                    action_text=finish_thought,
+                    step_kind="finish",
+                )
+                thought_logged = True
+
+            if not done:
+                finish_action = {
+                    "name": "Finish",
+                    "args": {"final answer": final_answer},
+                }
+                action_text = json.dumps(finish_action, ensure_ascii=False)
+                state_before_action = obs
+                next_obs, reward, done, step_info = self.env.step(finish_action)
+                self._append_sft_record(
+                    step_index=finish_step_idx,
+                    phase="action",
+                    state=state_before_action,
+                    action_text=action_text,
+                    step_kind="finish",
+                    action_json=finish_action,
+                    reward=reward,
+                    done=done,
+                    err_code=step_info.get("err_code"),
+                )
+                self._write_step_log(
+                    step_index=finish_step_idx,
+                    step=finish_step,
+                    action=finish_action,
+                    thought=finish_thought if thought_logged else "",
+                    state_before=state_before_action,
+                    next_state=next_obs,
+                    reward=reward,
+                    done=done,
+                    info=step_info,
+                )
+                obs, info = next_obs, step_info
 
     # --- helpers ---------------------------------------------------------
     def _node_label(self, node_id: str) -> str:
