@@ -23,6 +23,7 @@ import json
 import logging
 import re
 from pathlib import Path
+import os
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -230,6 +231,14 @@ class PlanRollout:
         self._question_dir: Optional[Path] = None
         self._question_hint = (question or "").strip().rstrip("?")
         self._value_label_cache: Dict[str, str] = {}
+        flag = False
+        agent_args = getattr(self.agent, "args", None)
+        if agent_args is not None:
+            flag = bool(getattr(agent_args, "plan_retrieve_use_mid", False))
+        env_flag = os.getenv("PLAN_RETRIEVE_USE_MID")
+        if env_flag is not None:
+            flag = env_flag.lower() in {"1", "true", "yes", "on"}
+        self._retrieve_use_mid = flag
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         obs = self.env.obs
@@ -431,12 +440,13 @@ class PlanRollout:
         return f"{direction}{rel}"
 
     def _describe_retrieve(self, action: Dict[str, Any]) -> str:
-        keyword = action.get("args", {}).get("keyword") or ""
-        return (
-            f'Ground the question "{self._question_hint}" by retrieving entity "{keyword}".'
-            if keyword
-            else f'Ground the question "{self._question_hint}" by retrieving the main entity.'
-        )
+        args = action.get("args", {})
+        display = args.get("display")
+        keyword = args.get("keyword") or ""
+        target = display or keyword
+        if target:
+            return f'Ground the question "{self._question_hint}" by retrieving entity "{target}".'
+        return f'Ground the question "{self._question_hint}" by retrieving the main entity.'
 
     def _describe_hop(self, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
@@ -565,7 +575,13 @@ class PlanRollout:
                 return None
             name = fetch_name(self.agent.gfunc, anchor_id)
             self.sets[produces] = [anchor_id]
-            return {"name": "RetrieveNode", "args": {"keyword": name}}
+            if self._retrieve_use_mid:
+                args_payload: Dict[str, Any] = {"keyword": anchor_id}
+                if name and name != anchor_id:
+                    args_payload["display"] = name
+            else:
+                args_payload = {"keyword": name or anchor_id}
+            return {"name": "RetrieveNode", "args": args_payload}
 
         if kind == "hop":
             hop_cfg = step.get("hop") or {}
@@ -744,6 +760,11 @@ def main() -> None:
     parser.add_argument("--text-output", type=Path, help="Optional human-readable log file for quick inspection.")
     parser.add_argument("--limit", type=int, default=0, help="Number of questions to process (0 = all).")
     parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument(
+        "--plan-retrieve-use-mid",
+        action="store_true",
+        help="Use planner anchor MIDs as RetrieveNode keywords to skip keyword search.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -753,6 +774,8 @@ def main() -> None:
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
     agent = build_agent(args.dataset_name, data_dir)
+    if args.plan_retrieve_use_mid:
+        setattr(agent.args, "plan_retrieve_use_mid", True)
     env = GraphAgentEnv(
         agent=agent,
         stage_reward=0.0,
