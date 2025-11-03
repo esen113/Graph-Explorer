@@ -246,6 +246,14 @@ class PlanRollout:
         info = self.env.info
         done = self.env.done
 
+        qdir = self._ensure_question_dir()
+        if qdir is not None:
+            plan_path = qdir / "plan.json"
+            try:
+                plan_path.write_text(json.dumps(plan_steps, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                logging.debug("failed to write plan metadata for %s", self.qid)
+
         self.uid_to_set.clear()
         for step in plan_steps or []:
             uid = step.get("uid")
@@ -645,6 +653,15 @@ class PlanRollout:
                 if src_nodes:
                     bind_from = fallback
             if not src_nodes or not rel:
+                logging.warning(
+                    "hop unsupported (missing data) uid=%s bind_from_raw=%s bind_from=%s rel=%s reverse=%s available_sets=%s",
+                    step.get("uid"),
+                    bind_from_raw,
+                    bind_from,
+                    rel,
+                    reverse,
+                    sorted(self.sets.keys()),
+                )
                 return None
             dest_nodes = compute_hop_targets(self.agent.gfunc, src_nodes, rel, reverse, k)
             self.sets[produces] = dest_nodes
