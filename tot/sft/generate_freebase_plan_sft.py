@@ -226,6 +226,7 @@ class PlanRollout:
         self.question = question
         self.qid = qid
         self.sets: Dict[str, List[str]] = {}
+        self.uid_to_set: Dict[str, str] = {}
         self.records: List[Dict[str, Any]] = []
         self.text_output_dir = text_output_dir
         self._question_dir: Optional[Path] = None
@@ -244,6 +245,24 @@ class PlanRollout:
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
+
+        self.uid_to_set.clear()
+        for step in plan_steps or []:
+            uid = step.get("uid")
+            produces = step.get("produces")
+            if not uid or produces is None:
+                continue
+            uid_str = str(uid)
+            prod_str = str(produces)
+            if not uid_str:
+                continue
+            self.uid_to_set[uid_str] = prod_str
+            if uid_str.startswith(("s", "S")) and uid_str[1:].isdigit():
+                canonical = "S" + uid_str[1:]
+                self.uid_to_set.setdefault(canonical, prod_str)
+                self.uid_to_set.setdefault(uid_str.lower(), prod_str)
+                self.uid_to_set.setdefault(uid_str.upper(), prod_str)
+            self.uid_to_set.setdefault(f"ret:{uid_str}", prod_str)
 
         last_step: Optional[Dict[str, Any]] = None
         last_step_idx = -1
@@ -566,6 +585,35 @@ class PlanRollout:
             record["err_code"] = err_code
         self.records.append(record)
 
+    def _resolve_ref(self, ref: Any) -> Any:
+        if isinstance(ref, list):
+            return [self._resolve_ref(r) for r in ref]
+        if isinstance(ref, tuple):
+            return tuple(self._resolve_ref(list(ref)))
+        if not isinstance(ref, str):
+            return ref
+        key = ref
+        if key in self.sets:
+            return key
+        if key in self.uid_to_set:
+            mapped = self.uid_to_set[key]
+            if mapped in self.sets:
+                return mapped
+            return mapped
+        if key.startswith("ret:"):
+            inner = key[4:]
+            mapped = self.uid_to_set.get(inner)
+            if mapped:
+                return mapped
+        if key and key[0] in {"s", "S"} and key[1:].isdigit():
+            alt = "S" + key[1:]
+            if alt in self.sets:
+                return alt
+            mapped = self.uid_to_set.get(alt) or self.uid_to_set.get(key)
+            if mapped:
+                return mapped
+        return key
+
     def _materialise_action(self, step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         kind = step.get("kind")
         produces = step.get("produces")
@@ -585,11 +633,17 @@ class PlanRollout:
 
         if kind == "hop":
             hop_cfg = step.get("hop") or {}
-            bind_from = hop_cfg.get("bind_from")
+            bind_from_raw = hop_cfg.get("bind_from")
+            bind_from = self._resolve_ref(bind_from_raw)
             rel = hop_cfg.get("rel")
             reverse = bool(hop_cfg.get("reverse", False))
             k = int(hop_cfg.get("k", 1))
             src_nodes = list(self.sets.get(bind_from, []))
+            if not src_nodes:
+                fallback = self._resolve_ref((step.get("requires") or [None])[-1])
+                src_nodes = list(self.sets.get(fallback, []))
+                if src_nodes:
+                    bind_from = fallback
             if not src_nodes or not rel:
                 return None
             dest_nodes = compute_hop_targets(self.agent.gfunc, src_nodes, rel, reverse, k)
@@ -601,7 +655,7 @@ class PlanRollout:
 
         if kind == "sort":
             sort_cfg = step.get("sort") or {}
-            from_set = sort_cfg.get("from_set") or (step.get("requires") or [None])[-1]
+            from_set = self._resolve_ref(sort_cfg.get("from_set") or (step.get("requires") or [None])[-1])
             attr = sort_cfg.get("attr")
             direction = sort_cfg.get("dir", "ASC")
             base = self.sets.get(from_set, [])
@@ -614,7 +668,7 @@ class PlanRollout:
 
         if kind == "topk":
             top_cfg = step.get("topk") or {}
-            from_set = top_cfg.get("from_set") or (step.get("requires") or [None])[-1]
+            from_set = self._resolve_ref(top_cfg.get("from_set") or (step.get("requires") or [None])[-1])
             k = int(top_cfg.get("k", 1))
             base = self.sets.get(from_set, [])
             self.sets[produces] = topk(base, k)
@@ -622,7 +676,7 @@ class PlanRollout:
 
         if kind == "filter":
             filt_cfg = step.get("filter") or {}
-            from_set = filt_cfg.get("from_set") or (step.get("requires") or [None])[-1]
+            from_set = self._resolve_ref(filt_cfg.get("from_set") or (step.get("requires") or [None])[-1])
             attr = filt_cfg.get("attr")
             op = filt_cfg.get("op", "==")
             value = filt_cfg.get("value")
@@ -637,7 +691,8 @@ class PlanRollout:
 
         if kind in {"union", "intersect", "diff"}:
             sets = (step.get(kind) or {}).get("sets") or list(step.get("requires") or [])
-            expanded = [self.sets.get(s, []) for s in sets]
+            resolved_sets = [self._resolve_ref(s) for s in sets]
+            expanded = [self.sets.get(s, []) for s in resolved_sets]
             if not expanded:
                 return None
             base = set(expanded[0])
@@ -657,12 +712,12 @@ class PlanRollout:
                 result = list(base)
                 op_name = "Diff"
             self.sets[produces] = result
-            return {"name": op_name, "args": {"sets": sets}}
+            return {"name": op_name, "args": {"sets": resolved_sets}}
 
         if kind == "node_feature":
             nf_cfg = step.get("node_feature") or {}
             attr = nf_cfg.get("attr")
-            id_ref = nf_cfg.get("id") or (step.get("requires") or [None])[-1]
+            id_ref = self._resolve_ref(nf_cfg.get("id") or (step.get("requires") or [None])[-1])
             ids = list(self.sets.get(id_ref, []))
             if not ids:
                 return None
