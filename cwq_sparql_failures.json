@@ -1,0 +1,208 @@
+[
+  {
+    "id": "WebQTest-832_c334509bb5e02cacae1ba2e80c176499",
+    "question": "Lou Seal is the mascot for the team that last won the World Series when?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.team_mascot+ns%3Am.03_dwn+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.start_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTest-590_6aad73acb74f304bc9acae44314164be",
+    "question": "Which man is the leader of the country that uses Libya, Libya, Libya as its national anthem?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Alocation.country.national_anthem+%3Fk+.%0A%3Fk+ns%3Agovernment.national_anthem_of_a_country.anthem+ns%3Am.0gg95zf+.+%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.office_position_or_title+ns%3Am.0j5wjnc+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTrn-60_68f0d0ad309d64a4af858a5ef4fb5713",
+    "question": "In which countries do the people speak Portuguese, where the child labor percentage was once 1.8?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTrn-710_c264a6d11d7956741926d417b94327e2",
+    "question": "When was the last time a team led by Larr Baer win the World Series?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Aorganization.organization.leadership+%3Fk+.%0A%3Fk+ns%3Aorganization.leadership.person+ns%3Am.0hhv_6h+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.start_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTest-1686_29e74083744b3631541b29b4094fb273",
+    "question": "Who was the governor of Arizona in 2009 that held his governmental position before 1998?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+ns%3Am.0vmt%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0Ans%3Am.0vmt+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.0fkvn+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222009-12-31%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222009-01-01%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%3Fx+ns%3Agovernment.politician.government_positions_held+%3Fc+.%0A%3Fc+ns%3Agovernment.government_position_held.from+%3Fnum+.%0AFILTER+%28%3Fnum+%3C+%221998%22%5E%5Exsd%3AdateTime%29+.+%0A%7D"
+  },
+  {
+    "id": "WebQTest-12_68d745a0657c86906382873e57294d6a",
+    "question": "Who was the governor of Ohio in 2011 that was in the government prior to 3-1-1983?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+ns%3Am.05kkh%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0Ans%3Am.05kkh+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.0fkvn+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222011-12-31%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222011-01-01%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%3Fx+ns%3Agovernment.politician.government_positions_held+%3Fc+.%0A%3Fc+ns%3Agovernment.government_position_held.from+%3Fnum+.%0AFILTER+%28%3Fnum+%3C+%221983-01-03%22%5E%5Exsd%3AdateTime%29+.+%0A%7D"
+  },
+  {
+    "id": "WebQTest-576_906ad6be7bec9d208f4dde4f7721c261",
+    "question": "Which of the seven Central American countries had co2 emissions per capita once of 2009 metric ton?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTest-998_f693ae2cb9aa6b8ffdf0f103a6777b62",
+    "question": "What is the most recent event in which the sports team owned by James L. Dolan won the championship?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.professional_sports_team.owner_s+ns%3Am.0469ts+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.start_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-810_c334509bb5e02cacae1ba2e80c176499",
+    "question": "What year did the team with mascot named Lou Seal win the World Series?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.team_mascot+ns%3Am.03_dwn+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.end_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-21_660138373d19bbffdd3d3f7a30234e4a",
+    "question": "Who holds the position of Prime Minister in the country which contains Dire Dawa?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Alocation.country.administrative_divisions+ns%3Am.04lj5y+.+%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.060bp+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTrn-2444_8f2cd432b509e5b8fe681bb55bca2767",
+    "question": "Where is the home stadium of the team who won the 1946 World Series championship?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.championships+ns%3Am.04qhpf+.+%0A%3Fc+ns%3Asports.sports_team.arena_stadium+%3Fx+.%0A%3Fx+ns%3Aarchitecture.structure.opened+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-810_a188aff4a054e1ec66fafba1b8021f67",
+    "question": "What year did the MLB franchise owned by Bill Neukom win the world series?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.professional_sports_team.owner_s+ns%3Am.03cyzbv+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.end_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTest-1785_1c178196ae53ffd4b09e5787a35c3950",
+    "question": "What TV series that had 3 episodes was Kim Richards in?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTrn-810_e3d40457273785e46c5b71732713a5f4",
+    "question": "When did the team with Crazy crab as their mascot win the world series?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.team_mascot+ns%3Am.02q_hzh+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.end_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-60_39ba4faa87698cb0767d1a5ee7ce1827",
+    "question": "What country do they speak Portuguese where the GDP real adjusted value was once 100349905926?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTest-121_333b95bd45af3e6e31e328bc8c24d84f",
+    "question": "The person educated at Chase Lane Primary School played for what team in 2011?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Apeople.person.education+%3Fk+.%0A%3Fk+ns%3Aeducation.education.institution+ns%3Am.04dyl8y+.+%0A%3Fc+ns%3Asports.pro_athlete.teams+%3Fy+.%0A%3Fy+ns%3Asports.sports_team_roster.team+%3Fx+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Asports.sports_team_roster.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Asports.sports_team_roster.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222011-12-31%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Asports.sports_team_roster.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Asports.sports_team_roster.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222011-01-01%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTrn-2444_e5059ff268415917df330817b9c8ef8c",
+    "question": "In what stadium does the team who is owned by William DeWitt, Jr. play?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.professional_sports_team.owner_s+ns%3Am.05qblx+.+%0A%3Fc+ns%3Asports.sports_team.arena_stadium+%3Fx+.%0A%3Fx+ns%3Aarchitecture.structure.opened+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-2444_8fb3f377318c9e61f47779b2c188167b",
+    "question": "What stadium does the champion of the 1931 World Series Championship play at?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.championships+ns%3Am.04tfzf+.+%0A%3Fc+ns%3Asports.sports_team.arena_stadium+%3Fx+.%0A%3Fx+ns%3Aarchitecture.structure.opened+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-60_22027d5bb310c0d956b5f22248a6811c",
+    "question": "Which country that once had a CPI inflation rate of -1.61 speaks Portuguese?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTrn-60_0b79f757e511e73c7aca0bb6f6057f2d",
+    "question": "What country that once had the CPI inflation rate at -1.56 percent do people speak Portuguese?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTest-590_2f40ab1d4ea497555c4c883c92a758b7",
+    "question": "Who is the leader of the country that has national anthem Allhu Akbar?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Alocation.country.national_anthem+%3Fk+.%0A%3Fk+ns%3Agovernment.national_anthem_of_a_country.anthem+ns%3Am.036y70+.+%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.office_position_or_title+ns%3Am.0j5wjnc+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTrn-3035_94f91513faa8a29c82e1f1184277f81a",
+    "question": "Who is governor of the place that contains part of the Uinta Mountains?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Alocation.location.partiallycontains+%3Fk+.%0A%3Fk+ns%3Alocation.partial_containment_relationship.partially_contains+ns%3Am.0365r6+.+%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.0fkvn+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTrn-710_a188aff4a054e1ec66fafba1b8021f67",
+    "question": "When was the last World Series won by team owner Bill Neukom's sports team?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.professional_sports_team.owner_s+ns%3Am.03cyzbv+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.start_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-60_eae3033643523fd3a54b6c147fdfa728",
+    "question": "What Portuguese=speaking country had the net migration number of -10000?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTrn-21_a42ef572567ccaf4d1a2e609d11a4226",
+    "question": "Who is the prime minister of the country that has national anthem March Forward, Dear Mother Ethiopia?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Alocation.country.national_anthem+%3Fk+.%0A%3Fk+ns%3Agovernment.national_anthem_of_a_country.anthem+ns%3Am.01n8bk+.+%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.060bp+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTest-1686_73c4a5625dc9db03b2331d9937b0fe71",
+    "question": "Who was the Arizona's Governor in 2009 who also suffered with Breast cancer?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+ns%3Am.0vmt%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0Ans%3Am.0vmt+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.0fkvn+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222009-12-31%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222009-01-01%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%3Fx+ns%3Amedicine.notable_person_with_medical_condition.condition+ns%3Am.0j8hd+.+%0A%7D"
+  },
+  {
+    "id": "WebQTrn-810_c264a6d11d7956741926d417b94327e2",
+    "question": "When did the team led by Larry Baer win the World Series?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Aorganization.organization.leadership+%3Fk+.%0A%3Fk+ns%3Aorganization.leadership.person+ns%3Am.0hhv_6h+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.end_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTest-12_c701ad2b5b8ef3f3ed26dd2ed8703d05",
+    "question": "Who held his governmental position from December 12, 1808 and was Governor of Ohio in 2011?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTrn-3035_5b4639a59ee916bc8e30fbc3bfa2d016",
+    "question": "The capital of Cheyenne has who as governor of US state?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Alocation.us_state.capital+ns%3Am.0fw3f+.+%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.0fkvn+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222015-08-10%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTest-1072_5b0246d0bc7172511480c78134ab2e39",
+    "question": "Who was the governor in 2010 of the state that appointed Bruce Babbitt?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fk+.%0A%3Fk+ns%3Agovernment.government_position_held.appointed_by+ns%3Am.018mts+.+%0A%3Fc+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.0fkvn+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222010-12-31%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222010-01-01%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%7D%0A"
+  },
+  {
+    "id": "WebQTrn-2444_06d5101218b4299633a55b1f229e9b40",
+    "question": "What is the home field of the sports team whose mascot is named Fredbird?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.team_mascot+ns%3Am.03p0zx+.+%0A%3Fc+ns%3Asports.sports_team.arena_stadium+%3Fx+.%0A%3Fx+ns%3Aarchitecture.structure.opened+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-60_ab97cd852bcb8f41194f686282460b40",
+    "question": "What Portuguese-speaking country's minimum wage was 356.72?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTest-12_7b54b31f3e5a6273f4fd2a20e565ec6d",
+    "question": "Who was the Governor of Ohio that held his position from before 1-10-2011?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+ns%3Am.05kkh%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0Ans%3Am.05kkh+ns%3Agovernment.governmental_jurisdiction.governing_officials+%3Fy+.%0A%3Fy+ns%3Agovernment.government_position_held.office_holder+%3Fx+.%0A%3Fy+ns%3Agovernment.government_position_held.basic_title+ns%3Am.0fkvn+.%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk0%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.from+%3Fsk1+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk1%29+%3C%3D+%222011-12-31%22%5E%5Exsd%3AdateTime%29+%7D%29%0AFILTER%28NOT+EXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk2%7D+%7C%7C+%0AEXISTS+%7B%3Fy+ns%3Agovernment.government_position_held.to+%3Fsk3+.+%0AFILTER%28xsd%3Adatetime%28%3Fsk3%29+%3E%3D+%222011-01-01%22%5E%5Exsd%3AdateTime%29+%7D%29%0A%3Fx+ns%3Agovernment.politician.government_positions_held+%3Fc+.%0A%3Fc+ns%3Agovernment.government_position_held.from+%3Fnum+.%0AFILTER+%28%3Fnum+%3C+%222011-01-10%22%5E%5Exsd%3AdateTime%29+.+%0A%7D"
+  },
+  {
+    "id": "WebQTrn-810_1315945fdcb4fad1310ab7862120be0f",
+    "question": "On what other date did the team won the 2010 World Series championship win the World Series?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.championships+ns%3Am.09gnk2r+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.end_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  },
+  {
+    "id": "WebQTrn-14_f401ff362e6098310d529ba02df1f278",
+    "question": "Where is Rome, Italy, and is a place that once had a population of 4,327,642?",
+    "reason": "empty_result"
+  },
+  {
+    "id": "WebQTrn-710_e3d40457273785e46c5b71732713a5f4",
+    "question": "When is the last time the team whose mascot is called Crazy Cab win the World Series?",
+    "reason": "exception",
+    "detail": "500 Server Error: SPARQL Request Failed for url: http://localhost:3010/sparql?default-graph-uri=http://freebase.com&query=PREFIX+ns%3A+%3Chttp%3A%2F%2Frdf.freebase.com%2Fns%2F%3E%0ASELECT+DISTINCT+%3Fx%0AWHERE+%7B%0AFILTER+%28%3Fx+%21%3D+%3Fc%29%0AFILTER+%28%21isLiteral%28%3Fx%29+OR+lang%28%3Fx%29+%3D+%27%27+OR+langMatches%28lang%28%3Fx%29%2C+%27en%27%29%29%0A%3Fc+ns%3Asports.sports_team.team_mascot+ns%3Am.02q_hzh+.+%0A%3Fc+ns%3Asports.sports_team.championships+%3Fx+.%0A%3Fx+ns%3Atime.event.start_date+%3Fsk0+.%0A%7D%0AORDER+BY+DESC%28xsd%3Adatetime%28%3Fsk0%29%29%0ALIMIT+1%0A"
+  }
+]

@@ -1,0 +1,2014 @@
+[
+  {
+    "id": "WebQTrn-1259_1997cb4922db71983be26e6a509950f4",
+    "question": "Where did the \"Country Nation World Tour\" concert artist go to college?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01qdhx"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1384_744a496b907e407b16bc5d7c197dc3f0",
+    "question": "What is the predominant religion where the leader is Ovadia Yosef?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03_gx"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-241_dfb6c97ac9bf2f0ac07f27dd80f9edc2",
+    "question": "What country bordering France contains an airport that serves Nijmegen?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0345h"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1077_f4a9e5f1e0dcfb82cbadf4771eda7bb5",
+    "question": "The national anthem Afghan National Anthem is from the country which practices what religions?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.078tg"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06pq6"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-576_01e2da60a2779c4ae4b5d1547499a4f8",
+    "question": "Which nation has the Alta Verapaz Department and is in Central America?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0345_"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3251_d8cddfe5e947e414b7735780ef1efff8",
+    "question": "What educational institution has a football sports team named Northern Colorado Bears is in Greeley, Colorado?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01_k7f"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2069_0fa727f3b282196eb1097410b4be6818",
+    "question": "What language is spoken in the location that appointed Michelle Bachelet to a governmental position speak?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06nm1"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01y5tq"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0565hv"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.09_sxt"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01zn1j"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1938_7322a2a4d46bf36b95bfab4418c9a32b",
+    "question": "What type of government is used in the country with Northern District?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.018wl5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-100_bf66fd89b6e9fc5fcb96c8b3f7a0e616",
+    "question": "The people from the country that contains Nord-Ouest Department speak what languages today?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.064_8sq"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02dhwl"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-962_032f61bfcfed69da8b215bb8f058c24e",
+    "question": "What actor played the a kid in the movie with a character named Jenny's Father?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02ptwkr"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-849_586aae7703d62aa44eb79759e1563309",
+    "question": "What European Union country sharing borders with Germany contains the Lejre Municipality?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0k6nt"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2209_c1374f388d9cc7a78365860c91218362",
+    "question": "What year did the basketball team coached by Brad Stevens win the championship?",
+    "row_count": 17,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.08x9xt"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0cs27l"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0cs24h"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0cs2f4"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0cs1gb"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1251_cbf2f20f6caf754bc49d672ca7b150b7",
+    "question": "What country speaks Germanic languages and uses the East German mark as currency?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03f2w"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3100_143c89d70679c3e5257c93d8e2bc4c67",
+    "question": "Which globe region with the UTCâ05:00 time zone does the Dominican Republic call home?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01rll_"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-662_7a992044f94b39edfc37ac5dcfcb3c26",
+    "question": "What was the name of the team that won the 2008 FIFA Club World Cup Final championship?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05l1ffz"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-743_0a8cdba29cf260283b7c890b3609c0b9",
+    "question": "Which of JFK's brother held the latest governmental position?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06hx2"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1797_68a33792b0a1e18937dcd4b3f50d941e",
+    "question": "What group fought in the Battle of Vicksburg that was based in Montgomery?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.020d5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1864_9dc4e22121d3a46d45b8f9bd9e8c7013",
+    "question": "Which country that is situated in the ASEAN Common Time Zone has the largest population?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0d05w3"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1841_b8df00139e3fa59b8633ef551ed8ca9f",
+    "question": "What popular sport in Spain has a team that won the 2010 FIFA World Cup championship?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02w64f"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-124_f3990dc9aa470fa81ec4cf2912a9924f",
+    "question": "Which movie with a character called Ajila was directed by Angelina Jolie?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0gttw8n"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-538_49b4e9304f18a0a1cbe37bb162f61131",
+    "question": "WHat movies have the actress who is an alumni for West Reading El Ctr a part of?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.087wc7n"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06_wqk4"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0dx5q8"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02x3lt7"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0djb8hx"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2722_8babdaa9ecd05a72e3227b43b1f98771",
+    "question": "For what did the personage who was educated at the Dewitt High School win a gold medal?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0h_f7xn"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-983_ccda690fb745939d0a62c3fbcf3e3769",
+    "question": "Where did Tennessee Williams go to college where the newspaper is \"The Maneater\"?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0187nd"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1770_8db36acba886620a06031d39165d78de",
+    "question": "Who is the daughter of the artist who had a concert tour called I Am... World Tour?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0hvsrmc"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1817_89670933168c3f4e5195a241f9d46e76",
+    "question": "What are the governmental types in the country whose national anthem is Tien Quan Ca?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.025tbxf"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01fkst"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0py4y"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-849_1eb0f1ddd5074471fbe3a7f6b575f202",
+    "question": "Copenhagen is the capital of which German neighboring country?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0k6nt"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2152_92fba37c9723caee68665ad9a5e4a468",
+    "question": "Which of team owners Tom Hicks sports team are in the American League West?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.07l8x"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3376_0619d288bbed0ca782e60c6f841a6051",
+    "question": "What colleges did the famous person who went to Castlemont High school go to?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01jt2w"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0gy5x53"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-567_693feb48c0515cd069014e7ca2846b37",
+    "question": "What movie with the character Teklel Hafouli did Ron Howard do?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.09gf7yk"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1077_0c34ca057060e35aa5c74fbbca682dee",
+    "question": "In the nation that has the Badakhshan province, what religions are practiced?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.078tg"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06pq6"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-626_8c6b952c6bd963f0ece4e401c9eb731a",
+    "question": "What does the Missouri River bisect in the Central Time Zone?",
+    "row_count": 6,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06mz5"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04ych"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.03s0w"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0488g"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.05fhy"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2152_3cdf60c15a8355981dd92e3c57ac2eed",
+    "question": "What team that has a mascot named Mariner Moose is in the American League West?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06wpc"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-61_09020cbb000c86fda5910ec084690246",
+    "question": "What religion is practiced in Indonesia and has a sacred site of Mecca?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0flw86"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1864_67ecd1c247c3b2c9545fbcf1ad8d9d00",
+    "question": "Which location in the Anadyr Timezone has the biggest population?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0d05w3"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3136_a2debf685e0c50491e35a9cf7a1e9ade",
+    "question": "Of the four regions which make up the United Kingdom, which is the country that includes the location, Down District Council?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05bcl"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1023_1e7110e48c30a2cef3caf291e3b8d394",
+    "question": "What's the currency of the country that includes the location of Buenos Aires?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.024nzm"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-557_960c16ffdb29e173df0577fc76c7455d",
+    "question": "In the film with teh character named Winged Monkey #7, who played Dorothy?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0g10g"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2286_e0906c845ea8b2e22e08e1b0e6eb9b43",
+    "question": "Where is the state with the capitol of Frankfort located?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.09c7w0"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04_1l0v"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0hzc9m5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1320_c5498ca807d2e1ec30d4c8fdd41f0bf7",
+    "question": "What stadium does the team with mascot named Hank play at?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.038br5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-100_524908899a8aa334a18a0ac00f8f2fe6",
+    "question": "People from the country that contains Nord-Est Department speak what  languages today?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.064_8sq"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02dhwl"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-568_d54918e8e89ad97237bce821087a9818",
+    "question": "In which US county is the TV program NBC Nightside filmed in?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.025rst1"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-361_e24533e28da40db99eb4b25773f9d38f",
+    "question": "What museum established before 1971 is there to see in Vienna, Austria?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03yy70"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2215_11c4cd5a25fd84f3980d7013c0329bad",
+    "question": "Where was the artist that had This Summer Tour raised?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.010xmb"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2834_6a27420dcf0528ae017dd74e40cfd38a",
+    "question": "What major US religions has a religious organization named Tamil Nadu Thowheed Jamath?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0flw86"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-634_000f72b60ccaedff5f056f522ee06e98",
+    "question": "A person who once lived in Mansfeld would have what profession?",
+    "row_count": 6,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0cbd2"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.016fly"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.05t4q"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.05xjb"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02kvl3l"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-857_9392f3f06e288ee4e3437a74f6bf5a37",
+    "question": "Who was the vice president of the President who attended Ramble Elementary School?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0d05fv"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2026_d059b24adec4064377b957ca598769be",
+    "question": "Santo Domingo is the capital of the country with what currency?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04lt7_"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-60_990f6babd500d25e3746174e6da58c84",
+    "question": "What Portuguese speaking country imported form Brazil?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0j4b"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2570_374d1789f1735b6f08e1a829c0d075a2",
+    "question": "Who was the US President during WW2 that held his government position from 3-4-1933?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.09bg4l"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02yy8"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-484_ac67410188d0f2258139a3c84773885e",
+    "question": "What languiages are spoken by residents of the Central Western Time Zone?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02h40lc"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02jcw"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04gd7"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3744_26401b4c33bcb760afd734acaa0a1869",
+    "question": "The Daily Cardinal is the school newspaper at which university that Russell Wilson attended?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01yx1b"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-538_92e606ef9c0429ad6820797ad2950730",
+    "question": "What movie was Taylor Swift in that had a character named Once-ler?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.087wc7n"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2189_f4440609f5cecb091bf8e86adb47be25",
+    "question": "What is considered modern in the country where Bilady, Bilady, Bilady language is the national anthem?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.025rvv7"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-372_a806813629e86776ae3bfe26a3e000f8",
+    "question": "What does the religion who worships in Barcelona Cathedral call their God?",
+    "row_count": 4,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03qsc"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.045m1_"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0d05l6"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.077_fbm"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3744_b9bd90569bb7912ec3ea180bf164663c",
+    "question": "What educational institution with men's  sports team named Wisconsin Badgers did Russell Wilson go to?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01yx1b"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-712_6099ea03f4fd2476605c4a513318d29c",
+    "question": "What country  that appointed Liberal Government of New Zealand to governmental position is an Oceania territory?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0ctw_b"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-100_de15ac1f762e3ec1e1261f6d9c81ebf9",
+    "question": "What languages are spoken in the country that has national anthem La Dessaliniene?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.064_8sq"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02dhwl"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1557_edfd3507d32929ce0e9d844f7a2674de",
+    "question": "What educational institution with Le Delit Francais newspaper did Charles Drew attend?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.052nd"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-846_a29552911617e890ca2e1d6564e0990e",
+    "question": "What is the birthplace of the artist that went on The Avril Lavinge Tour?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.018dhx"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-626_47b990334f91b6d3bd042f82b81740f6",
+    "question": "What location appointed Dennis Daugaard to governmental position and is bisected by the Missouri River?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06mz5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2664_471b83eade9707a4dba68e201bf29d73",
+    "question": "What country located in the Greenwich Mean Time Zone that is the main trading partner of China?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06s_2"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-576_8dfecb6548586cf236340abadabeb86c",
+    "question": "Which of the seven Central American countries uses the United States Dollar currency?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02k8k"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.05qx1"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-124_028bb5f442b37a4af9f9fd9fa0bc5e9a",
+    "question": "What movies did the person who went to William O. Schafer Elementary School direct?",
+    "row_count": 4,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0gttw8n"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0wjk75w"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.011q46b6"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0ngxp8g"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2871_d7d303efc1f901f14e6aae2bb469743c",
+    "question": "What is there to see in Mountain Time Zone near the Grand Canyon?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0d35y"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01z_xr"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-750_bb35e9b8023fbf9c05df55b4245a4775",
+    "question": "In which years have the baseball club that claimed victory in the 1988 World Series won the World Series?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04tfp1"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04tfrv"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04j7dq"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04tfkz"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04j7ml"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-96_11da03aa9cec8b011619c8ea0dbfdcf9",
+    "question": "The person who attended education institution in East Whittier Elementary School died where?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02_286"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1528_25853c768670cd164d7793f094ba7cbb",
+    "question": "What film with character Luke Castelland does Logan Lerman play in?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0642xf3"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0d31rqr"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1260_5dd0eeca79ae03b7711252c032849eb2",
+    "question": "Rise is the mascot for the team which won the Super Bowl in what year?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.076yq"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-626_bd2c9bc1c0a692218e7c4182a1d52f85",
+    "question": "Mike Johanns was elected governor of what area that is bisected by the Missouri River?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05fhy"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1841_6bf772ee1b388c1b3c226b02c8244aa7",
+    "question": "Which popular sports team in Spain, that won the 2014 Eurocup Finals championship?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0bklw1"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1119_8c41904eaef9fce2d95afd27eb9150ec",
+    "question": "What organization led by Bentley B. Rayburn?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01y2hnl"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1812_5fb6c8c4d53d55c03445e4b2454ef810",
+    "question": "What Caribbean countries use the East Caribbean dollar currency?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06ryl"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06s0l"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0n3g"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1394_dc71f08a76d71762a0cfd30f11f66535",
+    "question": "What country does Turkey trade with that contains the Annaba Province?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0h3y"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1091_d3301dedbdcb2d171a75be1631e8cec5",
+    "question": "What type of religiong with a religious sacred site of Lumbini is in the United States?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.092bf5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1812_c29807a955ea46fa79cdc9f7aeacba18",
+    "question": "Where was the main artist featured in the Rihanna: Live in Concert Tour raised?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02p5kp"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-397_c7ee26d5c3f80107d7ae5fede489209a",
+    "question": "What are the school colors of Harvard Art Museum?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01jnf1"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2478_3e09b108c3448248556d4c34acae3cf7",
+    "question": "What is the mascot of the organization with the person named Eric F. Spina?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03c0lxb"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2057_b64f996ceca972c0d6fea3de2705ce63",
+    "question": "The country that contains Alta Verapaz Department uses what money?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01crby"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1348_3bddf705b2a346fbdc2f00e9a02b84f3",
+    "question": "What team did Payton Manning's father play for that has a mascot named Viktor the Viking?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.051q5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-61_8f0d44a78a2e50f47729db23c5850da0",
+    "question": "Mary is a notable figure in which religion that is observed in Indonesia?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0c8wxp"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3100_d059b24adec4064377b957ca598769be",
+    "question": "What part is the country with the capital named Santo Domingo?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.059g4"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.07c5l"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01rll_"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04pnx"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0jsr7mh"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-983_b3520a12fe059da8ffda55e381a14f14",
+    "question": "What educational institution with the mascot named Washington University Bear did Tennessee Williams go to?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0g2jl"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1560_1bee868ed5551a3cfdba70a720adbc04",
+    "question": "Who founded New York University, which held his governmental position from after 1795-03-04?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01p369"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2570_354fb646be304159441f2497ab0a9c62",
+    "question": "Which was the earliest President during WW2 in the United States?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02yy8"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-538_d37989c422fef8a98e7289ca0144159c",
+    "question": "Which movies has the individual who attended The Wyndcroft School appeared in?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.087wc7n"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06_wqk4"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0dx5q8"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02x3lt7"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0djb8hx"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-465_784f88e61337c424ca3d7be0719e3649",
+    "question": "What to see in the country that has Gozo?",
+    "row_count": 10,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04kl4s"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.025tp71"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02r4lsr"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0497sp"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.05p2xz0"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-54_d14abf7768bdbdaa66897780b56dace1",
+    "question": "What country did the person who went to B Steyr control?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.059z0"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1560_e2ff014eae4ff8dbe3cacbb3e4b0002c",
+    "question": "Who are the founders of the educational institution where the sports team NYU Violets Men's Basketball plays?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05m665"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01p369"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-54_f0c99f377c8b944364e85b70b9f9b331",
+    "question": "The person who attended education institution Bundesrealgymnasium Linz controlled what country?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.059z0"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1091_c2f4807a175372c3e75691b565d1936d",
+    "question": "What religion with notable figure Athanasius of Alexandria is in the United States?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01lp8"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1091_9be8c18e016b713cbb7f7feb6badebc7",
+    "question": "What religion that is practiced in the United States has The Bible as its religious text?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01lp8"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1077_83f43b9f4c2707c689543b33efe1d28d",
+    "question": "Which religion practiced in Afghanistan has a place of worship known as Ibrahim Mosque?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.078tg"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1569_4e73509d14bda62590480b655eee8751",
+    "question": "What's the currency used in the country where the Jamaican dollar as money is called?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04xc2m"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-849_f6e8b7149f2e422640a49beb753be4ef",
+    "question": "What country uss the Swiss Franc as currency and shares a border with Germany?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06mzp"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-302_f051fbe657aaa023d74839c8e8029bef",
+    "question": "What are official colors of the champion of Super Bowl XXX?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03vtbc"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.083jv"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01g5v"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02rnmb"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06kqt3"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2256_d14abf7768bdbdaa66897780b56dace1",
+    "question": "What happened to the person who went to BRG Steyr at the end of the war?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02qnd1b"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06z5s"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2664_513d3d27fdbcf5130896177ea2dd146f",
+    "question": "Who are the main trading partners of China that use the Lao Kip as its currency?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04hhv"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-465_02714e184571525b8c510d20f11fc886",
+    "question": "What all is there to do for fun in the nation represented by the anthem L-Innu Malti?",
+    "row_count": 10,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04kl4s"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.025tp71"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02r4lsr"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0497sp"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.05p2xz0"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-743_81f7ed541ce951e30c3d90697cb83dec",
+    "question": "Which of JFK's brothers held his governmental position before November 6, 1962?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06hx2"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3535_dfcf84e9ba3b9baef4ee1f2cc51994b6",
+    "question": "Who did the voice of character Kovu?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01b3bp"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-996_7c4c41654239ed0a5b99ba5e6481ad5c",
+    "question": "Where does the Ireland team that won the 2003 Rugby World Cup championship play?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05h4fd2"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1012_7ee41dcd5e0ee726e65a46d891982c8f",
+    "question": "What Hollywood studio produced the American Gladiators TV movie?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05qsy8"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-513_59d4a153f9ac424bfd0d9a39a5704027",
+    "question": "What countries are in the location that contains Terekti District?",
+    "row_count": 11,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03msdy"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01rhrd"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.015qh"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0d0kn"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06c1y"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-484_de764c65ac3c6a870a407dd9cafd0dc9",
+    "question": "What is the currency used in the country of Brazil?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03385m"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1841_cac535ea48922ba42c75ec7ac67cf454",
+    "question": "What popular Spanish sport has a basketball team with head coach Joan Plaza?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.08dv_k"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3376_2d06cbcbb5ada96a239eeee425106c28",
+    "question": "What educational institution with football sports team named Temple Owls  did Kevin Hart go to?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01jt2w"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2319_67d6828a804cdeef38928c85cb93bb03",
+    "question": "What are the official languages of used in the country that uses Ukrainian Hyrvnia?",
+    "row_count": 7,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06b_j"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02hxc3j"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02ztjwg"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0cjk9"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.012v8"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1091_31c94b951f3d708ac503327d7979da93",
+    "question": "Which type of religions practiced in the United States, where the religion place of worship is called, Candi Laras?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.092bf5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2026_84e5ab7013a2c0dd11f7f61db45df94c",
+    "question": "If you are visiting a country and in the San Pedro De Marcois Province, what form of currency would you spend?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04lt7_"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1812_25c9be422f1472e5cdf7358613ad93cf",
+    "question": "What country in the Caribbean contains Saint Michael Parish?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0162v"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1560_61856c62660c382e9579ce72ec422a70",
+    "question": "Who founded the college where Lindsay Zir is a grad student?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05m665"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01p369"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2834_31c94b951f3d708ac503327d7979da93",
+    "question": "Of the major religions in the United States, which has the religion place of worship of  Candi Laras?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.092bf5"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1376_b1915c7cd7f743656108611e5095c2e0",
+    "question": "Which Canadian Province was the locatiuon for the TV show the Lottery?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0694j"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1077_3c58a650bf56f8c8d0f6931d08bd2598",
+    "question": "What are the religions in the area whose major exports are from fruit and tree nut farming?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.078tg"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06pq6"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-397_ef7c0ef1f2f2ee145c3e9fa70b47ab7d",
+    "question": "What colors do the school where Donald Stanley Marshall is a grad student use?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01jnf1"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2057_8a53ef8199d789102fab4d503857c0db",
+    "question": "What is the currency used in the country of Guatemala?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01crby"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1817_e8393a7bc14f9c91e0813aacbc6d7c05",
+    "question": "What educational institution with the Cherwell newspaper did JRR Tolkien go to?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.07tgn"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-493_c8b99bb380a7f157039bdf6c7b8df764",
+    "question": "What region is the country whose national anthem is BrabanÃ§onne located in?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02qkt"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02j9z"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0852h"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2664_9f8fc8341d7c53fe16d94a6a23638ec4",
+    "question": "Which nation is a major trading partner with China and has the Malagasy ariary as its unit of currency?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04sj3"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1560_260b848263a65518db6f4418d93a311e",
+    "question": "Holding his governmental position from earliest, who founde New York University?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01p369"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1923_2d077323191d349225d8f3719925c777",
+    "question": "The person who attended Heritage Elementary School has been in what movies?",
+    "row_count": 17,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03ck042"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.07ykkx5"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0g56xqy"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0w1x037"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06fcqw"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1260_018dc0c070e53555fa37f63d4b83ca87",
+    "question": "In what year did mascot Poe's team win the Super Bowl?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.076yq"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1000_a1edafe051cb7bc171f2beb523d3a90c",
+    "question": "Which nation uses the CFP Franc as currency and is located in Oceania?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05c17"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-124_792933caa19fa7b1c474993687851b6a",
+    "question": "What movie was directed by the person who attended education institution  El Rodeo School?",
+    "row_count": 4,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0gttw8n"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0wjk75w"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.011q46b6"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0ngxp8g"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3216_823204b81227d73ef5fadc741254c75b",
+    "question": "What form of currency is used in the country that observes the national anthem titled L'Abidjanaise?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.025sw2q"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-212_8fc460cf564c16a47877b92a7c156528",
+    "question": "What state, that the Colorado River flows through, appointed Bruce Babbitt to a governmental position?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0vmt"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-576_7280a830b2275c6024614d5ba2adae18",
+    "question": "What country in Central America appointed Otto PÃ©rez Molina to a governmental position?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0345_"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-534_c5498ca807d2e1ec30d4c8fdd41f0bf7",
+    "question": "What team's mascot is name Hank?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0100sszz"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.049kl_"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0blvgb"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3376_405c8b5bd83551a50c45836241923cca",
+    "question": "What educational institution with men's basketball sports team named Temple Owls did Kevin Hart go to school?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01jt2w"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1532_cbf60f0a8068d6c5464651a537e93b13",
+    "question": "What college with men's basketball sports team named UMKC Kangaroos did Harry S. Truman attend?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.016vf7"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3376_13cf1a3ce233a65b8b835b6e2f5c86fe",
+    "question": "What educational institution with The Temple newspaper did Kevin Hart go to?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01jt2w"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3048_ae9a833cf2cca30c1c9725fc6a167794",
+    "question": "The country that contains Africa Proconsularis has what political system ?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0d8tn"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-484_593bfb1e8da51c4ccd9f768e8f3acd97",
+    "question": "What currency is used in the country with Rio de Janeiro?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03385m"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1817_bab9c2907e69f117b3ef460ecbfd511a",
+    "question": "What type of government is used in the country with Bac Lieu Province?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.025tbxf"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01fkst"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0py4y"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-212_d7d303efc1f901f14e6aae2bb469743c",
+    "question": "What states does the Colorado River run through in the Mountain Time Zone?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01n4w"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.059_c"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0vmt"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-750_0c4812773890324eea74aa09e14de1cf",
+    "question": "In which years did the team that has Magic Johnson among its ownership claim victory in the World Series?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04tfp1"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04tfrv"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04j7dq"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04tfkz"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04j7ml"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-212_0415f406246ee6468d7eb40867780498",
+    "question": "Which State's capital is Denver and the Colorado River runs through it?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01n4w"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-837_c4e06c3a9e4b4f10bd1ae97f1742c198",
+    "question": "In what year did a team win the superbowl and the 2013 AFC Championship Game ?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0642vqv"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.076yq"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1108_33675738b1c363431ed63babcc989cb8",
+    "question": "On what radio station in New York City would you find an organizational leader named Gary Knell?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01_3by"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-61_be64d515debe3029f7c0fb2af05bfe7e",
+    "question": "What Indonesia religion believes in the Virgin birth of Jesus?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0c8wxp"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1484_1fbd766e1b1bf978da23e8646cadf3a1",
+    "question": "The person who attended the education institution Colegio AlemÃ¡n Alexander von Humboldt did what kind of paintings?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.015r61"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.073_6"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0127jb"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-212_3c65a82425ff4488504b53ba502d0eb7",
+    "question": "What is the name of the state that has the elected official Jan Brewer and also has the colorado river flow through it?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0vmt"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-237_e42fb4a1fc4d571f6d9172eb77fe5b24",
+    "question": "Who is the current head coach of the NFL squad owned by the Rooney family?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0c5f_j"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3251_ca0263d77825d6237cf0a27c79d25e45",
+    "question": "What college in Greeley, Colorado has a sports team called the Northern Colorado Bears?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01_k7f"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-837_d95da5fb8a16d81fe56cd4ce00843254",
+    "question": "What Superbowl was won by the team with the \"Baltimore Fight Song\"?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0642vqv"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.076yq"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3100_0d5bc4f5ce16dafee354662c09965811",
+    "question": "What is the country that has national anthem Valiant Quisqueeyans a part of?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.059g4"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.07c5l"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01rll_"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04pnx"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0jsr7mh"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-962_f0c57985929ee8b823983f6e5f104971",
+    "question": "What actor played a kid in the film with a character named Veteran at War Rally?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.02ptwkr"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-237_abc143e50fcf4915c8267215915795b5",
+    "question": "Stelly McBeam is the team mascot for the sports team with who as head coach?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0c5f_j"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-60_c526e4d4d0e7cea9de3d7ee32fb2d9f5",
+    "question": "In what countries is Portugese spoken and has A Portuguesa as its national anthem?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.05r4w"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-743_42588c6fd3d30a777953bbaf2b4079b9",
+    "question": "Who are brothers of the individual who was educated at Edward Devotion School?",
+    "row_count": 3,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0194xc"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06hx2"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.020t1x"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-105_f4440609f5cecb091bf8e86adb47be25",
+    "question": "The country with the national anthem Bilady, Bilady, Bilady required what currency in 2013?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.04phzg"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3100_84e5ab7013a2c0dd11f7f61db45df94c",
+    "question": "What geographic regions is the country that has the San Pedro De Marcos province considered a part of?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.059g4"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.07c5l"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.01rll_"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04pnx"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0jsr7mh"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3335_a9b18d079f29555cbd1e1740c7d6e40e",
+    "question": "The country that contains Krasnodar Krai uses what type of currency?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01hy_q"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1384_cb60fbc3dea230fc32682cbb8556ba62",
+    "question": "What is the most predominant religion in the country Benjamin Netanyahu holds a governmental position?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03_gx"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1077_02d4f95f5b408929cedd448772a62b5b",
+    "question": "What religion in Afghanistan that worship in the mosque?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.078tg"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-372_84e2829fbb765ceaa2993b50acbf4587",
+    "question": "What does the religion that believes in Transubstantiation call their God?",
+    "row_count": 4,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03qsc"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.045m1_"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0d05l6"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.077_fbm"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-538_7051341e8a163515972dc322874d8aa0",
+    "question": "What movies did the artist that had the concert tour called the Taylor Swift Fears 2009 Tour play in?",
+    "row_count": 5,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.087wc7n"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.06_wqk4"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0dx5q8"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.02x3lt7"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0djb8hx"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3335_c071c552853eb739a0ff0c67bb9ed366",
+    "question": "The location that appointed Dmitry Medvedev to governmental position uses what kind of money?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01hy_q"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-372_5d454dfb6a760c162b099d736eecff1a",
+    "question": "Which diety is worshipped in the holy place of Santa Cecilia in Trastevere?",
+    "row_count": 4,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.03qsc"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.045m1_"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.0d05l6"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.077_fbm"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1785_87df014c2b1d5440ea39f0d94fe211cb",
+    "question": "Which movie has a character named Margie and featured Kim Richards as an Actor?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.08dyxd"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTest-1251_f6e8b7149f2e422640a49beb753be4ef",
+    "question": "Which countries with a currency of Swiss Franc do people speak Germanic languages?",
+    "row_count": 2,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.06mzp"
+      ],
+      [
+        "http://rdf.freebase.com/ns/m.04j53"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-2834_c2f4807a175372c3e75691b565d1936d",
+    "question": "What major US religion has a notable figure named Athanasius of Alexandria?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01lp8"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-3766_3e65e28b17506cb5116b2460467ea42f",
+    "question": "What money is used in the Ancash Region?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.0b423v"
+      ]
+    ]
+  },
+  {
+    "id": "WebQTrn-1155_92f2cf43c174d40942f1c72ba13096e6",
+    "question": "What type of currency is used in the country with national anthem Swiss Psalm?",
+    "row_count": 1,
+    "rows_sample": [
+      [
+        "http://rdf.freebase.com/ns/m.01_h4b"
+      ]
+    ]
+  }
+]
