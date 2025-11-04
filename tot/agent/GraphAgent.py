@@ -2,7 +2,7 @@
 
 import os, re, json, copy, logging, random, datetime, uuid, string, time, collections
 import importlib.util
-from typing import List, Dict, Any, Set, Optional, Tuple, Iterable
+from typing import List, Dict, Any, Set, Optional, Tuple, Iterable, Sequence
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
 from tot.agent.stage_detector import StageDetectorSteps, attest_meta
@@ -226,6 +226,7 @@ class Node:
 
 
 class GraphAgent:
+    SET_PREVIEW_LIMIT = 8
     enforce_finish_only: bool = False
     def _sanitize_thought_output(self, resp: str) -> str:
         """Keep exactly one line: 'Thought: <...>' and drop everything else."""
@@ -712,11 +713,18 @@ class GraphAgent:
         if samples:
             candidate["samples"] = list(samples)
 
-        preview = patch.get("preview")
-        if not preview and samples:
-            preview = "; ".join(samples[:2])
-        if preview:
-            candidate["preview"] = preview
+        preview_text = ""
+        preview_members, remaining = self._preview_members(members_list, self.SET_PREVIEW_LIMIT)
+        if preview_members:
+            preview_text = preview_members
+            if remaining > 0:
+                preview_text = f"{preview_text} …(+{remaining})"
+        elif samples:
+            preview_text = "; ".join(samples[:2])
+        if preview_text:
+            candidate["preview"] = preview_text
+        else:
+            candidate.pop("preview", None)
 
         counter = st.get("_set_update_counter", 0) + 1
         st["_set_update_counter"] = counter
@@ -800,6 +808,18 @@ class GraphAgent:
             if pieces:
                 return " ".join(pieces)
         return str(item)
+
+    def _preview_members(self, members: Sequence[Any], limit: int) -> Tuple[str, int]:
+        if not members:
+            return "", 0
+        if isinstance(members, (str, bytes)):
+            items = [members]
+        else:
+            items = list(members)
+        rendered = [self._format_preview_member(m) for m in items[:limit]]
+        remaining = max(0, len(items) - limit)
+        preview = ", ".join(rendered)
+        return preview, remaining
 
     @staticmethod
     def _normalize_members(result: Any) -> List[Any]:
@@ -1200,9 +1220,9 @@ class GraphAgent:
                     return ("ERROR: strict_gate", False, None, 0, False, [])
 
         members_list = meta_patch.get("members") or []
-        preview_members = ", ".join(self._format_preview_member(m) for m in members_list[:8]) if members_list else ""
-        if members_list and len(members_list) > 8:
-            preview_members += " …"
+        preview_members, remaining = self._preview_members(members_list, self.SET_PREVIEW_LIMIT)
+        if preview_members and remaining > 0:
+            preview_members = f"{preview_members} …(+{remaining})"
         obs_lines = [f"{fn} results:"]
         obs_lines.append(f"Members ({len(members_list)}): {preview_members or '∅'}")
         if value_present:
@@ -2597,7 +2617,14 @@ class GraphAgent:
                 tags.append("stage-target")
             tag_str = f" [{' '.join(tags)}]" if tags else ""
             size_text = f"size={size}" if size is not None else "size=?"
-            preview = meta.get("preview")
+            members = meta.get("members")
+            if not members:
+                members = (meta.get("actual") or {}).get("members")
+            preview, remaining = self._preview_members(members or [], self.SET_PREVIEW_LIMIT)
+            if preview and remaining > 0:
+                preview = f"{preview} …(+{remaining})"
+            elif not preview:
+                preview = meta.get("preview")
             lines.append(f"- {set_id} | {size_text} | {summary}{tag_str}")
             if preview:
                 lines.append(f"  {preview}")
