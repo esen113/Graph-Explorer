@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple, Set
+import copy
+import os
 
 from .linear_plan_generator import (
     convert_minimal_to_stage_steps,
@@ -39,6 +41,132 @@ import collections
 # ==============================
 def _default_reverse_map() -> Dict[str, str]:
     return dict(_load_reverse_map())
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+COLLAPSE_TYPE_FILTERS = _env_flag("TOT_PLAN_COLLAPSE_HELPERS", False)
+_TYPE_RELATION_WHITELIST = {
+    "common.topic.notable_types",
+    "type.object.type",
+}
+
+
+def _step_uses_alias(step: Step, alias: str) -> bool:
+    if not alias:
+        return False
+    if alias in (step.requires or []):
+        return True
+    for val in (step.args or {}).values():
+        if val == alias:
+            return True
+        if isinstance(val, list) and alias in val:
+            return True
+    return False
+
+
+def _fold_type_filter_steps(steps: List[Step]) -> List[Step]:
+    if not COLLAPSE_TYPE_FILTERS:
+        return steps
+
+    folded: List[Step] = []
+    i = 0
+    n = len(steps)
+    while i < n:
+        step = steps[i]
+        if (
+            i + 3 < n
+            and step.op == "HOP"
+            and step.args.get("direction", "fwd").lower() == "fwd"
+            and step.args.get("pred") in _TYPE_RELATION_WHITELIST
+        ):
+            hop_step = step
+            filter_step = steps[i + 1]
+            back_step = steps[i + 2]
+            intersect_step = steps[i + 3]
+
+            if not (
+                filter_step.op == "FILTER"
+                and back_step.op == "HOP"
+                and back_step.args.get("direction", "fwd").lower() == "rev"
+                and back_step.args.get("pred") == hop_step.args.get("pred")
+                and intersect_step.op == "INTERSECT"
+            ):
+                folded.append(copy.deepcopy(step))
+                i += 1
+                continue
+
+            base_alias = hop_step.requires[-1] if hop_step.requires else None
+            if not base_alias:
+                folded.append(copy.deepcopy(step))
+                i += 1
+                continue
+
+            intersect_sets = intersect_step.args.get("sets") or []
+            if base_alias not in intersect_sets or back_step.produces not in intersect_sets:
+                folded.append(copy.deepcopy(step))
+                i += 1
+                continue
+
+            filter_value = filter_step.args.get("value")
+            if not isinstance(filter_value, str):
+                folded.append(copy.deepcopy(step))
+                i += 1
+                continue
+
+            # 确保后续步骤不再依赖中间集合，否则跳过折叠
+            consumed_aliases = {
+                hop_step.produces,
+                filter_step.produces,
+                back_step.produces,
+            }
+            future_steps = steps[i + 4 :]
+            if any(
+                alias
+                and any(_step_uses_alias(s, alias) for s in future_steps)
+                for alias in consumed_aliases
+            ):
+                folded.append(copy.deepcopy(step))
+                i += 1
+                continue
+
+            hop_direction = hop_step.args.get("direction", "fwd").lower()
+            helper = {
+                "op": "relation_filter",
+                "relation": hop_step.args.get("pred"),
+                "direction": "rev" if hop_direction == "rev" else "fwd",
+                "value": filter_value if filter_value.startswith("ns:") else f"ns:{filter_value}",
+            }
+
+            folded.append(copy.deepcopy(hop_step))
+
+            new_filter = Step(
+                op="FILTER",
+                args={
+                    "from_set": base_alias,
+                    "attr": filter_step.args.get("attr"),
+                    "op": filter_step.args.get("op"),
+                    "value": filter_value,
+                },
+                produces=intersect_step.produces,
+                requires=[base_alias],
+                helpers=[helper],
+            )
+            folded.append(new_filter)
+            i += 4
+            continue
+
+        folded.append(copy.deepcopy(step))
+        i += 1
+
+    for idx, step in enumerate(folded):
+        step.uid = f"s{idx}"
+    return folded
 
 
 @dataclass
@@ -404,9 +532,10 @@ class Step:
     uid: Optional[str] = None
     produces_type: Optional[str] = None
     type_chain: List[str] = field(default_factory=list)
+    helpers: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_minimal(self) -> Dict[str, Any]:
-        return {
+        payload = {
             "uid": self.uid,
             "op": self.op,
             "args": dict(self.args or {}),
@@ -414,6 +543,9 @@ class Step:
             "requires": list(self.requires or []),
             "produces_type": self.produces_type,
         }
+        if self.helpers:
+            payload["helpers"] = copy.deepcopy(self.helpers)
+        return payload
 
 def _new_sid(counter: Dict[str,int]) -> str:
     i = counter.get("i", 0); counter["i"] = i+1; return f"S{i}"
@@ -1030,6 +1162,7 @@ def compile_query(*, sparql: str, catalog: Optional[GraphCatalog]=None,
     # 时间窗提取（NOT EXISTS || EXISTS）
     wins = _extract_time_windows(sparql)
     vis = build_visible_plan(sa, catalog, time_windows=wins)
+    vis = _fold_type_filter_steps(vis)
     vis_struct = _normalize_visible_steps(vis, catalog)
     stage_steps = convert_minimal_to_stage_steps(vis_struct)
     vis_text = render_visible_text(vis, catalog)
