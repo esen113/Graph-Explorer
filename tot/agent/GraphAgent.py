@@ -766,6 +766,15 @@ class GraphAgent:
         return str(item)
 
     @staticmethod
+    def _normalized_member_ids(members: List[Any]) -> List[str]:
+        out: List[str] = []
+        for item in members or []:
+            sig = GraphAgent._record_signature(item)
+            if sig:
+                out.append(sig)
+        return out
+
+    @staticmethod
     def _first_ids(members: List[Any], limit: int = 8) -> List[str]:
         out: List[str] = []
         for item in (members or [])[:limit]:
@@ -837,6 +846,86 @@ class GraphAgent:
                 return seq
             return [str(x) for x in seq]
         return [str(result)]
+
+    def _helper_relation_filter(
+        self,
+        base_ids: List[str],
+        candidate_ids: List[str],
+        helper: Dict[str, Any],
+    ) -> List[str]:
+        gfunc = getattr(self, "gfunc", None)
+        if gfunc is None:
+            return candidate_ids or base_ids
+        relation = helper.get("relation")
+        if not relation:
+            return candidate_ids or base_ids
+        direction = str(helper.get("direction", "fwd")).lower()
+        target = helper.get("value")
+        if isinstance(target, str) and target.startswith("ns:"):
+            target = target[3:]
+        target = str(target) if target is not None else None
+        hop_k = int(helper.get("k", 1))
+        path = helper.get("path") or []
+
+        seeds = candidate_ids or base_ids
+        if not seeds:
+            return []
+
+        result: List[str] = []
+        for cid in seeds:
+            frontier = {cid}
+            ok = True
+            for step in path:
+                rel = step.get("rel")
+                if not rel:
+                    ok = False
+                    break
+                step_dir = str(step.get("direction", "fwd")).lower()
+                step_k = int(step.get("k", 1))
+                next_nodes: Set[str] = set()
+                try:
+                    for node in frontier:
+                        neighbours = gfunc.hop_k([node], rel, k=step_k, reverse=(step_dir == "rev")) or []
+                        next_nodes.update(str(n) for n in neighbours)
+                except Exception:
+                    next_nodes = set()
+                if not next_nodes:
+                    ok = False
+                    break
+                frontier = next_nodes
+            if not ok:
+                continue
+
+            search_nodes = frontier if path else {cid}
+            neighbours: Set[str] = set()
+            try:
+                for node in search_nodes:
+                    hits = gfunc.hop_k([node], relation, k=hop_k, reverse=(direction == "rev")) or []
+                    neighbours.update(str(h) for h in hits)
+            except Exception:
+                neighbours = set()
+
+            if target is not None:
+                if target in neighbours:
+                    result.append(cid)
+            elif neighbours:
+                result.append(cid)
+        return result
+
+    def _apply_filter_helpers(
+        self,
+        base_members: List[Any],
+        filtered_members: List[Any],
+        helpers: List[Dict[str, Any]],
+    ) -> List[str]:
+        base_ids = self._normalized_member_ids(base_members)
+        current_ids = self._normalized_member_ids(filtered_members)
+        if not current_ids:
+            current_ids = list(base_ids)
+        for helper in helpers:
+            if helper.get("op") == "relation_filter":
+                current_ids = self._helper_relation_filter(base_ids, current_ids, helper)
+        return current_ids
 
     def _normalize_label_value(self, value: Any) -> str:
         if isinstance(value, str):
@@ -1068,6 +1157,15 @@ class GraphAgent:
                 args_local.get("value"),
             )
             members = self._normalize_members(filtered)
+            helper_steps = []
+            if action.get("helpers"):
+                helper_steps = action.get("helpers") or []
+            elif self.detector and getattr(self.detector, "current_step", None):
+                helper_step_info = self.detector.current_step()
+                if helper_step_info and helper_step_info.get("helpers"):
+                    helper_steps = helper_step_info.get("helpers") or []
+            if helper_steps:
+                members = self._normalize_members(self._apply_filter_helpers(base_members, members, helper_steps))
             if not members:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])

@@ -17,6 +17,7 @@ CWQ → Linear Plan（最小原语）+ 结构化 steps（无损对齐）
 注意：这里只做解析与落盘，不包含执行。
 """
 import argparse
+import copy
 import json
 import os
 import re
@@ -998,6 +999,7 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
         requires = list(st.get("requires", []) or [])
         args = st.get("args", {}) or {}
         produces_type = st.get("produces_type")
+        helpers = list(st.get("helpers") or [])
         if op == "RETRIEVE":
             stage_steps.append({
                 "uid": uid,
@@ -1042,6 +1044,8 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                     "value": args.get("value"),
                 },
             })
+            if helpers:
+                stage_steps[-1]["helpers"] = copy.deepcopy(helpers)
         elif op == "ORDER_BY":
             raw_from = args.get("from_set") or _extract_from_requires(st)
             stage_steps.append({
@@ -1122,6 +1126,8 @@ def convert_minimal_to_stage_steps(min_steps: List[Dict[str, Any]]) -> List[Dict
                 "produces_type": produces_type,
                 "requires": requires,
             })
+        if helpers and op != "FILTER":
+            stage_steps[-1]["helpers"] = copy.deepcopy(helpers)
     return stage_steps
 
 

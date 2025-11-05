@@ -776,6 +776,25 @@ class PlanRollout:
             op = filt_cfg.get("op", "==")
             value = filt_cfg.get("value")
             base = self.sets.get(from_set, [])
+            helpers = list(step.get("helpers") or [])
+            if helpers:
+                # Defer to env.step so GraphAgent applies helper logic (reverse hops/intersect)
+                self.sets.pop(produces, None)
+                logging.debug(
+                    "filter deferred to helpers uid=%s from=%s attr=%s helper_count=%d",
+                    step.get("uid"),
+                    from_set,
+                    attr,
+                    len(helpers),
+                )
+                if isinstance(value, str):
+                    label = self._value_label(value)
+                    if label:
+                        self._value_label_cache[self._normalize_mid(value)] = label
+                return {
+                    "name": "Filter",
+                    "args": {"from_set": from_set, "attr": attr, "op": op, "value": value},
+                }
             filtered = compute_filter(self.agent.gfunc, base, attr, op, value)
             self.sets[produces] = filtered
             logging.info(
