@@ -346,30 +346,34 @@ class PlanRollout:
 
         if not done:
             produces = (last_step or {}).get("produces")
-            final_nodes = self.sets.get(produces, []) if produces else []
-            final_attr = None
-            if (last_step or {}).get("kind") == "node_feature":
-                final_attr = (last_step.get("node_feature") or {}).get("attr")
-
+            final_nodes = list(self.sets.get(produces, [])) if produces else []
+            final_attr: Optional[str] = None
             final_values: List[str] = []
-            for mid in final_nodes:
-                value_text: Optional[str] = None
-                if final_attr and final_attr != "name":
-                    try:
-                        raw_value = self.agent.gfunc.get_feature(mid, final_attr)
-                    except Exception:
-                        raw_value = None
-                    if isinstance(raw_value, list):
-                        raw_value = raw_value[0] if raw_value else None
-                    if raw_value:
-                        value_text = str(raw_value)
-                if not value_text:
-                    value_text = self._node_label(mid)
-                if value_text:
-                    final_values.append(value_text)
 
-            if final_values:
-                ordered_unique = list(dict.fromkeys(final_values))
+            if last_step:
+                kind = last_step.get("kind")
+                if kind == "node_feature":
+                    nf_cfg = last_step.get("node_feature") or {}
+                    final_attr = nf_cfg.get("attr")
+                    if not final_nodes:
+                        ref = nf_cfg.get("id")
+                        if not ref:
+                            requires = last_step.get("requires") or []
+                            ref = requires[-1] if requires else None
+                        final_nodes = list(self._members_for_ref(ref))
+                    final_values = self._node_feature_values(final_nodes, final_attr)
+                else:
+                    if not final_nodes:
+                        requires = last_step.get("requires") or []
+                        ref = requires[-1] if requires else None
+                        final_nodes = list(self._members_for_ref(ref))
+                    final_values = self._format_general_values(final_nodes)
+
+            cleaned_values = [
+                val.strip() for val in final_values if isinstance(val, str) and val.strip()
+            ]
+            if cleaned_values:
+                ordered_unique = list(dict.fromkeys(cleaned_values))
                 final_answer = ", ".join(ordered_unique)
             else:
                 final_answer = ""
@@ -454,6 +458,89 @@ class PlanRollout:
         if val.startswith("ns:"):
             val = val[3:]
         return val
+
+    def _as_mid(self, value: Any) -> Optional[str]:
+        if not isinstance(value, str):
+            return None
+        norm = self._normalize_mid(value)
+        if norm.startswith(("m.", "g.")):
+            return norm
+        return None
+
+    def _stringify_feature_value(self, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                text = self._stringify_feature_value(item)
+                if text:
+                    return text
+            return None
+        text = str(value).strip()
+        return text or None
+
+    def _members_for_ref(self, ref: Any) -> List[Any]:
+        if ref is None:
+            return []
+        resolved = self._resolve_ref(ref)
+        refs: Sequence[Any]
+        if isinstance(resolved, (list, tuple)):
+            refs = list(resolved)
+        else:
+            refs = [resolved]
+        members: List[Any] = []
+        for item in refs:
+            key = item if isinstance(item, str) else None
+            if key:
+                seq = self.sets.get(key, [])
+                if seq:
+                    members.extend(seq)
+                    continue
+            if isinstance(ref, str):
+                seq = self.sets.get(ref, [])
+                if seq:
+                    members.extend(seq)
+        return members
+
+    def _node_feature_values(self, candidates: Sequence[Any], attr: Optional[str]) -> List[str]:
+        results: List[str] = []
+        for item in candidates:
+            if item is None:
+                continue
+            mid = self._as_mid(item)
+            if mid:
+                value_text: Optional[str] = None
+                if attr and attr != "name":
+                    try:
+                        raw_value = self.agent.gfunc.get_feature(mid, attr)
+                    except Exception:
+                        raw_value = None
+                    value_text = self._stringify_feature_value(raw_value)
+                elif attr == "name":
+                    value_text = fetch_name(self.agent.gfunc, mid)
+                if not value_text:
+                    value_text = self._node_label(mid)
+                if value_text:
+                    results.append(value_text)
+                continue
+            value_text = self._stringify_feature_value(item)
+            if value_text:
+                results.append(value_text)
+        return results
+
+    def _format_general_values(self, candidates: Sequence[Any]) -> List[str]:
+        out: List[str] = []
+        for item in candidates:
+            if item is None:
+                continue
+            mid = self._as_mid(item)
+            if mid:
+                value = self._node_label(mid)
+            else:
+                value = self._stringify_feature_value(item)
+            if value:
+                out.append(value)
+        return out
 
     def _value_label(self, value: str) -> Optional[str]:
         mid = self._normalize_mid(value)
