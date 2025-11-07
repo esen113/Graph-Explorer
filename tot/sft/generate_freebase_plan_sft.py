@@ -246,6 +246,7 @@ class PlanRollout:
         self.sets: Dict[str, List[str]] = {}
         self.uid_to_set: Dict[str, str] = {}
         self.records: List[Dict[str, Any]] = []
+        self.warning_events: List[Dict[str, Any]] = []
         self.text_output_dir = text_output_dir
         self._question_dir: Optional[Path] = None
         self._question_hint = (question or "").strip().rstrip("?")
@@ -263,6 +264,7 @@ class PlanRollout:
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
+        self.warning_events.clear()
 
         qdir = self._ensure_question_dir()
         if qdir is not None:
@@ -699,6 +701,14 @@ class PlanRollout:
         if err_code is not None:
             record["err_code"] = err_code
         self.records.append(record)
+        if err_code:
+            self.warning_events.append(
+                {
+                    "step_index": step_index,
+                    "phase": phase,
+                    "err_code": err_code,
+                }
+            )
 
     def _resolve_ref(self, ref: Any) -> Any:
         if isinstance(ref, list):
@@ -1024,6 +1034,11 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, help="Override dataset directory (default: tot/data/<dataset>).")
     parser.add_argument("--output", type=Path, default=Path("tot/sft/freebase_plan_sft.jsonl"))
     parser.add_argument("--text-output", type=Path, help="Optional human-readable log file for quick inspection.")
+    parser.add_argument(
+        "--warn-qids-output",
+        type=Path,
+        help="File to write questions filtered due to warnings (JSONL; defaults to <output>.warnings.txt).",
+    )
     parser.add_argument("--limit", type=int, default=0, help="Number of questions to process (0 = all).")
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument(
@@ -1062,6 +1077,13 @@ def main() -> None:
 
     dataset: Iterable[Any] = getattr(env.dataset, "items", [])
     out_path = args.output
+    warn_output_path = args.warn_qids_output
+    if warn_output_path is None:
+        warn_output_path = (
+            out_path.with_suffix(out_path.suffix + ".warnings.txt")
+            if out_path.suffix
+            else Path(str(out_path) + ".warnings.txt")
+        )
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     processed = 0
@@ -1069,6 +1091,8 @@ def main() -> None:
     skipped = 0
     skipped_by_list = 0
     skipped_not_in_only = 0
+    warning_filtered = 0
+    warning_entries: List[Dict[str, Any]] = []
 
     skip_qids: set[str] = set()
     if args.skip_qids_file:
@@ -1131,29 +1155,62 @@ def main() -> None:
                 skipped += 1
                 continue
 
+            if rollout.warning_events:
+                warning_filtered += 1
+                warning_entries.append(
+                    {
+                        "qid": qid,
+                        "question": sample.question,
+                        "err_codes": sorted(
+                            {
+                                str(evt.get("err_code"))
+                                for evt in rollout.warning_events
+                                if evt.get("err_code")
+                            }
+                        ),
+                        "warning_steps": [
+                            {
+                                "step_index": evt.get("step_index"),
+                                "phase": evt.get("phase"),
+                                "err_code": evt.get("err_code"),
+                            }
+                            for evt in rollout.warning_events
+                        ],
+                    }
+                )
+                continue
+
             for rec in rollout.records:
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
             written += len(rollout.records)
 
             if processed % max(1, args.log_every) == 0:
                 logging.info(
-                    "processed=%d written=%d skipped=%d skip_list=%d skip_not_in_only=%d output=%s",
+                    "processed=%d written=%d skipped=%d skip_list=%d skip_not_in_only=%d warn_filtered=%d output=%s",
                     processed,
                     written,
                     skipped,
                     skipped_by_list,
                     skipped_not_in_only,
+                    warning_filtered,
                     out_path,
                 )
 
+    warn_output_path.parent.mkdir(parents=True, exist_ok=True)
+    with warn_output_path.open("w", encoding="utf-8") as wout:
+        for entry in warning_entries:
+            wout.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
     logging.info(
-        "Done processed=%d written=%d skipped=%d skip_list=%d skip_not_in_only=%d output=%s",
+        "Done processed=%d written=%d skipped=%d skip_list=%d skip_not_in_only=%d warn_filtered=%d output=%s warn_log=%s",
         processed,
         written,
         skipped,
         skipped_by_list,
         skipped_not_in_only,
+        warning_filtered,
         out_path,
+        warn_output_path,
     )
 
 

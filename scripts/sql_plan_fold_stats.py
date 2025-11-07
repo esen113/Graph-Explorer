@@ -14,8 +14,19 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Dict, Iterable, List, Sequence
+
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def slugify(question: str) -> str:
+    if not question:
+        return "q_"
+    text = _NON_ALNUM_RE.sub("_", question.lower())
+    return (f"q_{text}")[:48]
+
 
 # Ensure folding is enabled before importing the pipeline.
 os.environ.setdefault("TOT_PLAN_COLLAPSE_HELPERS", "1")
@@ -103,7 +114,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sparql = row.get("sparql")
         if not sparql:
             continue
-        qid = row.get("ID") or row.get("id") or ""
+        question = row.get("question") or row.get("webqsp_question") or row.get("machine_question")
+        qid = slugify(question or "")
         total += 1
         try:
             output = compile_query(sparql=sparql)
