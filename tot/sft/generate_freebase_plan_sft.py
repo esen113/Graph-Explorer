@@ -114,22 +114,53 @@ def compute_hop_targets(
     rel: str,
     reverse: bool,
     k: int,
-) -> List[str]:
+) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """
+    Returns (dest_nodes, kept_sources, pruned_sources, reverse_only_sources).
+    reverse_only_sources lists the src IDs that only produced hits when we flipped direction.
+    """
     result: List[str] = []
+    kept_sources: List[str] = []
+    pruned_sources: List[str] = []
+    reverse_only_sources: List[str] = []
     seen: set[str] = set()
+
+    def _safe_hop(direction_reverse: bool, sid: str) -> List[str]:
+        try:
+            return list(gfunc.hop_k([sid], rel, k=k, reverse=direction_reverse))
+        except Exception as exc:
+            logging.warning(
+                "hop_k failed sid=%s rel=%s reverse=%s err=%s",
+                sid,
+                rel,
+                direction_reverse,
+                exc,
+            )
+            return []
+
     for sid in sources:
         if sid is None:
             continue
-        try:
-            neighbors = gfunc.hop_k([sid], rel, k=k, reverse=reverse)
-        except Exception as exc:
-            logging.warning("hop_k failed sid=%s rel=%s reverse=%s err=%s", sid, rel, reverse, exc)
-            neighbors = []
-        for nid in neighbors:
+        primary_hits = _safe_hop(reverse, sid)
+        used_reverse = False
+        hits = primary_hits
+        if not hits:
+            alt_hits = _safe_hop(not reverse, sid)
+            if alt_hits:
+                hits = alt_hits
+                used_reverse = True
+        if not hits:
+            pruned_sources.append(sid)
+            continue
+        kept_sources.append(sid)
+        if used_reverse:
+            reverse_only_sources.append(sid)
+        for nid in hits:
             if nid not in seen:
                 seen.add(nid)
                 result.append(nid)
-    return result
+
+    return result, kept_sources, pruned_sources, reverse_only_sources
 
 
 def compute_filter(
@@ -329,6 +360,7 @@ class PlanRollout:
                 reward=reward,
                 done=done,
                 err_code=step_info.get("err_code"),
+                meta=step_info.get("meta"),
             )
             obs, info = next_obs, step_info
             self._write_step_log(
@@ -681,6 +713,7 @@ class PlanRollout:
         reward: Optional[float] = None,
         done: Optional[bool] = None,
         err_code: Optional[Any] = None,
+        meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         record: Dict[str, Any] = {
             "qid": self.qid,
@@ -700,13 +733,20 @@ class PlanRollout:
             record["done"] = bool(done)
         if err_code is not None:
             record["err_code"] = err_code
+        if meta is not None:
+            record["meta"] = meta
         self.records.append(record)
-        if err_code:
+        warn_flag = bool(err_code)
+        warn_label = err_code
+        if not warn_flag and isinstance(meta, dict) and meta.get("auto_reverse"):
+            warn_flag = True
+            warn_label = "auto_reverse_applied"
+        if warn_flag:
             self.warning_events.append(
                 {
                     "step_index": step_index,
                     "phase": phase,
-                    "err_code": err_code,
+                    "err_code": warn_label,
                 }
             )
 
@@ -829,7 +869,36 @@ class PlanRollout:
                     sorted(self.sets.keys()),
                 )
                 return None
-            dest_nodes = compute_hop_targets(self.agent.gfunc, src_nodes, rel, reverse, k)
+            dest_nodes, filtered_srcs, pruned_srcs, reverse_only = compute_hop_targets(
+                self.agent.gfunc, src_nodes, rel, reverse, k
+            )
+            if filtered_srcs:
+                if pruned_srcs:
+                    logging.info(
+                        "hop prune uid=%s rel=%s removed=%d kept=%d first_removed=%s",
+                        step.get("uid"),
+                        rel,
+                        len(pruned_srcs),
+                        len(filtered_srcs),
+                        pruned_srcs[:3],
+                    )
+                src_for_action = filtered_srcs
+            else:
+                src_for_action = src_nodes
+                if pruned_srcs:
+                    logging.warning(
+                        "hop prune dropped all candidates uid=%s rel=%s; keeping original list",
+                        step.get("uid"),
+                        rel,
+                    )
+            if reverse_only:
+                logging.info(
+                    "hop reverse-only sources uid=%s rel=%s count=%d sample=%s",
+                    step.get("uid"),
+                    rel,
+                    len(reverse_only),
+                    reverse_only[:3],
+                )
             self.sets[produces] = dest_nodes
             logging.info(
                 "hop materialised uid=%s from=%s rel=%s reverse=%s src_size=%d dest_size=%d",
@@ -842,7 +911,7 @@ class PlanRollout:
             )
             return {
                 "name": "Hop",
-                "args": {"src": src_nodes, "rel": rel, "k": k, "reverse": reverse},
+                "args": {"src": src_for_action, "rel": rel, "k": k, "reverse": reverse},
             }
 
         if kind == "sort":

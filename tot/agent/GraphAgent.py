@@ -522,8 +522,23 @@ class GraphAgent:
                 if r in self.allowed_relations
             }
 
-        # 开关：是否启用自动反跳（也允许在 graph_config 里覆盖）
-        self.auto_reverse_enabled = bool(getattr(cfg, "AUTO_REVERSE_ENABLED", True))
+        # 开关：是否启用自动反跳（可被环境变量/graph_config 覆盖）
+        env_auto = os.getenv("AUTO_REVERSE_HOP")
+        cfg_auto = getattr(cfg, "AUTO_REVERSE_FALLBACK", None)
+        if cfg_auto is None:
+            cfg_auto = getattr(cfg, "AUTO_REVERSE_ENABLED", None)
+        if env_auto is not None:
+            self.auto_reverse_enabled = env_auto.strip().lower() in {"1", "true", "yes", "on"}
+        elif cfg_auto is None:
+            # 默认开启：即便没有 graph_config.py（如 freebase）
+            self.auto_reverse_enabled = True
+        else:
+            self.auto_reverse_enabled = bool(cfg_auto)
+        # Freebase 默认放宽多源类型检查，其他数据集可在 graph_config 覆盖
+        relax_default = backend == "freebase_sparql"
+        self.relax_hop_type_check = bool(
+            getattr(cfg, "RELAX_HOP_TYPE_CHECK", relax_default)
+        )
         if dataset_symm and not self.undirected_relations:
             self._log("boot", f"UNDIRECTED_RELATIONS configured but none recognized: {sorted(dataset_symm)[:8]}")
 
@@ -1522,6 +1537,8 @@ class GraphAgent:
         self.hop_counter = 0
         # 显示用：规范化签名 -> 模型当时输出顺序的 JSON（一模一样的键顺序/紧凑分隔）
         self._sig2pretty: Dict[str, str] = {}
+        self._last_action_meta: Optional[Dict[str, Any]] = None
+        self._pending_action_meta: Optional[Dict[str, Any]] = None
         self.finished = False
         self.answer = ""
         self.score = 0.0
@@ -1632,6 +1649,7 @@ class GraphAgent:
             "reflect_attempt": self._reflect_attempt if str(self._phase).startswith("reflection") else 0,
             "reflect_prev_thought": self._reflect_prev_thought,
         }
+        info["meta"] = copy.deepcopy(getattr(self, "_last_action_meta", None))
 
         return StepOutcome(
             prompt=prompt or "",
@@ -2105,6 +2123,7 @@ class GraphAgent:
                 self._log("observation", ob)
                 self._last_observation = ob
                 self._last_action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
+                self._last_action_meta = copy.deepcopy(getattr(self, "_pending_action_meta", None))
                 stage_for_child = self.stage_mgr.stack[-1]
 
                 if phase_name == "action":
@@ -3431,11 +3450,25 @@ class GraphAgent:
             val_extra["ok_ids"] = ok_ids
             val_extra["bad_ids"] = bad_ids
             val_extra["canon_srcs"] = canon_srcs
+            # 记录需要自动反向的节点
+            failed_src = [nid for nid, reason in bad_ids if reason == "maybe_you_need_reverse"]
+            if failed_src:
+                val_extra["failed_src"] = failed_src
             # 只有在「可用源」之间才检查多源类型一致性
             if len(ok_ids) > 1 and not self._same_node_type(ok_ids):
-                return (False, "MIXED_TYPE_SRC_HOP", val_extra)
+                val_extra["mixed_src_types"] = True
+                if not getattr(self, "relax_hop_type_check", False):
+                    return (False, "MIXED_TYPE_SRC_HOP", val_extra)
             if not ok_ids:
                 err_code = bad_ids[0][1] if bad_ids else "id_not_retrieved"
+                allow_auto_reverse = (
+                    not args.get("reverse", False)
+                    and self.auto_reverse_enabled
+                    and bool(failed_src)
+                )
+                if allow_auto_reverse:
+                    val_extra["auto_reverse_only"] = True
+                    return (True, "", val_extra)
                 return (False, err_code, val_extra)
             return (True, "", val_extra)
 
@@ -3446,6 +3479,7 @@ class GraphAgent:
         """
         改动2：把全部失败的 Observation 改成第一行就是 "ERROR: all_src_failed\n"。
         """
+        self._pending_action_meta = None
         fn = action.get("name", "")
         if not fn:
             st["last_err_code"] = "parse"
@@ -3676,36 +3710,15 @@ class GraphAgent:
             ok_ids = val_extra.get("ok_ids", [])
             bad_ids = val_extra.get("bad_ids", [])
 
-            union_results = set()
-            newly_added_ids = []
-            detail_lines = []
-            # 逐个 src 处理
-            for nid in ok_ids:
-                tried_auto_reverse = False
-                auto_reverse_fail = False
-                results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=rev))
+            failed_src = list(val_extra.get("failed_src") or [])
+            union_results: Set[str] = set()
+            newly_added_ids: List[str] = []
+            detail_lines: List[str] = []
 
-                if (
-                    self.auto_reverse_enabled
-                    and not results
-                    and (rel in self.undirected_relations)
-                ):
-                    alt_rev = not rev
-                    node_type = self._safe_node_type(nid)
-                    ok_dir, _ = self._check_hop_direction(
-                        node_type, rel, alt_rev, nid, st
-                    )
-                    tried_auto_reverse = True
-                    if ok_dir and (nid in self.gfunc.graph_index):
-                        results = list(
-                            self.gfunc.hop_k([nid], rel, k=kval, reverse=alt_rev)
-                        )
-                        auto_reverse_fail = not bool(results)
-                    else:
-                        auto_reverse_fail = True
-
-                union_results.update(results)
-                for d in results:
+            def _ingest_results(src_id: str, hits: Sequence[str], mark: str = "") -> None:
+                hit_list = list(hits)
+                union_results.update(hit_list)
+                for d in hit_list:
                     if d not in st["retrieved"]:
                         newly_added_ids.append(d)
                     st["retrieved"][d] = True
@@ -3717,7 +3730,7 @@ class GraphAgent:
                         except Exception:
                             node_t = feats.get("node_type", "")
                         self.g_evidence[d] = {
-                            "via": (nid, rel),
+                            "via": (src_id, rel),
                             "name": feats.get("name", ""),
                             "type": node_t,
                         }
@@ -3739,7 +3752,7 @@ class GraphAgent:
                         self._remember_label(d, label_candidate)
                     st.setdefault("retrieved_nodes", []).append(node)
                 relu, featu = set(), set()
-                for d in results[:3]:
+                for d in hit_list[:3]:
                     rr = self.gfunc.list_relations(d)
                     ff = self.gfunc.list_features(d)
                     relu.update(rr)
@@ -3748,24 +3761,53 @@ class GraphAgent:
                 old_fea = set(st.get("last_features", []))
                 st["last_relations"] = sorted(old_rel.union(relu))
                 st["last_features"] = sorted(old_fea.union(featu))
-                if tried_auto_reverse and auto_reverse_fail:
-                    mark = " (auto-reverse-fail)"
-                elif tried_auto_reverse:
-                    mark = " (auto-reverse)"
-                else:
-                    mark = ""
-                cnt = len(results)
-                # 如果希望只在有结果时显示数量，可写成  f"✔ from {nid} → ({cnt}) {results or '∅'}"
+                cnt = len(hit_list)
                 detail_lines.append(
-                    f"✔ from {nid} → {cnt} hits {results or '∅'}" + mark
+                    f"✔ from {src_id} → {cnt} hits {hit_list or '∅'}" + mark
                 )
 
+            for nid in ok_ids:
+                results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=rev))
+                _ingest_results(nid, results)
+
+            auto_reverse_allowed = (not rev) and self.auto_reverse_enabled
+            auto_reverse_used = False
+            auto_reverse_success: List[str] = []
+            auto_reverse_fail: List[str] = []
+            handled_bad: Set[str] = set()
+            if auto_reverse_allowed and failed_src:
+                auto_reverse_used = True
+                for nid in failed_src:
+                    results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=not rev))
+                    if results:
+                        auto_reverse_success.append(nid)
+                        _ingest_results(nid, results, mark=" (auto-reverse)")
+                    else:
+                        auto_reverse_fail.append(nid)
+                        detail_lines.append(
+                            f"✖ from {nid} → maybe_you_need_reverse (auto_reverse_failed)"
+                        )
+                    handled_bad.add(nid)
+
             for nid, reason in bad_ids:
+                if nid in handled_bad and reason == "maybe_you_need_reverse":
+                    continue
                 detail_lines.append(f"✖ from {nid} → {reason}")
 
+            if failed_src:
+                meta_payload = {
+                    "failed_src": list(failed_src),
+                    "auto_reverse": auto_reverse_used,
+                }
+                if auto_reverse_used:
+                    meta_payload["auto_reverse_success"] = list(auto_reverse_success)
+                    meta_payload["auto_reverse_failed"] = list(auto_reverse_fail)
+                self._pending_action_meta = meta_payload
+            else:
+                self._pending_action_meta = None
+
             # 若全部失败 / union 为空 => 第一行就返回 ERROR
-            # ---------- NEW ★ 覆盖逻辑 ----------
-            if len(ok_ids) == 0 or len(union_results) == 0:
+            if len(union_results) == 0:
                 uniq_reasons = {r for _, r in bad_ids}
                 if len(uniq_reasons) == 1:
                     reason = uniq_reasons.pop()
@@ -3885,6 +3927,15 @@ class GraphAgent:
                             "members": list(union_results),
                         },
                     }
+                    if failed_src:
+                        meta_patch["actual"]["failed_src"] = list(failed_src)
+                    if auto_reverse_used:
+                        hop_name = "ReverseHop" if rev else "ForwardHop"
+                        meta_patch["summary"] = f"{hop_name} + AutoReverse(rel={rel})"
+                        meta_patch["actual"]["auto_reverse_applied"] = True
+                        meta_patch["actual"]["auto_reverse_success"] = list(auto_reverse_success)
+                        meta_patch["actual"]["auto_reverse_failed"] = list(auto_reverse_fail)
+                        meta_patch["actual"]["warning"] = {"auto_reverse_applied": True}
                     if "requires" in cur_step:
                         meta_patch["requires"] = list(cur_step.get("requires") or [])
                     self._persist_meta(
