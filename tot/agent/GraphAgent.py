@@ -2421,6 +2421,12 @@ class GraphAgent:
             self._value_keys_set_norm.get(norm, set()),
         )
 
+    def _is_uri_key(self, key: str) -> bool:
+        if not isinstance(key, str):
+            return False
+        s = key.strip()
+        return s.startswith("http://") or s.startswith("https://")
+
     def _format_features_line(
         self, node_id: str, node_name: str, node_type: str, feat_keys: List[str], pad: str
     ) -> str:
@@ -2429,12 +2435,16 @@ class GraphAgent:
         parts = []
         # 1) 白名单：按声明顺序输出带值
         for k in ordered_list:
+            if self._is_uri_key(k):
+                continue
             val = self.gfunc.get_feature(node_id, k)
             if (val is None or val == "") and k == "name":
                 val = node_name or self.g_evidence.get(node_id, {}).get("name", "")
             parts.append(f"{k}:{self._q(val)}")
         # 2) 其它字段：对 name 相关字段补充实际取值；排除 node_type（已在第一行显示）
         for k in feat_keys:
+            if self._is_uri_key(k):
+                continue
             if k in allowed or k == "node_type":
                 continue
             display = k
@@ -2540,10 +2550,15 @@ class GraphAgent:
                 items = sorted(counts.items(), key=lambda kv: (kv[1] == 0, kv[0]))
                 names = {r for r, _ in items}
                 missing = [rel for rel in sorted(n.relations) if rel not in names]
-                rel_parts = [f"{r}({c})" for r, c in items] + missing
+                rel_parts = []
+                for r, c in items:
+                    if self._is_uri_key(r):
+                        continue
+                    rel_parts.append(f"{r}({c})")
+                rel_parts.extend(rel for rel in missing if not self._is_uri_key(rel))
                 rel_show = ", ".join(rel_parts)
             except AttributeError:
-                rel_show = ", ".join(sorted(n.relations))
+                rel_show = ", ".join(rel for rel in sorted(n.relations) if not self._is_uri_key(rel))
             node_name = (
                 n.name
                 or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("name", "")

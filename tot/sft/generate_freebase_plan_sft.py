@@ -1031,6 +1031,16 @@ def main() -> None:
         action="store_true",
         help="Use planner anchor MIDs as RetrieveNode keywords to skip keyword search.",
     )
+    parser.add_argument(
+        "--skip-qids-file",
+        type=Path,
+        help="Optional file containing question IDs to skip (one per line).",
+    )
+    parser.add_argument(
+        "--only-qids-file",
+        type=Path,
+        help="Optional file containing question IDs to process exclusively; when set, other questions are skipped.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1057,6 +1067,22 @@ def main() -> None:
     processed = 0
     written = 0
     skipped = 0
+    skipped_by_list = 0
+    skipped_not_in_only = 0
+
+    skip_qids: set[str] = set()
+    if args.skip_qids_file:
+        if not args.skip_qids_file.is_file():
+            raise FileNotFoundError(f"Skip list not found: {args.skip_qids_file}")
+        content = args.skip_qids_file.read_text(encoding="utf-8")
+        skip_qids = {line.strip() for line in content.splitlines() if line.strip()}
+
+    only_qids: set[str] = set()
+    if args.only_qids_file:
+        if not args.only_qids_file.is_file():
+            raise FileNotFoundError(f"Only-list not found: {args.only_qids_file}")
+        content = args.only_qids_file.read_text(encoding="utf-8")
+        only_qids = {line.strip() for line in content.splitlines() if line.strip()}
 
     text_root: Optional[Path] = None
     if args.text_output:
@@ -1074,6 +1100,14 @@ def main() -> None:
             if args.limit and processed >= args.limit:
                 break
             processed += 1
+
+            qid = str(sample.qid)
+            if only_qids and qid not in only_qids:
+                skipped_not_in_only += 1
+                continue
+            if skip_qids and qid in skip_qids:
+                skipped_by_list += 1
+                continue
 
             try:
                 obs, reward, done, info = env.reset(qid=sample.qid)
@@ -1103,18 +1137,22 @@ def main() -> None:
 
             if processed % max(1, args.log_every) == 0:
                 logging.info(
-                    "processed=%d written=%d skipped=%d output=%s",
+                    "processed=%d written=%d skipped=%d skip_list=%d skip_not_in_only=%d output=%s",
                     processed,
                     written,
                     skipped,
+                    skipped_by_list,
+                    skipped_not_in_only,
                     out_path,
                 )
 
     logging.info(
-        "Done processed=%d written=%d skipped=%d output=%s",
+        "Done processed=%d written=%d skipped=%d skip_list=%d skip_not_in_only=%d output=%s",
         processed,
         written,
         skipped,
+        skipped_by_list,
+        skipped_not_in_only,
         out_path,
     )
 
