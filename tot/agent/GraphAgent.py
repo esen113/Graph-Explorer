@@ -927,20 +927,88 @@ class GraphAgent:
                 result.append(cid)
         return result
 
+    @staticmethod
+    def _select_members_by_ids(members: List[Any], keep_ids: List[str]) -> List[Any]:
+        if not keep_ids:
+            return []
+        lookup: Dict[str, Any] = {}
+        for item in members or []:
+            sig = GraphAgent._record_signature(item)
+            if sig and sig not in lookup:
+                lookup[sig] = item
+        ordered: List[Any] = []
+        for sig in keep_ids:
+            if sig in lookup:
+                ordered.append(lookup[sig])
+            else:
+                ordered.append(sig)
+        return ordered
+
     def _apply_filter_helpers(
         self,
         base_members: List[Any],
         filtered_members: List[Any],
         helpers: List[Dict[str, Any]],
-    ) -> List[str]:
-        base_ids = self._normalized_member_ids(base_members)
-        current_ids = self._normalized_member_ids(filtered_members)
+        sets_meta: Dict[str, Any],
+    ) -> Tuple[List[Any], Dict[str, List[Any]]]:
+        members: List[Any] = list(filtered_members or [])
+        helper_alias_members: Dict[str, List[Any]] = {}
+        current_ids = self._normalized_member_ids(members)
         if not current_ids:
-            current_ids = list(base_ids)
+            current_ids = self._normalized_member_ids(base_members)
+            members = list(base_members or [])
+
         for helper in helpers:
-            if helper.get("op") == "relation_filter":
-                current_ids = self._helper_relation_filter(base_ids, current_ids, helper)
-        return current_ids
+            if helper.get("op") != "relation_filter":
+                continue
+            helper_from = helper.get("helper_from")
+            if helper_from:
+                source_members = self._members_of_set(sets_meta, str(helper_from))
+            else:
+                source_members = base_members
+            base_ids = self._normalized_member_ids(source_members)
+            if not base_ids:
+                continue
+            # 当 helper_from 提供 owner 集合时，从该集合出发筛选；否则沿用当前集合。
+            candidate_ids = current_ids if not helper_from else list(base_ids)
+            filtered_ids = self._helper_relation_filter(base_ids, candidate_ids, helper)
+            members = self._select_members_by_ids(
+                source_members if helper_from else members,
+                filtered_ids,
+            )
+            current_ids = filtered_ids
+            helper_to = helper.get("helper_to")
+            if helper_to:
+                helper_alias_members[str(helper_to)] = list(members)
+
+        return members, helper_alias_members
+
+    def _register_helper_sets(
+        self,
+        st: dict,
+        helper_alias_members: Dict[str, List[Any]],
+        source_step: Optional[Dict[str, Any]],
+        attr_name: str,
+    ) -> None:
+        if not helper_alias_members:
+            return
+        sets_meta = st.setdefault("sets_meta", {})
+        uid = (source_step or {}).get("uid")
+        for alias, members in helper_alias_members.items():
+            payload = {
+                "by_step": uid,
+                "members": list(members),
+                "actual": {
+                    "members": list(members),
+                    "kind": "helper_filter",
+                    "attr": attr_name,
+                    "summary": f"helper:{alias}",
+                },
+                "summary": f"helper:{alias}",
+            }
+            if attr_name:
+                payload["attr_hint"] = attr_name
+            sets_meta[alias] = payload
 
     def _normalize_label_value(self, value: Any) -> str:
         if isinstance(value, str):
@@ -1172,15 +1240,22 @@ class GraphAgent:
                 args_local.get("value"),
             )
             members = self._normalize_members(filtered)
-            helper_steps = []
+            helper_steps: List[Dict[str, Any]] = []
             if action.get("helpers"):
                 helper_steps = action.get("helpers") or []
             elif self.detector and getattr(self.detector, "current_step", None):
                 helper_step_info = self.detector.current_step()
                 if helper_step_info and helper_step_info.get("helpers"):
                     helper_steps = helper_step_info.get("helpers") or []
+            helper_alias_members: Dict[str, List[Any]] = {}
             if helper_steps:
-                members = self._normalize_members(self._apply_filter_helpers(base_members, members, helper_steps))
+                members, helper_alias_members = self._apply_filter_helpers(
+                    base_members,
+                    members,
+                    helper_steps,
+                    sets_meta,
+                )
+                members = self._normalize_members(members)
             if not members:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])
@@ -1318,6 +1393,7 @@ class GraphAgent:
 
         meta_patch["actual"] = actual
 
+        cur_step = None
         if self.detector and getattr(self.detector, "current_step", None):
             cur_step = self.detector.current_step()
             if cur_step and cur_step.get("produces"):
@@ -1328,6 +1404,8 @@ class GraphAgent:
                     meta_patch,
                     strict_flag=False,
                 )
+                if ok and helper_alias_members:
+                    self._register_helper_sets(st, helper_alias_members, cur_step, attr_name)
                 if not ok:
                     st["last_err_code"] = "strict_gate"
                     return ("ERROR: strict_gate", False, None, 0, False, [])

@@ -538,15 +538,19 @@ class PlanBuilder:
         return out
 
     def _emit_filter_edge(self, on_alias: str, pred: str, mid: str) -> str:
+        hop_alias = self._emit_hop(on_alias, pred, False, None)
         out = self._new_set()
         helper_value = mid if isinstance(mid, str) and mid.startswith("ns:") else f"ns:{mid}"
+        helper_alias = f"{out}_helper"
         helpers = [{
             "op": "relation_filter",
             "relation": pred,
             "direction": "fwd",
             "value": helper_value,
+            "helper_from": on_alias,
+            "helper_to": helper_alias,
         }]
-        self._emit("FILTER", {"attr": pred, "op": "==", "value": mid}, out, [on_alias], helpers=helpers)
+        self._emit("FILTER", {"attr": "id", "op": "==", "value": helper_value}, out, [hop_alias], helpers=helpers)
         self.alias_type[out] = self.alias_type.get(on_alias)
         self.alias_type_chain[out] = list(self.alias_type_chain.get(on_alias) or [])
         return out
@@ -773,8 +777,9 @@ class PlanBuilder:
                         out = self._emit_filter_edge(s_alias, p, const_mid)
                         cur_alias_by_var[s] = out
                         used_triples.add(idx); progressed = True; continue
-                    src_alias = self.const_alias.get(const_mid)
-                    if not src_alias:
+                    if const_mid in self.const_alias:
+                        src_alias = self.const_alias[const_mid]
+                    else:
                         src_alias = self._emit_retrieve(const_mid)
                     out = self._emit_hop(src_alias, p, True, s)
                     cur_alias_by_var[s] = out

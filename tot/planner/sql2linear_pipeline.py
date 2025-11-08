@@ -228,10 +228,11 @@ def _extract_where_body(sparql: str) -> str:
 # ----- 顶层 UNION 切分 + 尾随约束分发 -----
 def _split_union_sections(where_body: str) -> Tuple[List[str], str, str]:
     """
-    检测顶层 {…} UNION {…} 模式，返回 (blocks, tail)。
-    若无顶层 UNION，则返回 ([], 原始 where_body)。
-    tail 表示最后一个分支后仍位于同一层级的约束，需要并入每个分支。
+    检测顶层 {…} UNION {…} 模式，返回 (blocks, prefix, tail)。
+    若无顶层 UNION，则返回 ([], "", where_body)。
+    prefix / tail 表示位于 union 块前后的额外语句（需分发给每个分支）。
     """
+
     def _skip_ws_and_comments(pos: int) -> int:
         n_inner = len(where_body)
         i_inner = pos
@@ -247,51 +248,87 @@ def _split_union_sections(where_body: str) -> Tuple[List[str], str, str]:
             break
         return i_inner
 
-    i, n = 0, len(where_body)
+    n = len(where_body)
+    _UNION_GUARD_TOKENS = {"OPTIONAL", "FILTER", "GRAPH", "SERVICE", "BIND", "VALUES", "MINUS", "NOT", "EXISTS"}
+
+    def _prev_token(idx: int) -> str:
+        j = idx - 1
+        while j >= 0:
+            ch = where_body[j]
+            if ch.isspace():
+                j -= 1
+                continue
+            if ch == "#":
+                j = where_body.rfind("\n", 0, j)
+                if j < 0:
+                    return ""
+                continue
+            if ch in "{}.;":
+                return ch
+            if ch.isalnum() or ch in {":", "_", "."}:
+                end = j + 1
+                start = j
+                while start > 0 and (where_body[start - 1].isalnum() or where_body[start - 1] in {":", "_", "."}):
+                    start -= 1
+                return where_body[start:end].upper()
+            return ""
+        return ""
+
+    def _find_union_seed(start_idx: int) -> Optional[Tuple[int, int, str, int]]:
+        """返回 (block_start, block_end, block_text, pos_after_union)"""
+        i = start_idx
+        while i < n:
+            i = _skip_ws_and_comments(i)
+            if i >= n:
+                break
+            if where_body[i] != "{":
+                i += 1
+                continue
+            brace_idx = i
+            prev_tok = _prev_token(brace_idx)
+            if prev_tok in _UNION_GUARD_TOKENS:
+                blk, blk_end = _extract_block(where_body, brace_idx)
+                i = blk_end
+                continue
+            blk, blk_end = _extract_block(where_body, brace_idx)
+            k = _skip_ws_and_comments(blk_end)
+            if k < n and where_body[k:k+5].upper() == "UNION":
+                return brace_idx, blk_end, blk, k + 5
+            i = blk_end
+        return None
+
+    seed = _find_union_seed(0)
+    if not seed:
+        return [], "", where_body
+
     blocks: List[str] = []
-    saw_union = False
-    prefix = ""
-    first_block_seen = False
+    prefix = where_body[:seed[0]].strip()
+    blocks.append(seed[2])
+    i = seed[3]
+    tail = ""
 
     while True:
         i = _skip_ws_and_comments(i)
         if i >= n:
             break
         if where_body[i] != "{":
-            if not blocks:
-                next_brace = where_body.find("{", i)
-                if next_brace < 0:
-                    break
-                prefix = where_body[:next_brace].strip()
-                i = next_brace
-                continue
             tail = where_body[i:].strip()
-            return (blocks, prefix, tail) if saw_union and len(blocks) >= 2 else ([], "", where_body)
-
-        if not first_block_seen:
-            prefix = where_body[:i].strip()
-            first_block_seen = True
+            break
         blk, j = _extract_block(where_body, i)
         blocks.append(blk)
-        i = j
-
-        i = _skip_ws_and_comments(i)
+        i = _skip_ws_and_comments(j)
         if i >= n:
             break
-
         if where_body[i:i+5].upper() == "UNION":
-            saw_union = True
             i += 5
             continue
-
         tail = where_body[i:].strip()
-        return (blocks, prefix, tail) if saw_union and len(blocks) >= 2 else ([], "", where_body)
+        break
 
-    if saw_union and len(blocks) >= 2:
-        tail = where_body[_skip_ws_and_comments(i):].strip() if i < n else ""
-        return blocks, prefix, tail
+    if len(blocks) < 2:
+        return [], "", where_body
 
-    return [], "", where_body
+    return blocks, prefix, tail
 
 # ----- Property Path（/^ 与 /）的最小静态展开 -----
 _TP_WITH_PATH = re.compile(
@@ -827,7 +864,6 @@ def _visible_from_branch(
     *,
     ctx: BuildCtx,
     time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None,
-    allow_anchor_intersect: bool = True,
 ) -> Tuple[Optional[str], Dict[str,str], List[Tuple[str,str,str]]]:
 
     target = (sa.select_vars[0] if sa.select_vars else "?x")
@@ -846,10 +882,7 @@ def _visible_from_branch(
             anchors.append((s,p,"fwd",o))
             if s == target: var_from_pred[o] = p
         elif _is_var(s) and _is_mid(o):
-            if _is_probable_type_predicate(p):
-                enum_triples.append((s, p, o))
-                continue
-            anchors.append((o,p,"rev",s))
+            enum_triples.append((s, p, o))
         elif _is_var(s) and _is_var(o):
             var_edges.append((s,p,o))
             if s == target: var_from_pred[o] = p
@@ -879,7 +912,14 @@ def _visible_from_branch(
             seq.append((pp,dd,edge_key)); cur=u
         seq.reverse(); return seq
 
-    def relation_helper(pred: str, direction: str = "fwd", value: Optional[str] = None) -> Dict[str, Any]:
+    def relation_helper(
+        pred: str,
+        direction: str = "fwd",
+        value: Optional[str] = None,
+        *,
+        helper_from: Optional[str] = None,
+        helper_to: Optional[str] = None,
+    ) -> Dict[str, Any]:
         helper: Dict[str, Any] = {
             "op": "relation_filter",
             "relation": pred,
@@ -887,20 +927,82 @@ def _visible_from_branch(
         }
         if value:
             helper["value"] = value if value.startswith("ns:") else f"ns:{value}"
+        if helper_from:
+            helper["helper_from"] = helper_from
+        if helper_to:
+            helper["helper_to"] = helper_to
         return helper
 
+    def _walk_path_forward(src_alias: str, path: List[Tuple[str,str,Tuple[str,str,str]]]) -> str:
+        cur = src_alias
+        for (pp, dd, edge_key) in path:
+            nb = _new_sid(counter)
+            steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
+            if edge_key:
+                ctx.used_var_edges.add(edge_key)
+            cur = nb
+        return cur
+
+    def _walk_path_back(src_alias: str, path: List[Tuple[str,str,Tuple[str,str,str]]]) -> str:
+        cur = src_alias
+        for (pp, dd, _) in reversed(path):
+            nb = _new_sid(counter)
+            rev = "rev" if dd == "fwd" else "fwd"
+            steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [cur]))
+            cur = nb
+        return cur
+
+    def _enforce_mid_constraint(base_alias: Optional[str], owner_var: str, pred: str, mid: str) -> Optional[str]:
+        if not pred:
+            return base_alias
+        if owner_var == target and base_alias:
+            return apply_relation_filter(base_alias, pred, mid)
+        if base_alias:
+            path = bfs_path(target, owner_var)
+            if path:
+                reached = _walk_path_forward(base_alias, path)
+                filtered = apply_relation_filter(reached, pred, mid)
+                back = _walk_path_back(filtered, path)
+                ni = _new_sid(counter)
+                steps.append(Step("INTERSECT", {"sets": [base_alias, back]}, ni, [base_alias, back]))
+                return ni
+        const_alias = ctx.get_const_alias(mid)
+        owner_alias = _new_sid(counter)
+        steps.append(Step("HOP", {"pred": pred, "direction": "rev"}, owner_alias, [const_alias]))
+        if owner_var != target:
+            path_to_target = bfs_path(owner_var, target)
+            if path_to_target:
+                owner_alias = _walk_path_forward(owner_alias, path_to_target)
+        if base_alias:
+            ni = _new_sid(counter)
+            steps.append(Step("INTERSECT", {"sets": [base_alias, owner_alias]}, ni, [base_alias, owner_alias]))
+            return ni
+        return owner_alias
+
     def apply_relation_filter(alias: str, pred: str, value: str) -> str:
-        nf = _new_sid(counter)
+        hop_alias = _new_sid(counter)
+        steps.append(Step("HOP", {"pred": pred, "direction": "fwd"}, hop_alias, [alias]))
+        filtered_alias = _new_sid(counter)
+        helper_alias = f"{filtered_alias}_helper"
+        helper_value = value if str(value or "").startswith("ns:") else f"ns:{value}"
         steps.append(
             Step(
                 "FILTER",
-                {"attr": pred, "op": "==", "value": value},
-                nf,
-                [alias],
-                helpers=[relation_helper(pred, "fwd", value)],
+                {"attr": "id", "op": "==", "value": helper_value},
+                filtered_alias,
+                [hop_alias],
+                helpers=[
+                    relation_helper(
+                        pred,
+                        "fwd",
+                        value,
+                        helper_from=alias,
+                        helper_to=helper_alias,
+                    )
+                ],
             )
         )
-        return nf
+        return filtered_alias
 
     # 常量互斥收集（全部放到尾部一次 DIFF）
     for f in sa.filters:
@@ -937,110 +1039,17 @@ def _visible_from_branch(
     # 合流
     out_alias: Optional[str] = None
     if len(branch_out_aliases) >= 2:
-        comb_op = "INTERSECT" if allow_anchor_intersect else "UNION"
         u = _new_sid(counter)
-        steps.append(Step(comb_op, {"sets": branch_out_aliases}, u, branch_out_aliases))
+        steps.append(Step("INTERSECT", {"sets": branch_out_aliases}, u, branch_out_aliases))
         out_alias = u
     elif len(branch_out_aliases) == 1:
         out_alias = branch_out_aliases[0]
 
     # —— 类型常量约束：Hop → Filter(id) → ReverseHop —— 
-    if out_alias:
-        for (s, q_pred, mid) in enum_triples:
-            if not q_pred:
-                continue
-
-            applied_local = False
-            if s == target:
-                out_alias = apply_relation_filter(out_alias, q_pred, mid)
-                applied_local = True
-            elif _is_var(s):
-                path = bfs_path(target, s)
-                if path:
-                    cur = out_alias
-                    for (pp, dd, _) in path:
-                        nb = _new_sid(counter)
-                        steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
-                        cur = nb
-                    filtered_alias = apply_relation_filter(cur, q_pred, mid)
-                    back_alias = filtered_alias
-                    for (pp, dd, _) in reversed(path):
-                        nb = _new_sid(counter)
-                        rev = "rev" if dd == "fwd" else "fwd"
-                        steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back_alias]))
-                        back_alias = nb
-                    intersect_alias = _new_sid(counter)
-                    steps.append(
-                        Step(
-                            "INTERSECT",
-                            {"sets": [out_alias, back_alias]},
-                            intersect_alias,
-                            [out_alias, back_alias],
-                        )
-                    )
-                    out_alias = intersect_alias
-                    applied_local = True
-
-            if applied_local:
-                continue
-
-            if s == target:
-                hop_alias = _new_sid(counter)
-                steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [out_alias]))
-                filtered_alias = _new_sid(counter)
-                steps.append(
-                    Step(
-                        "FILTER",
-                        {"attr": "id", "op": "==", "value": mid},
-                        filtered_alias,
-                        [hop_alias],
-                        helpers=[relation_helper(q_pred, "fwd", mid)],
-                    )
-                )
-                back_alias = _new_sid(counter)
-                steps.append(
-                    Step("HOP", {"pred": q_pred, "direction": "rev"}, back_alias, [filtered_alias])
-                )
-                intersect_alias = _new_sid(counter)
-                steps.append(
-                    Step("INTERSECT", {"sets": [out_alias, back_alias]}, intersect_alias, [out_alias, back_alias])
-                )
-                out_alias = intersect_alias
-            elif _is_var(s):
-                path = bfs_path(target, s)
-                if not path:
-                    continue
-                cur = out_alias
-                for (pp, dd, _) in path:
-                    nb = _new_sid(counter)
-                    steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
-                    cur = nb
-                hop_alias = _new_sid(counter)
-                steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [cur]))
-                filtered_alias = _new_sid(counter)
-                steps.append(
-                    Step(
-                        "FILTER",
-                        {"attr": "id", "op": "==", "value": mid},
-                        filtered_alias,
-                        [hop_alias],
-                        helpers=[relation_helper(q_pred, "fwd", mid)],
-                    )
-                )
-                back_alias = _new_sid(counter)
-                steps.append(
-                    Step("HOP", {"pred": q_pred, "direction": "rev"}, back_alias, [filtered_alias])
-                )
-                for (pp, dd, _) in reversed(path):
-                    nb = _new_sid(counter)
-                    rev = "rev" if dd == "fwd" else "fwd"
-                    steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back_alias]))
-                    back_alias = nb
-                intersect_alias = _new_sid(counter)
-                steps.append(
-                    Step("INTERSECT", {"sets": [out_alias, back_alias]}, intersect_alias, [out_alias, back_alias])
-                )
-                out_alias = intersect_alias
+    for (s, q_pred, mid) in enum_triples:
+        new_alias = _enforce_mid_constraint(out_alias, s, q_pred, mid)
+        if new_alias:
+            out_alias = new_alias
 
     # —— 三元组对象字面量：半连接模板 / 直接 FILTER —— 
     if out_alias:
@@ -1067,36 +1076,41 @@ def _visible_from_branch(
                 out_alias = ni
 
     # —— FILTER 中 “变量 vs 字面量” 比较（含 xsd:*()） → 半连接模板 —— 
-    if out_alias:
-        for (v,op,lit) in _extract_var_lit_filters(sa.filters):
-            if v not in value_to_owner: continue
-            owner, q_pred = value_to_owner[v]
-            lit_val = _strip_literal(lit) or lit.strip('"')
-            is_mid_lit = isinstance(lit_val, str) and _is_mid(lit_val)
-            mid_core = _mid_val(lit_val) if is_mid_lit else lit_val
-            if owner == target:
-                if is_mid_lit and op == "==":
-                    out_alias = apply_relation_filter(out_alias, q_pred, mid_core)
-                else:
-                    nf=_new_sid(counter)
-                    steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
-                    out_alias = nf
-            else:
-                path = bfs_path(target, owner)
-                if not path: continue
-                cur = out_alias
-                for (pp,dd,_) in path:
-                    nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
-                if is_mid_lit and op == "==":
-                    filtered = apply_relation_filter(cur, q_pred, mid_core)
-                else:
-                    filtered=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, filtered, [cur]))
-                back=filtered
-                for (pp,dd,_) in reversed(path):
-                    nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
-                    steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
-                ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
-                out_alias = ni
+    for (v,op,lit) in _extract_var_lit_filters(sa.filters):
+        if v not in value_to_owner:
+            continue
+        owner, q_pred = value_to_owner[v]
+        lit_val = _strip_literal(lit) or lit.strip('"')
+        is_mid_lit = isinstance(lit_val, str) and _is_mid(lit_val)
+        mid_core = _mid_val(lit_val) if is_mid_lit else lit_val
+
+        if is_mid_lit and op == "==":
+            new_alias = _enforce_mid_constraint(out_alias, owner, q_pred, mid_core)
+            if new_alias:
+                out_alias = new_alias
+            continue
+
+        if not out_alias:
+            continue
+
+        if owner == target:
+            nf=_new_sid(counter)
+            steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
+            out_alias = nf
+        else:
+            path = bfs_path(target, owner)
+            if not path:
+                continue
+            cur = out_alias
+            for (pp,dd,_) in path:
+                nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+            filtered=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, filtered, [cur]))
+            back=filtered
+            for (pp,dd,_) in reversed(path):
+                nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+            ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
+            out_alias = ni
 
     # ------- 时间窗（NOT EXISTS || EXISTS）→ overlap 半连接模板 -------
     if out_alias and time_windows:
@@ -1160,7 +1174,6 @@ def build_visible_plan(sa: SparqlAST, catalog: GraphCatalog, *,
                 catalog,
                 ctx=ctx,
                 time_windows=time_windows,
-                allow_anchor_intersect=False,
             )
             if tail: branch_aliases.append(tail)
         if len(branch_aliases) >= 2:
