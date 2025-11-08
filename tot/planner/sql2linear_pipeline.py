@@ -226,30 +226,56 @@ def _extract_where_body(sparql: str) -> str:
     return inside
 
 # ----- 顶层 UNION 切分 + 尾随约束分发 -----
-def _split_union_sections(where_body: str) -> Tuple[List[str], str]:
+def _split_union_sections(where_body: str) -> Tuple[List[str], str, str]:
     """
     检测顶层 {…} UNION {…} 模式，返回 (blocks, tail)。
     若无顶层 UNION，则返回 ([], 原始 where_body)。
     tail 表示最后一个分支后仍位于同一层级的约束，需要并入每个分支。
     """
+    def _skip_ws_and_comments(pos: int) -> int:
+        n_inner = len(where_body)
+        i_inner = pos
+        while i_inner < n_inner:
+            ch = where_body[i_inner]
+            if ch.isspace():
+                i_inner += 1
+                continue
+            if ch == "#":
+                while i_inner < n_inner and where_body[i_inner] not in {"\n", "\r"}:
+                    i_inner += 1
+                continue
+            break
+        return i_inner
+
     i, n = 0, len(where_body)
     blocks: List[str] = []
     saw_union = False
+    prefix = ""
+    first_block_seen = False
 
     while True:
-        while i < n and where_body[i].isspace():
-            i += 1
+        i = _skip_ws_and_comments(i)
         if i >= n:
             break
         if where_body[i] != "{":
-            return [], where_body
+            if not blocks:
+                next_brace = where_body.find("{", i)
+                if next_brace < 0:
+                    break
+                prefix = where_body[:next_brace].strip()
+                i = next_brace
+                continue
+            tail = where_body[i:].strip()
+            return (blocks, prefix, tail) if saw_union and len(blocks) >= 2 else ([], "", where_body)
 
+        if not first_block_seen:
+            prefix = where_body[:i].strip()
+            first_block_seen = True
         blk, j = _extract_block(where_body, i)
         blocks.append(blk)
         i = j
 
-        while i < n and where_body[i].isspace():
-            i += 1
+        i = _skip_ws_and_comments(i)
         if i >= n:
             break
 
@@ -259,13 +285,13 @@ def _split_union_sections(where_body: str) -> Tuple[List[str], str]:
             continue
 
         tail = where_body[i:].strip()
-        return (blocks, tail) if saw_union and len(blocks) >= 2 else ([], where_body)
+        return (blocks, prefix, tail) if saw_union and len(blocks) >= 2 else ([], "", where_body)
 
     if saw_union and len(blocks) >= 2:
-        tail = where_body[i:].strip() if i < n else ""
-        return blocks, tail
+        tail = where_body[_skip_ws_and_comments(i):].strip() if i < n else ""
+        return blocks, prefix, tail
 
-    return [], where_body
+    return [], "", where_body
 
 # ----- Property Path（/^ 与 /）的最小静态展开 -----
 _TP_WITH_PATH = re.compile(
@@ -317,7 +343,7 @@ def parse_sparql(s: str) -> SparqlAST:
     where = _extract_where_body(s)
     # 先把 /^ 与 / 做静态展开
     where = _expand_paths_basic(where)
-    union_blocks, union_tail = _split_union_sections(where)
+    union_blocks, union_prefix, union_tail = _split_union_sections(where)
 
     if len(union_blocks) >= 2:
         order = []
@@ -335,7 +361,16 @@ def parse_sparql(s: str) -> SparqlAST:
         msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
         sel_vars = SPARQL_VAR_RE.findall(msel.group("vs") or "") if msel else []
         distinct = bool(msel and msel.group(1))
-        branches = [parse_synthetic_where(f"{blk} {union_tail}".strip()) for blk in union_blocks]
+        branches = []
+        for blk in union_blocks:
+            pieces = []
+            if union_prefix:
+                pieces.append(union_prefix)
+            pieces.append(blk)
+            if union_tail:
+                pieces.append(union_tail)
+            branch_body = " ".join(pieces).strip()
+            branches.append(parse_synthetic_where(branch_body))
         return SparqlAST(
             triples=[], optionals=[], minus=[], binds=[], values={}, filters=[],
             order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct,
@@ -786,9 +821,14 @@ def _normalize_visible_steps(steps: List[Step], catalog: GraphCatalog) -> List[D
 
     return minimal
 
-def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
-                         time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None
-                         ) -> Tuple[Optional[str], Dict[str,str], List[Tuple[str,str,str]]]:
+def _visible_from_branch(
+    sa: SparqlAST,
+    catalog: GraphCatalog,
+    *,
+    ctx: BuildCtx,
+    time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None,
+    allow_anchor_intersect: bool = True,
+) -> Tuple[Optional[str], Dict[str,str], List[Tuple[str,str,str]]]:
 
     target = (sa.select_vars[0] if sa.select_vars else "?x")
     triples = list(sa.triples)
@@ -839,6 +879,29 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
             seq.append((pp,dd,edge_key)); cur=u
         seq.reverse(); return seq
 
+    def relation_helper(pred: str, direction: str = "fwd", value: Optional[str] = None) -> Dict[str, Any]:
+        helper: Dict[str, Any] = {
+            "op": "relation_filter",
+            "relation": pred,
+            "direction": "rev" if (direction or "fwd").lower() == "rev" else "fwd",
+        }
+        if value:
+            helper["value"] = value if value.startswith("ns:") else f"ns:{value}"
+        return helper
+
+    def apply_relation_filter(alias: str, pred: str, value: str) -> str:
+        nf = _new_sid(counter)
+        steps.append(
+            Step(
+                "FILTER",
+                {"attr": pred, "op": "==", "value": value},
+                nf,
+                [alias],
+                helpers=[relation_helper(pred, "fwd", value)],
+            )
+        )
+        return nf
+
     # 常量互斥收集（全部放到尾部一次 DIFF）
     for f in sa.filters:
         if f.kind == "raw":
@@ -874,8 +937,9 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
     # 合流
     out_alias: Optional[str] = None
     if len(branch_out_aliases) >= 2:
+        comb_op = "INTERSECT" if allow_anchor_intersect else "UNION"
         u = _new_sid(counter)
-        steps.append(Step("INTERSECT", {"sets": branch_out_aliases}, u, branch_out_aliases))
+        steps.append(Step(comb_op, {"sets": branch_out_aliases}, u, branch_out_aliases))
         out_alias = u
     elif len(branch_out_aliases) == 1:
         out_alias = branch_out_aliases[0]
@@ -885,12 +949,53 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
         for (s, q_pred, mid) in enum_triples:
             if not q_pred:
                 continue
+
+            applied_local = False
+            if s == target:
+                out_alias = apply_relation_filter(out_alias, q_pred, mid)
+                applied_local = True
+            elif _is_var(s):
+                path = bfs_path(target, s)
+                if path:
+                    cur = out_alias
+                    for (pp, dd, _) in path:
+                        nb = _new_sid(counter)
+                        steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
+                        cur = nb
+                    filtered_alias = apply_relation_filter(cur, q_pred, mid)
+                    back_alias = filtered_alias
+                    for (pp, dd, _) in reversed(path):
+                        nb = _new_sid(counter)
+                        rev = "rev" if dd == "fwd" else "fwd"
+                        steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back_alias]))
+                        back_alias = nb
+                    intersect_alias = _new_sid(counter)
+                    steps.append(
+                        Step(
+                            "INTERSECT",
+                            {"sets": [out_alias, back_alias]},
+                            intersect_alias,
+                            [out_alias, back_alias],
+                        )
+                    )
+                    out_alias = intersect_alias
+                    applied_local = True
+
+            if applied_local:
+                continue
+
             if s == target:
                 hop_alias = _new_sid(counter)
                 steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [out_alias]))
                 filtered_alias = _new_sid(counter)
                 steps.append(
-                    Step("FILTER", {"attr": "id", "op": "==", "value": mid}, filtered_alias, [hop_alias])
+                    Step(
+                        "FILTER",
+                        {"attr": "id", "op": "==", "value": mid},
+                        filtered_alias,
+                        [hop_alias],
+                        helpers=[relation_helper(q_pred, "fwd", mid)],
+                    )
                 )
                 back_alias = _new_sid(counter)
                 steps.append(
@@ -914,7 +1019,13 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                 steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [cur]))
                 filtered_alias = _new_sid(counter)
                 steps.append(
-                    Step("FILTER", {"attr": "id", "op": "==", "value": mid}, filtered_alias, [hop_alias])
+                    Step(
+                        "FILTER",
+                        {"attr": "id", "op": "==", "value": mid},
+                        filtered_alias,
+                        [hop_alias],
+                        helpers=[relation_helper(q_pred, "fwd", mid)],
+                    )
                 )
                 back_alias = _new_sid(counter)
                 steps.append(
@@ -961,18 +1072,26 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
             if v not in value_to_owner: continue
             owner, q_pred = value_to_owner[v]
             lit_val = _strip_literal(lit) or lit.strip('"')
+            is_mid_lit = isinstance(lit_val, str) and _is_mid(lit_val)
+            mid_core = _mid_val(lit_val) if is_mid_lit else lit_val
             if owner == target:
-                nf=_new_sid(counter)
-                steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
-                out_alias = nf
+                if is_mid_lit and op == "==":
+                    out_alias = apply_relation_filter(out_alias, q_pred, mid_core)
+                else:
+                    nf=_new_sid(counter)
+                    steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
+                    out_alias = nf
             else:
                 path = bfs_path(target, owner)
                 if not path: continue
                 cur = out_alias
                 for (pp,dd,_) in path:
                     nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
-                nf=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [cur]))
-                back=nf
+                if is_mid_lit and op == "==":
+                    filtered = apply_relation_filter(cur, q_pred, mid_core)
+                else:
+                    filtered=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, filtered, [cur]))
+                back=filtered
                 for (pp,dd,_) in reversed(path):
                     nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
                     steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
@@ -1036,7 +1155,13 @@ def build_visible_plan(sa: SparqlAST, catalog: GraphCatalog, *,
     if sa.unions:
         branch_aliases: List[str] = []
         for br in sa.unions:
-            tail, _, _ = _visible_from_branch(br, catalog, ctx=ctx, time_windows=time_windows)
+            tail, _, _ = _visible_from_branch(
+                br,
+                catalog,
+                ctx=ctx,
+                time_windows=time_windows,
+                allow_anchor_intersect=False,
+            )
             if tail: branch_aliases.append(tail)
         if len(branch_aliases) >= 2:
             u=_new_sid(counter); steps.append(Step("UNION", {"sets": branch_aliases}, u, branch_aliases)); tail=u
