@@ -1259,6 +1259,8 @@ class GraphAgent:
                     sets_meta,
                 )
                 members = self._normalize_members(members)
+                # ensure downstream NodeFeature can read basic attributes like name
+                self._ensure_filter_attr_exposed(st, members, "name")
                 helper_override = True
             if not members:
                 st["last_err_code"] = "no_effect"
