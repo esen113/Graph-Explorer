@@ -55,6 +55,7 @@ _TYPE_RELATION_WHITELIST = {
     "common.topic.notable_types",
     "type.object.type",
 }
+_TYPE_RELATION_OVERRIDES = set(_TYPE_RELATION_WHITELIST)
 
 
 def _step_uses_alias(step: Step, alias: str) -> bool:
@@ -761,6 +762,12 @@ def _is_probable_type_predicate(predicate: str) -> bool:
 
     return True
 
+def _looks_like_type_relation(predicate: str) -> bool:
+    pred_clean = _strip_ns_prefix(predicate)
+    if pred_clean in _TYPE_RELATION_OVERRIDES:
+        return True
+    return _is_probable_type_predicate(pred_clean)
+
 @dataclass
 class BuildCtx:
     counter: Dict[str,int]
@@ -878,11 +885,18 @@ def _visible_from_branch(
     value_to_owner: Dict[str, Tuple[str,str]] = {}  # ?valVar -> (ownerVar, ownerPred)
 
     for (s,p,o) in triples:
+        pred_is_type = _looks_like_type_relation(p)
         if _is_mid(s) and _is_var(o):
+            if pred_is_type:
+                enum_triples.append((o, p, s))
+                continue
             anchors.append((s,p,"fwd",o))
             if s == target: var_from_pred[o] = p
         elif _is_var(s) and _is_mid(o):
-            enum_triples.append((s, p, o))
+            if pred_is_type:
+                enum_triples.append((s, p, o))
+                continue
+            anchors.append((o,p,"rev",s))
         elif _is_var(s) and _is_var(o):
             var_edges.append((s,p,o))
             if s == target: var_from_pred[o] = p
@@ -966,18 +980,7 @@ def _visible_from_branch(
                 ni = _new_sid(counter)
                 steps.append(Step("INTERSECT", {"sets": [base_alias, back]}, ni, [base_alias, back]))
                 return ni
-        const_alias = ctx.get_const_alias(mid)
-        owner_alias = _new_sid(counter)
-        steps.append(Step("HOP", {"pred": pred, "direction": "rev"}, owner_alias, [const_alias]))
-        if owner_var != target:
-            path_to_target = bfs_path(owner_var, target)
-            if path_to_target:
-                owner_alias = _walk_path_forward(owner_alias, path_to_target)
-        if base_alias:
-            ni = _new_sid(counter)
-            steps.append(Step("INTERSECT", {"sets": [base_alias, owner_alias]}, ni, [base_alias, owner_alias]))
-            return ni
-        return owner_alias
+        return base_alias
 
     def apply_relation_filter(alias: str, pred: str, value: str) -> str:
         hop_alias = _new_sid(counter)

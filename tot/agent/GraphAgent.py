@@ -1225,6 +1225,8 @@ class GraphAgent:
         attr_samples_before: List[str] = []
         attr_samples_after: List[str] = []
 
+        helper_alias_members: Dict[str, List[Any]] = {}
+
         if fn == "Filter":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
@@ -1247,7 +1249,6 @@ class GraphAgent:
                 helper_step_info = self.detector.current_step()
                 if helper_step_info and helper_step_info.get("helpers"):
                     helper_steps = helper_step_info.get("helpers") or []
-            helper_alias_members: Dict[str, List[Any]] = {}
             if helper_steps:
                 members, helper_alias_members = self._apply_filter_helpers(
                     base_members,
