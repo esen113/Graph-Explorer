@@ -53,7 +53,7 @@ class ConstantLLM:
         return self.thought_text
 
 
-def build_agent(dataset: str, data_dir: Path) -> GraphAgent:
+def build_agent(dataset: str, data_dir: Path, hide_plan_hints: bool = False) -> GraphAgent:
     args = SimpleNamespace()
     args.dataset = dataset
     args.path = str(data_dir)
@@ -65,6 +65,7 @@ def build_agent(dataset: str, data_dir: Path) -> GraphAgent:
     args.stage_budget = 6
     args.reason_max = 70
     args.json_max = 80
+    args.hide_plan_hints = hide_plan_hints
 
     agent = GraphAgent(ConstantLLM(), args, graph_agent_prompt)
     if not hasattr(agent, "args"):
@@ -1116,6 +1117,11 @@ def main() -> None:
         help="Use planner anchor MIDs as RetrieveNode keywords to skip keyword search.",
     )
     parser.add_argument(
+        "--hide-plan-in-prompt",
+        action="store_true",
+        help="Suppress planner stage progress/hints in rendered prompts while keeping the planner active.",
+    )
+    parser.add_argument(
         "--skip-qids-file",
         type=Path,
         help="Optional file containing question IDs to skip (one per line).",
@@ -1133,7 +1139,7 @@ def main() -> None:
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
-    agent = build_agent(args.dataset_name, data_dir)
+    agent = build_agent(args.dataset_name, data_dir, hide_plan_hints=args.hide_plan_in_prompt)
     if args.plan_retrieve_use_mid:
         setattr(agent.args, "plan_retrieve_use_mid", True)
     env = GraphAgentEnv(

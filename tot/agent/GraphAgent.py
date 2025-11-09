@@ -288,6 +288,11 @@ class GraphAgent:
         # 固定头部缓存（system + examples + graph_def + question）。
         # 仅缓存到 PHASE_TAIL 占位符为止，真实合同由 _prompt() 注入。
         self._fixed_head_cache: Dict[str, str] = {}
+        hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
+        env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
+        if env_hide is not None:
+            hide_plan_flag = env_hide.lower() in {"1", "true", "yes", "on"}
+        self.show_plan_hints = not hide_plan_flag
 
         self.REASON_MAX = getattr(args, "reason_max", 70)
         self.JSON_MAX = getattr(args, "json_max", 80)
@@ -2791,6 +2796,8 @@ class GraphAgent:
         return samples
 
     def _next_stage_target(self) -> Optional[str]:
+        if not getattr(self, "show_plan_hints", True):
+            return None
         det = getattr(self, "detector", None)
         if not det or not getattr(det, "enabled", False):
             return None
@@ -2803,6 +2810,8 @@ class GraphAgent:
         return None
 
     def _stage_progress_line(self, st: dict) -> str:
+        if not getattr(self, "show_plan_hints", True):
+            return ""
         det = getattr(self, "detector", None)
         if not det or not getattr(det, "enabled", False):
             return ""
@@ -3058,9 +3067,13 @@ class GraphAgent:
         else:
             ent_block = ""
 
-        stage_block = (
-            self.detector.hint() if (self.detector and self.detector.enabled) else ""
-        )
+        stage_block = ""
+        if (
+            getattr(self, "show_plan_hints", True)
+            and self.detector
+            and self.detector.enabled
+        ):
+            stage_block = self.detector.hint() or ""
 
         # --- 在 stage_block 之后插入可选分支 Hint ---
         hop_hint_block = ""
