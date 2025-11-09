@@ -1227,6 +1227,8 @@ class GraphAgent:
 
         helper_alias_members: Dict[str, List[Any]] = {}
 
+        helper_override = False
+
         if fn == "Filter":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
@@ -1257,6 +1259,7 @@ class GraphAgent:
                     sets_meta,
                 )
                 members = self._normalize_members(members)
+                helper_override = True
             if not members:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])
@@ -1292,6 +1295,17 @@ class GraphAgent:
             if attr_samples_after:
                 actual["attr_samples_after"] = list(attr_samples_after)
                 meta_patch["attr_samples_after"] = list(attr_samples_after)
+            if helper_override:
+                actual["helper_override"] = True
+                actual["helper_steps"] = helper_steps
+                actual["helper_from_sets"] = sorted(
+                    {str(h.get("helper_from")) for h in helper_steps if h.get("helper_from")}
+                )
+                actual["helper_to_sets"] = sorted(
+                    {str(h.get("helper_to")) for h in helper_steps if h.get("helper_to")}
+                )
+                meta_patch["helper_override"] = True
+                meta_patch["helper_steps"] = helper_steps
         elif fn == "OrderBy":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
