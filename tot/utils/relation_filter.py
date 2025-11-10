@@ -165,7 +165,8 @@ class RelationFilter:
 
         threshold = 0.20
         min_keep = max(1, int(self.cfg["min_keep"]))
-        topk = int(self.cfg["topk"])
+        base_topk = int(self.cfg["topk"])
+        topk = max(20, min(len(remaining), base_topk + len(remaining) // 5))
 
         keep = [idx for idx, score in sims if score >= threshold]
         sims_sorted = sorted(sims, key=lambda x: x[1], reverse=True)
