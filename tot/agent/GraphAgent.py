@@ -22,6 +22,7 @@ except ImportError:
     BASE_EXAMPLES = {}
 
 from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
+from tot.utils.relation_filter import RelationFilter
 
 _ERROR_MESSAGES = {
     "rel_banned": "rel_banned: The relation is banned by ban_edges.",
@@ -288,6 +289,32 @@ class GraphAgent:
         # 固定头部缓存（system + examples + graph_def + question）。
         # 仅缓存到 PHASE_TAIL 占位符为止，真实合同由 _prompt() 注入。
         self._fixed_head_cache: Dict[str, str] = {}
+        rel_filter_env = os.getenv("TOT_ENABLE_REL_FILTER", "0") == "1"
+        rel_filter_flag = bool(getattr(args, "enable_relation_filter", False) or rel_filter_env)
+        if rel_filter_flag:
+            rel_spacy = getattr(args, "relation_filter_spacy_model", None) or os.getenv(
+                "TOT_REL_FILTER_SPACY", "en_core_web_sm"
+            )
+            rel_embed = getattr(args, "relation_filter_embed_model", None) or os.getenv(
+                "TOT_REL_FILTER_EMBED", "sentence-transformers/all-mpnet-base-v2"
+            )
+            trigger_len = int(os.getenv("TOT_REL_FILTER_TRIGGER", "25"))
+            threshold = float(os.getenv("TOT_REL_FILTER_THRESHOLD", "0.30"))
+            topk = int(os.getenv("TOT_REL_FILTER_TOPK", "12"))
+            min_keep = int(os.getenv("TOT_REL_FILTER_MIN_KEEP", "5"))
+            max_phrases = int(os.getenv("TOT_REL_FILTER_MAX_PHRASES", "8"))
+            self.relation_filter = RelationFilter(
+                spacy_model=rel_spacy,
+                embed_model=rel_embed,
+                trigger_len=trigger_len,
+                threshold=threshold,
+                topk=topk,
+                min_keep=min_keep,
+                max_phrases=max_phrases,
+                logger=logger,
+            )
+        else:
+            self.relation_filter = None
         hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
         env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
         if env_hide is not None:
@@ -1625,6 +1652,8 @@ class GraphAgent:
             self._schema_light = False
         self.question = ""
         self.key = ""
+        if getattr(self, "relation_filter", None):
+            self.relation_filter.reset()
         self.debug_log: List[str] = []
         self.full_log: List[str] = []
         self.ban_edges: Set[tuple] = set()
@@ -1808,6 +1837,12 @@ class GraphAgent:
 
         self.question = question
         self.key = gold
+        if getattr(self, "relation_filter", None):
+            try:
+                self.relation_filter.prepare(question)
+            except Exception as exc:
+                logger.warning("Relation filter prepare failed: %s", exc)
+                self.relation_filter = None
 
         if plan_bundle is not None:
             self.plan_linear = plan_bundle.get("linear", []) or []
@@ -2653,6 +2688,20 @@ class GraphAgent:
             a.pop("requires", None)
         return f"{fn}:{json.dumps(a, sort_keys=True, ensure_ascii=False)}"
 
+    def _format_relation_display(self, entries: List[Tuple[str, str]]) -> str:
+        if not entries:
+            return ""
+        filtered = entries
+        rf = getattr(self, "relation_filter", None)
+        if rf is not None:
+            try:
+                filtered = rf.filter_relations(entries)
+            except Exception as exc:
+                logger.warning("Relation filter error: %s", exc)
+                self.relation_filter = None
+                filtered = entries
+        return ", ".join(display for _, display in filtered if display)
+
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
         Candidates:
@@ -2669,15 +2718,20 @@ class GraphAgent:
                 items = sorted(counts.items(), key=lambda kv: (kv[1] == 0, kv[0]))
                 names = {r for r, _ in items}
                 missing = [rel for rel in sorted(n.relations) if rel not in names]
-                rel_parts = []
+                rel_entries: List[Tuple[str, str]] = []
                 for r, c in items:
                     if self._is_uri_key(r):
                         continue
-                    rel_parts.append(f"{r}({c})")
-                rel_parts.extend(rel for rel in missing if not self._is_uri_key(rel))
-                rel_show = ", ".join(rel_parts)
+                    rel_entries.append((r, f"{r}({c})"))
+                rel_entries.extend(
+                    (rel, rel) for rel in missing if not self._is_uri_key(rel)
+                )
+                rel_show = self._format_relation_display(rel_entries)
             except AttributeError:
-                rel_show = ", ".join(rel for rel in sorted(n.relations) if not self._is_uri_key(rel))
+                rel_entries = [
+                    (rel, rel) for rel in sorted(n.relations) if not self._is_uri_key(rel)
+                ]
+                rel_show = self._format_relation_display(rel_entries)
             node_name = (
                 n.name
                 or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("name", "")
@@ -3977,6 +4031,12 @@ class GraphAgent:
                     or self.gfunc.get_feature(uid, "name")
                     or ""
                 )
+                rel_entries = [
+                    (rel, rel)
+                    for rel in sorted(self.gfunc.list_relations(uid))
+                    if not self._is_uri_key(rel)
+                ]
+                urels = self._format_relation_display(rel_entries)
                 union_lines.append(f"[{uid}] node_type={utype} relations=[{urels}]")
                 pad = " " * (len(str(uid)) + 2)
                 feat_keys = self._feature_keys_from_any(feats)
