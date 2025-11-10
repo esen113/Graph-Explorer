@@ -131,18 +131,27 @@ class RelationFilter:
 
     # ---------- filtering ----------
     def filter_relations(self, entries: Sequence[RelationEntry]) -> List[RelationEntry]:
+        if not entries:
+            return []
+        whitelist_tokens = ("notable_types", "node_type", "type.object")
+        always_keep = [
+            item for item in entries if any(tok in item[0] for tok in whitelist_tokens)
+        ]
+        remaining = [item for item in entries if item not in always_keep]
         if (
-            not self.enabled
+            not remaining
+            or not self.enabled
             or not self.profile
-            or not entries
-            or len(entries) <= int(self.cfg["trigger_len"])
+            or len(remaining) <= int(self.cfg["trigger_len"])
         ):
-            return list(entries)
+            combined = always_keep + remaining
+            return combined
         emb = self.profile.get("emb")
         if emb is None or not len(emb):
-            return list(entries)
+            combined = always_keep + remaining
+            return combined
         sims: List[Tuple[int, float]] = []
-        for idx, (rel, _) in enumerate(entries):
+        for idx, (rel, _) in enumerate(remaining):
             vec = self._relation_vector(rel)
             if vec is None:
                 sims.append((idx, 0.0))
@@ -154,7 +163,7 @@ class RelationFilter:
                 score = 0.0
             sims.append((idx, score))
 
-        threshold = float(self.cfg["threshold"])
+        threshold = 0.20
         min_keep = max(1, int(self.cfg["min_keep"]))
         topk = int(self.cfg["topk"])
 
@@ -164,7 +173,16 @@ class RelationFilter:
             keep = [idx for idx, _ in sims_sorted[:min_keep]]
         if topk > 0 and len(keep) > topk:
             keep = [idx for idx, _ in sims_sorted[:topk]]
-        keep_set = {idx for idx in keep if 0 <= idx < len(entries)}
+        keep_set = {idx for idx in keep if 0 <= idx < len(remaining)}
         if not keep_set:
-            return list(entries)
-        return [entries[i] for i in range(len(entries)) if i in keep_set]
+            combined = always_keep + remaining
+            return combined
+        filtered = [remaining[i] for i in range(len(remaining)) if i in keep_set]
+        combined = always_keep + filtered
+        deduped: List[RelationEntry] = []
+        seen = set()
+        for rel, display in combined:
+            if rel not in seen:
+                deduped.append((rel, display))
+                seen.add(rel)
+        return deduped
