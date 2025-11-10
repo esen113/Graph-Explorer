@@ -2718,10 +2718,22 @@ class GraphAgent:
         if not entries:
             return ""
         filtered = entries
+        forced = set()
+        nxt = None
+        det = getattr(self, "detector", None)
+        if det and getattr(det, "enabled", False):
+            try:
+                nxt = det.current_step()
+            except Exception:
+                nxt = None
+        if nxt and (nxt.get("kind") == "hop"):
+            rel_name = nxt.get("hop", {}).get("rel")
+            if rel_name:
+                forced.add(rel_name)
         rf = getattr(self, "relation_filter", None)
         if rf is not None:
             try:
-                filtered = rf.filter_relations(entries)
+                filtered = rf.filter_relations(entries, forced_keep=forced)
             except Exception as exc:
                 logger.warning("Relation filter error: %s", exc)
                 self.relation_filter = None

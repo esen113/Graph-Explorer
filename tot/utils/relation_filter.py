@@ -130,14 +130,23 @@ class RelationFilter:
         return vec
 
     # ---------- filtering ----------
-    def filter_relations(self, entries: Sequence[RelationEntry]) -> List[RelationEntry]:
+    def filter_relations(
+        self,
+        entries: Sequence[RelationEntry],
+        forced_keep: Optional[Sequence[str]] = None,
+    ) -> List[RelationEntry]:
         if not entries:
             return []
         whitelist_tokens = ("notable_types", "node_type", "type.object")
-        always_keep = [
-            item for item in entries if any(tok in item[0] for tok in whitelist_tokens)
-        ]
-        remaining = [item for item in entries if item not in always_keep]
+        forced_set = set(forced_keep or [])
+        always_keep = []
+        remaining = []
+        for item in entries:
+            rel = item[0]
+            if rel in forced_set or any(tok in rel for tok in whitelist_tokens):
+                always_keep.append(item)
+            else:
+                remaining.append(item)
         if (
             not remaining
             or not self.enabled
