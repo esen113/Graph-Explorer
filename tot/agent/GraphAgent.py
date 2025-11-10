@@ -4094,7 +4094,7 @@ class GraphAgent:
                     for rel in sorted(self.gfunc.list_relations(uid))
                     if not self._is_uri_key(rel)
                 ]
-                urels = self._format_relation_display(rel_entries)
+                urels = self._format_relation_display(uid, rel_entries)
                 union_lines.append(f"[{uid}] node_type={utype} relations=[{urels}]")
                 pad = " " * (len(str(uid)) + 2)
                 feat_keys = self._feature_keys_from_any(feats)
