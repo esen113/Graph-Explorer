@@ -17,6 +17,7 @@ bitsandbytes==0.45.2
 
 # 检索/数据（与你现有 ToT 依赖一致）
 sentence-transformers==2.7.0
+spacy==3.7.4
 faiss-cpu==1.8.0.post1 ; platform_machine != "arm64"
 datasets>=3.0.0
 pyarrow>=14,<17
@@ -34,6 +35,5 @@ sentencepiece==0.2.0
 # LangChain（保留）
 langchain==0.1.16
 langchain-openai==0.1.0
-
 
 

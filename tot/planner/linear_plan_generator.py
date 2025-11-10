@@ -36,6 +36,12 @@ REV_PROP_CANDIDATES = [
     Path(__file__).resolve().parent.parent / "ontology" / "reverse_properties",
 ]
 
+FB_ROLE_CANDIDATES = [
+    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles.tsv",
+    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles.txt",
+    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles",
+]
+
 
 @lru_cache(maxsize=1)
 def _load_reverse_map() -> Dict[str, str]:
@@ -67,6 +73,38 @@ def _projection_prefix_whitelist() -> List[str]:
     raw = os.getenv("PLAN_PROJECT_PREFIX_WHITELIST", "time.event.")
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     return parts or ["time.event."]
+
+@lru_cache(maxsize=1)
+def _load_property_types() -> Dict[str, str]:
+    mapping: Dict[str, str] = {}
+    for path in FB_ROLE_CANDIDATES:
+        if not path.exists():
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 3:
+                        mapping[parts[1]] = parts[2]
+        except OSError:
+            continue
+        if mapping:
+            break
+    return mapping
+
+def _is_literal_property_name(prop: str) -> bool:
+    target = _load_property_types().get(prop)
+    if not target:
+        return False
+    target = target.strip()
+    if not target:
+        return False
+    if target == "type.object":
+        return False
+    return target.startswith("type.")
 
 def unprefix(term: str) -> str:
     term = term.strip()
@@ -259,6 +297,31 @@ def parse_sparql(sparql: str) -> Dict[str, Any]:
     order_keys = parse_order_keys(sparql)
     union_groups_info = _split_union_groups(body)
     union_ranges = [(start, end) for _, start, end in union_groups_info] if union_groups_info else []
+    union_prefix = ""
+    union_suffix = ""
+    union_group_bodies: Optional[List[str]] = None
+    if union_groups_info:
+        first_start = union_ranges[0][0]
+        last_end = union_ranges[-1][1]
+        union_prefix = body[:first_start].strip()
+        union_suffix = body[last_end:].strip()
+        union_group_bodies = []
+        total_groups = len(union_groups_info)
+        for idx, (segment, seg_start, seg_end) in enumerate(union_groups_info):
+            core = segment
+            if idx == 0 and union_prefix and core.startswith(union_prefix):
+                core = core[len(union_prefix):].lstrip()
+            if idx == total_groups - 1 and union_suffix and core.rstrip().endswith(union_suffix):
+                core = core[: -len(union_suffix)].rstrip()
+            branch_core = _strip_braces(core)
+            pieces = []
+            if union_prefix:
+                pieces.append(union_prefix)
+            pieces.append(branch_core)
+            if union_suffix:
+                pieces.append(union_suffix)
+            branch_body = " ".join(pieces).strip()
+            union_group_bodies.append(branch_body)
 
     triples_top: List[Tuple[str,str,str]] = []
     triples_nested: List[Tuple[str,str,str]] = []
@@ -310,7 +373,7 @@ def parse_sparql(sparql: str) -> Dict[str, Any]:
         "order": order,
         "order_keys": order_keys,
         "limit": limit,
-        "union_groups": [_strip_braces(g) for g, _, _ in union_groups_info] if union_groups_info else None
+        "union_groups": union_group_bodies
     }
 
 # ============================== 计划构建（最小原语） ==============================
@@ -320,10 +383,11 @@ class PlanBuilder:
     仅改“落盘层”的算子名称与语义；解析/推进规则保持启发式。
     文本 plan 与结构 plan 同步维护，确保无损对齐。
     """
-    def __init__(self, item: Dict[str, Any]):
+    def __init__(self, item: Dict[str, Any], *, skip_dce: bool = False):
         self.item = item
         self.original_sparql = item.get("sparql", "")
         self.ast = parse_sparql(self.original_sparql)
+        self.skip_dce = skip_dce
         self.struct_steps: List[Dict[str, Any]] = []
         self.var_alias: Dict[str, str] = {}    # ?x -> S#
         self.const_alias: Dict[str, str] = {}  # m.xxx -> S#
@@ -374,14 +438,24 @@ class PlanBuilder:
     def _new_set(self) -> str:
         alias = f"S{self.sid}"; self.sid += 1; return alias
 
-    def _emit(self, op: str, args: Dict[str, Any], produces: Optional[str], requires: List[str]):
-        self.struct_steps.append({
+    def _emit(
+        self,
+        op: str,
+        args: Dict[str, Any],
+        produces: Optional[str],
+        requires: List[str],
+        helpers: Optional[List[Dict[str, Any]]] = None,
+    ):
+        payload = {
             "uid": f"s{len(self.struct_steps)}",
             "op": op,
             "args": args,
             "produces": produces,
             "requires": list(requires or []),
-        })
+        }
+        if helpers:
+            payload["helpers"] = copy.deepcopy(helpers)
+        self.struct_steps.append(payload)
 
     def _render_plan_text(self) -> str:
         lines: List[str] = []
@@ -464,8 +538,19 @@ class PlanBuilder:
         return out
 
     def _emit_filter_edge(self, on_alias: str, pred: str, mid: str) -> str:
+        hop_alias = self._emit_hop(on_alias, pred, False, None)
         out = self._new_set()
-        self._emit("FILTER", {"attr": pred, "op": "==", "value": mid}, out, [on_alias])
+        helper_value = mid if isinstance(mid, str) and mid.startswith("ns:") else f"ns:{mid}"
+        helper_alias = f"{out}_helper"
+        helpers = [{
+            "op": "relation_filter",
+            "relation": pred,
+            "direction": "fwd",
+            "value": helper_value,
+            "helper_from": on_alias,
+            "helper_to": helper_alias,
+        }]
+        self._emit("FILTER", {"attr": "id", "op": "==", "value": helper_value}, out, [hop_alias], helpers=helpers)
         self.alias_type[out] = self.alias_type.get(on_alias)
         self.alias_type_chain[out] = list(self.alias_type_chain.get(on_alias) or [])
         return out
@@ -649,7 +734,9 @@ class PlanBuilder:
                     return
 
     # ---------- 主流程 ----------
-    def build(self) -> Tuple[str, List[Dict[str, Any]]]:
+    def build(self, apply_dce: Optional[bool] = None) -> Tuple[str, List[Dict[str, Any]]]:
+        if apply_dce is None:
+            apply_dce = not self.skip_dce
         triples = list(self.ast["triples_top"])
         filters = list(self.ast["filters"])
         sel_var: Optional[str] = None
@@ -685,15 +772,18 @@ class PlanBuilder:
 
                 if is_var(s) and is_const(o):
                     s_alias = cur_alias_by_var.get(s) or self.var_alias.get(s)
+                    const_mid = unprefix(o)
                     if s_alias:
-                        out = self._emit_filter_edge(s_alias, p, unprefix(o))
+                        out = self._emit_filter_edge(s_alias, p, const_mid)
                         cur_alias_by_var[s] = out
                         used_triples.add(idx); progressed = True; continue
-                    elif unprefix(o) in self.const_alias:
-                        src = self._emit_retrieve(unprefix(o))
-                        out = self._emit_hop(src, p, True, s)
-                        cur_alias_by_var[s] = out
-                        used_triples.add(idx); progressed = True; continue
+                    if const_mid in self.const_alias:
+                        src_alias = self.const_alias[const_mid]
+                    else:
+                        src_alias = self._emit_retrieve(const_mid)
+                    out = self._emit_hop(src_alias, p, True, s)
+                    cur_alias_by_var[s] = out
+                    used_triples.add(idx); progressed = True; continue
 
                 if is_var(s) and is_var(o):
                     if self._var_name(o) in self.literal_object_vars:
@@ -866,8 +956,8 @@ class PlanBuilder:
             question = self.item.get("question", "")
             for group in union_groups:
                 sub_query = self._make_subquery_sparql(group)
-                sub_builder = PlanBuilder({"sparql": sub_query, "question": question})
-                _, sub_struct = sub_builder.build()
+                sub_builder = PlanBuilder({"sparql": sub_query, "question": question}, skip_dce=True)
+                _, sub_struct = sub_builder.build(apply_dce=False)
                 alias_map, branch_alias = self._replay_subplan(sub_struct)
                 if alias_map:
                     for var, alias in sub_builder.var_alias.items():
@@ -913,7 +1003,8 @@ class PlanBuilder:
             self._emit_node_feature(base, proj_attr, scope="to")
 
         # 9) DCE + 文本渲染
-        self._apply_dce()
+        if apply_dce:
+            self._apply_dce()
         plan_text = self._render_plan_text()
         return plan_text, self.struct_steps
 
@@ -1184,42 +1275,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-FB_ROLE_CANDIDATES = [
-    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles.tsv",
-    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles.txt",
-    Path(__file__).resolve().parent.parent / "ontology" / "fb_roles",
-]
-
-
-@lru_cache(maxsize=1)
-def _load_property_types() -> Dict[str, str]:
-    mapping: Dict[str, str] = {}
-    for path in FB_ROLE_CANDIDATES:
-        if not path.exists():
-            continue
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    parts = line.split("\t")
-                    if len(parts) >= 3:
-                        mapping[parts[1]] = parts[2]
-        except OSError:
-            continue
-        if mapping:
-            break
-    return mapping
-
-
-def _is_literal_property_name(prop: str) -> bool:
-    target = _load_property_types().get(prop)
-    if not target:
-        return False
-    target = target.strip()
-    if not target:
-        return False
-    if target == "type.object":
-        return False
-    return target.startswith("type.")

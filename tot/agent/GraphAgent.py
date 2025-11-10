@@ -22,6 +22,7 @@ except ImportError:
     BASE_EXAMPLES = {}
 
 from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
+from tot.utils.relation_filter import RelationFilter
 
 _ERROR_MESSAGES = {
     "rel_banned": "rel_banned: The relation is banned by ban_edges.",
@@ -288,6 +289,39 @@ class GraphAgent:
         # 固定头部缓存（system + examples + graph_def + question）。
         # 仅缓存到 PHASE_TAIL 占位符为止，真实合同由 _prompt() 注入。
         self._fixed_head_cache: Dict[str, str] = {}
+        rel_filter_env = os.getenv("TOT_ENABLE_REL_FILTER", "0") == "1"
+        rel_filter_flag = bool(getattr(args, "enable_relation_filter", False) or rel_filter_env)
+        if rel_filter_flag:
+            rel_spacy = getattr(args, "relation_filter_spacy_model", None) or os.getenv(
+                "TOT_REL_FILTER_SPACY", "en_core_web_sm"
+            )
+            rel_embed = getattr(args, "relation_filter_embed_model", None) or os.getenv(
+                "TOT_REL_FILTER_EMBED", "sentence-transformers/all-mpnet-base-v2"
+            )
+            trigger_len = int(os.getenv("TOT_REL_FILTER_TRIGGER", "25"))
+            threshold = float(os.getenv("TOT_REL_FILTER_THRESHOLD", "0.30"))
+            topk = int(os.getenv("TOT_REL_FILTER_TOPK", "12"))
+            min_keep = int(os.getenv("TOT_REL_FILTER_MIN_KEEP", "5"))
+            max_phrases = int(os.getenv("TOT_REL_FILTER_MAX_PHRASES", "8"))
+            self.relation_filter = RelationFilter(
+                spacy_model=rel_spacy,
+                embed_model=rel_embed,
+                trigger_len=trigger_len,
+                threshold=threshold,
+                topk=topk,
+                min_keep=min_keep,
+                max_phrases=max_phrases,
+                logger=logger,
+            )
+        else:
+            self.relation_filter = None
+        self._relation_filter_log_path: Optional[str] = None
+        self._relation_filter_dropped: Dict[str, List[Dict[str, Any]]] = {}
+        hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
+        env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
+        if env_hide is not None:
+            hide_plan_flag = env_hide.lower() in {"1", "true", "yes", "on"}
+        self.show_plan_hints = not hide_plan_flag
 
         self.REASON_MAX = getattr(args, "reason_max", 70)
         self.JSON_MAX = getattr(args, "json_max", 80)
@@ -522,8 +556,23 @@ class GraphAgent:
                 if r in self.allowed_relations
             }
 
-        # 开关：是否启用自动反跳（也允许在 graph_config 里覆盖）
-        self.auto_reverse_enabled = bool(getattr(cfg, "AUTO_REVERSE_ENABLED", True))
+        # 开关：是否启用自动反跳（可被环境变量/graph_config 覆盖）
+        env_auto = os.getenv("AUTO_REVERSE_HOP")
+        cfg_auto = getattr(cfg, "AUTO_REVERSE_FALLBACK", None)
+        if cfg_auto is None:
+            cfg_auto = getattr(cfg, "AUTO_REVERSE_ENABLED", None)
+        if env_auto is not None:
+            self.auto_reverse_enabled = env_auto.strip().lower() in {"1", "true", "yes", "on"}
+        elif cfg_auto is None:
+            # 默认开启：即便没有 graph_config.py（如 freebase）
+            self.auto_reverse_enabled = True
+        else:
+            self.auto_reverse_enabled = bool(cfg_auto)
+        # Freebase 默认放宽多源类型检查，其他数据集可在 graph_config 覆盖
+        relax_default = backend == "freebase_sparql"
+        self.relax_hop_type_check = bool(
+            getattr(cfg, "RELAX_HOP_TYPE_CHECK", relax_default)
+        )
         if dataset_symm and not self.undirected_relations:
             self._log("boot", f"UNDIRECTED_RELATIONS configured but none recognized: {sorted(dataset_symm)[:8]}")
 
@@ -912,20 +961,88 @@ class GraphAgent:
                 result.append(cid)
         return result
 
+    @staticmethod
+    def _select_members_by_ids(members: List[Any], keep_ids: List[str]) -> List[Any]:
+        if not keep_ids:
+            return []
+        lookup: Dict[str, Any] = {}
+        for item in members or []:
+            sig = GraphAgent._record_signature(item)
+            if sig and sig not in lookup:
+                lookup[sig] = item
+        ordered: List[Any] = []
+        for sig in keep_ids:
+            if sig in lookup:
+                ordered.append(lookup[sig])
+            else:
+                ordered.append(sig)
+        return ordered
+
     def _apply_filter_helpers(
         self,
         base_members: List[Any],
         filtered_members: List[Any],
         helpers: List[Dict[str, Any]],
-    ) -> List[str]:
-        base_ids = self._normalized_member_ids(base_members)
-        current_ids = self._normalized_member_ids(filtered_members)
+        sets_meta: Dict[str, Any],
+    ) -> Tuple[List[Any], Dict[str, List[Any]]]:
+        members: List[Any] = list(filtered_members or [])
+        helper_alias_members: Dict[str, List[Any]] = {}
+        current_ids = self._normalized_member_ids(members)
         if not current_ids:
-            current_ids = list(base_ids)
+            current_ids = self._normalized_member_ids(base_members)
+            members = list(base_members or [])
+
         for helper in helpers:
-            if helper.get("op") == "relation_filter":
-                current_ids = self._helper_relation_filter(base_ids, current_ids, helper)
-        return current_ids
+            if helper.get("op") != "relation_filter":
+                continue
+            helper_from = helper.get("helper_from")
+            if helper_from:
+                source_members = self._members_of_set(sets_meta, str(helper_from))
+            else:
+                source_members = base_members
+            base_ids = self._normalized_member_ids(source_members)
+            if not base_ids:
+                continue
+            # 当 helper_from 提供 owner 集合时，从该集合出发筛选；否则沿用当前集合。
+            candidate_ids = current_ids if not helper_from else list(base_ids)
+            filtered_ids = self._helper_relation_filter(base_ids, candidate_ids, helper)
+            members = self._select_members_by_ids(
+                source_members if helper_from else members,
+                filtered_ids,
+            )
+            current_ids = filtered_ids
+            helper_to = helper.get("helper_to")
+            if helper_to:
+                helper_alias_members[str(helper_to)] = list(members)
+
+        return members, helper_alias_members
+
+    def _register_helper_sets(
+        self,
+        st: dict,
+        helper_alias_members: Dict[str, List[Any]],
+        source_step: Optional[Dict[str, Any]],
+        attr_name: str,
+    ) -> None:
+        if not helper_alias_members:
+            return
+        sets_meta = st.setdefault("sets_meta", {})
+        uid = (source_step or {}).get("uid")
+        for alias, members in helper_alias_members.items():
+            payload = {
+                "by_step": uid,
+                "members": list(members),
+                "actual": {
+                    "members": list(members),
+                    "kind": "helper_filter",
+                    "attr": attr_name,
+                    "summary": f"helper:{alias}",
+                },
+                "summary": f"helper:{alias}",
+            }
+            if attr_name:
+                payload["attr_hint"] = attr_name
+            sets_meta[alias] = payload
 
     def _normalize_label_value(self, value: Any) -> str:
         if isinstance(value, str):
@@ -1142,6 +1259,10 @@ class GraphAgent:
         attr_samples_before: List[str] = []
         attr_samples_after: List[str] = []
 
+        helper_alias_members: Dict[str, List[Any]] = {}
+
+        helper_override = False
+
         if fn == "Filter":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
@@ -1157,7 +1278,7 @@ class GraphAgent:
                 args_local.get("value"),
             )
             members = self._normalize_members(filtered)
-            helper_steps = []
+            helper_steps: List[Dict[str, Any]] = []
             if action.get("helpers"):
                 helper_steps = action.get("helpers") or []
             elif self.detector and getattr(self.detector, "current_step", None):
@@ -1165,7 +1286,16 @@ class GraphAgent:
                 if helper_step_info and helper_step_info.get("helpers"):
                     helper_steps = helper_step_info.get("helpers") or []
             if helper_steps:
-                members = self._normalize_members(self._apply_filter_helpers(base_members, members, helper_steps))
+                members, helper_alias_members = self._apply_filter_helpers(
+                    base_members,
+                    members,
+                    helper_steps,
+                    sets_meta,
+                )
+                members = self._normalize_members(members)
+                # ensure downstream NodeFeature can read basic attributes like name
+                self._ensure_filter_attr_exposed(st, members, "name")
+                helper_override = True
             if not members:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])
@@ -1201,6 +1331,17 @@ class GraphAgent:
             if attr_samples_after:
                 actual["attr_samples_after"] = list(attr_samples_after)
                 meta_patch["attr_samples_after"] = list(attr_samples_after)
+            if helper_override:
+                actual["helper_override"] = True
+                actual["helper_steps"] = helper_steps
+                actual["helper_from_sets"] = sorted(
+                    {str(h.get("helper_from")) for h in helper_steps if h.get("helper_from")}
+                )
+                actual["helper_to_sets"] = sorted(
+                    {str(h.get("helper_to")) for h in helper_steps if h.get("helper_to")}
+                )
+                meta_patch["helper_override"] = True
+                meta_patch["helper_steps"] = helper_steps
         elif fn == "OrderBy":
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
@@ -1303,6 +1444,7 @@ class GraphAgent:
 
         meta_patch["actual"] = actual
 
+        cur_step = None
         if self.detector and getattr(self.detector, "current_step", None):
             cur_step = self.detector.current_step()
             if cur_step and cur_step.get("produces"):
@@ -1313,6 +1455,8 @@ class GraphAgent:
                     meta_patch,
                     strict_flag=False,
                 )
+                if ok and helper_alias_members:
+                    self._register_helper_sets(st, helper_alias_members, cur_step, attr_name)
                 if not ok:
                     st["last_err_code"] = "strict_gate"
                     return ("ERROR: strict_gate", False, None, 0, False, [])
@@ -1510,6 +1654,9 @@ class GraphAgent:
             self._schema_light = False
         self.question = ""
         self.key = ""
+        if getattr(self, "relation_filter", None):
+            self.relation_filter.reset()
+        self._relation_filter_dropped = {}
         self.debug_log: List[str] = []
         self.full_log: List[str] = []
         self.ban_edges: Set[tuple] = set()
@@ -1522,6 +1669,8 @@ class GraphAgent:
         self.hop_counter = 0
         # 显示用：规范化签名 -> 模型当时输出顺序的 JSON（一模一样的键顺序/紧凑分隔）
         self._sig2pretty: Dict[str, str] = {}
+        self._last_action_meta: Optional[Dict[str, Any]] = None
+        self._pending_action_meta: Optional[Dict[str, Any]] = None
         self.finished = False
         self.answer = ""
         self.score = 0.0
@@ -1632,6 +1781,7 @@ class GraphAgent:
             "reflect_attempt": self._reflect_attempt if str(self._phase).startswith("reflection") else 0,
             "reflect_prev_thought": self._reflect_prev_thought,
         }
+        info["meta"] = copy.deepcopy(getattr(self, "_last_action_meta", None))
 
         return StepOutcome(
             prompt=prompt or "",
@@ -1690,6 +1840,12 @@ class GraphAgent:
 
         self.question = question
         self.key = gold
+        if getattr(self, "relation_filter", None):
+            try:
+                self.relation_filter.prepare(question)
+            except Exception as exc:
+                logger.warning("Relation filter prepare failed: %s", exc)
+                self.relation_filter = None
 
         if plan_bundle is not None:
             self.plan_linear = plan_bundle.get("linear", []) or []
@@ -2105,6 +2261,7 @@ class GraphAgent:
                 self._log("observation", ob)
                 self._last_observation = ob
                 self._last_action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
+                self._last_action_meta = copy.deepcopy(getattr(self, "_pending_action_meta", None))
                 stage_for_child = self.stage_mgr.stack[-1]
 
                 if phase_name == "action":
@@ -2534,6 +2691,86 @@ class GraphAgent:
             a.pop("requires", None)
         return f"{fn}:{json.dumps(a, sort_keys=True, ensure_ascii=False)}"
 
+    def _relation_filter_log_file(self) -> str:
+        if self._relation_filter_log_path:
+            return self._relation_filter_log_path
+        log_dir = getattr(self, "_log_dir", ".")
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "relation_filter_stats.jsonl")
+        self._relation_filter_log_path = path
+        return path
+
+    def _log_relation_filter_event(self, payload: Dict[str, Any]) -> None:
+        try:
+            payload.setdefault("qid", getattr(self, "_qid", None))
+            payload.setdefault("step", getattr(self, "_step_no", None))
+            path = self._relation_filter_log_file()
+            with open(path, "a", encoding="utf-8") as fp:
+                fp.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.debug("Failed to write relation filter log", exc_info=True)
+
+    def _format_relation_display(
+        self,
+        node_id: str,
+        entries: List[Tuple[str, str]],
+    ) -> str:
+        if not entries:
+            return ""
+        filtered = entries
+        forced = set()
+        nxt = None
+        det = getattr(self, "detector", None)
+        if det and getattr(det, "enabled", False):
+            try:
+                nxt = det.current_step()
+            except Exception:
+                nxt = None
+        if nxt and (nxt.get("kind") == "hop"):
+            rel_name = nxt.get("hop", {}).get("rel")
+            if rel_name:
+                forced.add(rel_name)
+        rf = getattr(self, "relation_filter", None)
+        if rf is not None:
+            try:
+                filtered = rf.filter_relations(entries, forced_keep=forced)
+            except Exception as exc:
+                logger.warning("Relation filter error: %s", exc)
+                self.relation_filter = None
+                filtered = entries
+            else:
+                if filtered is not entries and len(filtered) < len(entries):
+                    kept = {rel for rel, _ in filtered}
+                    dropped = [rel for rel, _ in entries if rel not in kept]
+                    if dropped:
+                        event = {
+                            "type": "filter_applied",
+                            "node_id": node_id,
+                            "before": len(entries),
+                            "after": len(filtered),
+                            "dropped": dropped,
+                            "kept": [rel for rel, _ in filtered],
+                        }
+                        self._log_relation_filter_event(event)
+                        for rel in dropped:
+                            self._relation_filter_dropped.setdefault(rel, []).append(event)
+        return ", ".join(display for _, display in filtered if display)
+
+    def _check_relation_filter_miss(self, rel: str, src_ids: Sequence[str]) -> None:
+        if not rel:
+            return
+        dropped_info = self._relation_filter_dropped.get(rel)
+        if not dropped_info:
+            return
+        event = {
+            "type": "potential_miss",
+            "relation": rel,
+            "src_ids": list(src_ids),
+            "dropped_records": dropped_info,
+        }
+        self._log_relation_filter_event(event)
+        self._relation_filter_dropped.pop(rel, None)
+
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
         Candidates:
@@ -2550,15 +2787,20 @@ class GraphAgent:
                 items = sorted(counts.items(), key=lambda kv: (kv[1] == 0, kv[0]))
                 names = {r for r, _ in items}
                 missing = [rel for rel in sorted(n.relations) if rel not in names]
-                rel_parts = []
+                rel_entries: List[Tuple[str, str]] = []
                 for r, c in items:
                     if self._is_uri_key(r):
                         continue
-                    rel_parts.append(f"{r}({c})")
-                rel_parts.extend(rel for rel in missing if not self._is_uri_key(rel))
-                rel_show = ", ".join(rel_parts)
+                    rel_entries.append((r, f"{r}({c})"))
+                rel_entries.extend(
+                    (rel, rel) for rel in missing if not self._is_uri_key(rel)
+                )
+                rel_show = self._format_relation_display(n.id, rel_entries)
             except AttributeError:
-                rel_show = ", ".join(rel for rel in sorted(n.relations) if not self._is_uri_key(rel))
+                rel_entries = [
+                    (rel, rel) for rel in sorted(n.relations) if not self._is_uri_key(rel)
+                ]
+                rel_show = self._format_relation_display(n.id, rel_entries)
             node_name = (
                 n.name
                 or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("name", "")
@@ -2677,6 +2919,8 @@ class GraphAgent:
         return samples
 
     def _next_stage_target(self) -> Optional[str]:
+        if not getattr(self, "show_plan_hints", True):
+            return None
         det = getattr(self, "detector", None)
         if not det or not getattr(det, "enabled", False):
             return None
@@ -2689,6 +2933,8 @@ class GraphAgent:
         return None
 
     def _stage_progress_line(self, st: dict) -> str:
+        if not getattr(self, "show_plan_hints", True):
+            return ""
         det = getattr(self, "detector", None)
         if not det or not getattr(det, "enabled", False):
             return ""
@@ -2944,9 +3190,13 @@ class GraphAgent:
         else:
             ent_block = ""
 
-        stage_block = (
-            self.detector.hint() if (self.detector and self.detector.enabled) else ""
-        )
+        stage_block = ""
+        if (
+            getattr(self, "show_plan_hints", True)
+            and self.detector
+            and self.detector.enabled
+        ):
+            stage_block = self.detector.hint() or ""
 
         # --- 在 stage_block 之后插入可选分支 Hint ---
         hop_hint_block = ""
@@ -3431,11 +3681,25 @@ class GraphAgent:
             val_extra["ok_ids"] = ok_ids
             val_extra["bad_ids"] = bad_ids
             val_extra["canon_srcs"] = canon_srcs
+            # 记录需要自动反向的节点
+            failed_src = [nid for nid, reason in bad_ids if reason == "maybe_you_need_reverse"]
+            if failed_src:
+                val_extra["failed_src"] = failed_src
             # 只有在「可用源」之间才检查多源类型一致性
             if len(ok_ids) > 1 and not self._same_node_type(ok_ids):
-                return (False, "MIXED_TYPE_SRC_HOP", val_extra)
+                val_extra["mixed_src_types"] = True
+                if not getattr(self, "relax_hop_type_check", False):
+                    return (False, "MIXED_TYPE_SRC_HOP", val_extra)
             if not ok_ids:
                 err_code = bad_ids[0][1] if bad_ids else "id_not_retrieved"
+                allow_auto_reverse = (
+                    not args.get("reverse", False)
+                    and self.auto_reverse_enabled
+                    and bool(failed_src)
+                )
+                if allow_auto_reverse:
+                    val_extra["auto_reverse_only"] = True
+                    return (True, "", val_extra)
                 return (False, err_code, val_extra)
             return (True, "", val_extra)
 
@@ -3446,6 +3710,7 @@ class GraphAgent:
         """
         改动2：把全部失败的 Observation 改成第一行就是 "ERROR: all_src_failed\n"。
         """
+        self._pending_action_meta = None
         fn = action.get("name", "")
         if not fn:
             st["last_err_code"] = "parse"
@@ -3672,40 +3937,21 @@ class GraphAgent:
             old_total = len(st.get("retrieved", {}))
             rev = bool(args_local.get("reverse", False))
             kval = int(args_local.get("k", 1))
+            src_list = args_local.get("src", [])
+            self._check_relation_filter_miss(rel, src_list)
 
             ok_ids = val_extra.get("ok_ids", [])
             bad_ids = val_extra.get("bad_ids", [])
 
-            union_results = set()
-            newly_added_ids = []
-            detail_lines = []
-            # 逐个 src 处理
-            for nid in ok_ids:
-                tried_auto_reverse = False
-                auto_reverse_fail = False
-                results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=rev))
+            failed_src = list(val_extra.get("failed_src") or [])
+            union_results: Set[str] = set()
+            newly_added_ids: List[str] = []
+            detail_lines: List[str] = []
 
-                if (
-                    self.auto_reverse_enabled
-                    and not results
-                    and (rel in self.undirected_relations)
-                ):
-                    alt_rev = not rev
-                    node_type = self._safe_node_type(nid)
-                    ok_dir, _ = self._check_hop_direction(
-                        node_type, rel, alt_rev, nid, st
-                    )
-                    tried_auto_reverse = True
-                    if ok_dir and (nid in self.gfunc.graph_index):
-                        results = list(
-                            self.gfunc.hop_k([nid], rel, k=kval, reverse=alt_rev)
-                        )
-                        auto_reverse_fail = not bool(results)
-                    else:
-                        auto_reverse_fail = True
-
-                union_results.update(results)
-                for d in results:
+            def _ingest_results(src_id: str, hits: Sequence[str], mark: str = "") -> None:
+                hit_list = list(hits)
+                union_results.update(hit_list)
+                for d in hit_list:
                     if d not in st["retrieved"]:
                         newly_added_ids.append(d)
                     st["retrieved"][d] = True
@@ -3717,7 +3963,7 @@ class GraphAgent:
                         except Exception:
                             node_t = feats.get("node_type", "")
                         self.g_evidence[d] = {
-                            "via": (nid, rel),
+                            "via": (src_id, rel),
                             "name": feats.get("name", ""),
                             "type": node_t,
                         }
@@ -3739,7 +3985,7 @@ class GraphAgent:
                         self._remember_label(d, label_candidate)
                     st.setdefault("retrieved_nodes", []).append(node)
                 relu, featu = set(), set()
-                for d in results[:3]:
+                for d in hit_list[:3]:
                     rr = self.gfunc.list_relations(d)
                     ff = self.gfunc.list_features(d)
                     relu.update(rr)
@@ -3748,24 +3994,53 @@ class GraphAgent:
                 old_fea = set(st.get("last_features", []))
                 st["last_relations"] = sorted(old_rel.union(relu))
                 st["last_features"] = sorted(old_fea.union(featu))
-                if tried_auto_reverse and auto_reverse_fail:
-                    mark = " (auto-reverse-fail)"
-                elif tried_auto_reverse:
-                    mark = " (auto-reverse)"
-                else:
-                    mark = ""
-                cnt = len(results)
-                # 如果希望只在有结果时显示数量，可写成  f"✔ from {nid} → ({cnt}) {results or '∅'}"
+                cnt = len(hit_list)
                 detail_lines.append(
-                    f"✔ from {nid} → {cnt} hits {results or '∅'}" + mark
+                    f"✔ from {src_id} → {cnt} hits {hit_list or '∅'}" + mark
                 )
 
+            for nid in ok_ids:
+                results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=rev))
+                _ingest_results(nid, results)
+
+            auto_reverse_allowed = (not rev) and self.auto_reverse_enabled
+            auto_reverse_used = False
+            auto_reverse_success: List[str] = []
+            auto_reverse_fail: List[str] = []
+            handled_bad: Set[str] = set()
+            if auto_reverse_allowed and failed_src:
+                auto_reverse_used = True
+                for nid in failed_src:
+                    results = list(self.gfunc.hop_k([nid], rel, k=kval, reverse=not rev))
+                    if results:
+                        auto_reverse_success.append(nid)
+                        _ingest_results(nid, results, mark=" (auto-reverse)")
+                    else:
+                        auto_reverse_fail.append(nid)
+                        detail_lines.append(
+                            f"✖ from {nid} → maybe_you_need_reverse (auto_reverse_failed)"
+                        )
+                    handled_bad.add(nid)
+
             for nid, reason in bad_ids:
+                if nid in handled_bad and reason == "maybe_you_need_reverse":
+                    continue
                 detail_lines.append(f"✖ from {nid} → {reason}")
 
+            if failed_src:
+                meta_payload = {
+                    "failed_src": list(failed_src),
+                    "auto_reverse": auto_reverse_used,
+                }
+                if auto_reverse_used:
+                    meta_payload["auto_reverse_success"] = list(auto_reverse_success)
+                    meta_payload["auto_reverse_failed"] = list(auto_reverse_fail)
+                self._pending_action_meta = meta_payload
+            else:
+                self._pending_action_meta = None
+
             # 若全部失败 / union 为空 => 第一行就返回 ERROR
-            # ---------- NEW ★ 覆盖逻辑 ----------
-            if len(ok_ids) == 0 or len(union_results) == 0:
+            if len(union_results) == 0:
                 uniq_reasons = {r for _, r in bad_ids}
                 if len(uniq_reasons) == 1:
                     reason = uniq_reasons.pop()
@@ -3801,7 +4076,6 @@ class GraphAgent:
                 st["retr_after_hop"] = False
 
             # 首次单节点成功 => 解锁 allow_multi_src
-            src_list = args_local.get("src", [])
             if len(src_list) == 1 and len(ok_ids) == 1:
                 if len(union_results) > 0:
                     st["allow_multi_src"] = True
@@ -3827,6 +4101,12 @@ class GraphAgent:
                     or self.gfunc.get_feature(uid, "name")
                     or ""
                 )
+                rel_entries = [
+                    (rel, rel)
+                    for rel in sorted(self.gfunc.list_relations(uid))
+                    if not self._is_uri_key(rel)
+                ]
+                urels = self._format_relation_display(uid, rel_entries)
                 union_lines.append(f"[{uid}] node_type={utype} relations=[{urels}]")
                 pad = " " * (len(str(uid)) + 2)
                 feat_keys = self._feature_keys_from_any(feats)
@@ -3885,6 +4165,15 @@ class GraphAgent:
                             "members": list(union_results),
                         },
                     }
+                    if failed_src:
+                        meta_patch["actual"]["failed_src"] = list(failed_src)
+                    if auto_reverse_used:
+                        hop_name = "ReverseHop" if rev else "ForwardHop"
+                        meta_patch["summary"] = f"{hop_name} + AutoReverse(rel={rel})"
+                        meta_patch["actual"]["auto_reverse_applied"] = True
+                        meta_patch["actual"]["auto_reverse_success"] = list(auto_reverse_success)
+                        meta_patch["actual"]["auto_reverse_failed"] = list(auto_reverse_fail)
+                        meta_patch["actual"]["warning"] = {"auto_reverse_applied": True}
                     if "requires" in cur_step:
                         meta_patch["requires"] = list(cur_step.get("requires") or [])
                     self._persist_meta(

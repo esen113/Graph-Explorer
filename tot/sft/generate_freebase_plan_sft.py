@@ -24,6 +24,8 @@ import logging
 import re
 from pathlib import Path
 import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -53,7 +55,7 @@ class ConstantLLM:
         return self.thought_text
 
 
-def build_agent(dataset: str, data_dir: Path) -> GraphAgent:
+def build_agent(dataset: str, data_dir: Path, hide_plan_hints: bool = False) -> GraphAgent:
     args = SimpleNamespace()
     args.dataset = dataset
     args.path = str(data_dir)
@@ -65,11 +67,96 @@ def build_agent(dataset: str, data_dir: Path) -> GraphAgent:
     args.stage_budget = 6
     args.reason_max = 70
     args.json_max = 80
+    args.hide_plan_hints = hide_plan_hints
 
     agent = GraphAgent(ConstantLLM(), args, graph_agent_prompt)
     if not hasattr(agent, "args"):
         setattr(agent, "args", args)
     return agent
+
+
+def _split_samples(samples: Sequence[Any], total: int) -> List[List[Any]]:
+    items = list(samples)
+    if total <= 1:
+        return [items]
+    n = len(items)
+    base = n // total
+    remainder = n % total
+    shards: List[List[Any]] = []
+    start = 0
+    for shard_id in range(total):
+        extra = 1 if shard_id < remainder else 0
+        end = start + base + extra
+        shards.append(items[start:end])
+        start = end
+    return shards
+
+
+def _derive_shard_file(base_path: Path, shard_id: int) -> Path:
+    base_path = Path(base_path)
+    root, ext = os.path.splitext(base_path.name)
+    if not ext:
+        ext = ".jsonl"
+    return base_path.with_name(f"{root}.shard{shard_id}{ext}")
+
+
+def _derive_shard_artifacts(
+    base_output: Path,
+    base_warn: Path,
+    base_text: Optional[Path],
+    shard_id: int,
+) -> Tuple[Path, Path, Optional[Path]]:
+    shard_output = _derive_shard_file(base_output, shard_id)
+    shard_warn = _derive_shard_file(base_warn, shard_id)
+    shard_text = None
+    if base_text is not None:
+        shard_text = base_text / f"shard_{shard_id}"
+    return shard_output, shard_warn, shard_text
+
+
+def _strip_parallel_tokens(argv_tokens: Sequence[str]) -> List[str]:
+    result: List[str] = []
+    skip_next = False
+    tokens = list(argv_tokens)
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in {"--parallel-workers", "--parallel-index", "--parallel-total"}:
+            skip_next = True
+            continue
+        if tok.startswith(("--parallel-workers=", "--parallel-index=", "--parallel-total=")):
+            continue
+        result.append(tok)
+    return result
+
+
+def _merge_jsonl_files(shard_paths: Sequence[Path], merged_path: Path) -> None:
+    merged_path = Path(merged_path)
+    tmp_path = merged_path.with_suffix(merged_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as fout:
+        for shard in shard_paths:
+            shard = Path(shard)
+            if not shard.is_file():
+                continue
+            with shard.open("r", encoding="utf-8") as fin:
+                for line in fin:
+                    fout.write(line)
+    tmp_path.replace(merged_path)
+
+
+def _merge_warning_logs(shard_paths: Sequence[Path], merged_path: Path) -> None:
+    merged_path = Path(merged_path)
+    tmp_path = merged_path.with_suffix(merged_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as fout:
+        for shard in shard_paths:
+            shard = Path(shard)
+            if not shard.is_file():
+                continue
+            with shard.open("r", encoding="utf-8") as fin:
+                for line in fin:
+                    fout.write(line)
+    tmp_path.replace(merged_path)
 
 
 def ensure_action_phase(env: GraphAgentEnv, thought_text: str) -> Tuple[str, Dict[str, Any], bool]:
@@ -114,22 +201,53 @@ def compute_hop_targets(
     rel: str,
     reverse: bool,
     k: int,
-) -> List[str]:
+) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """
+    Returns (dest_nodes, kept_sources, pruned_sources, reverse_only_sources).
+    reverse_only_sources lists the src IDs that only produced hits when we flipped direction.
+    """
     result: List[str] = []
+    kept_sources: List[str] = []
+    pruned_sources: List[str] = []
+    reverse_only_sources: List[str] = []
     seen: set[str] = set()
+
+    def _safe_hop(direction_reverse: bool, sid: str) -> List[str]:
+        try:
+            return list(gfunc.hop_k([sid], rel, k=k, reverse=direction_reverse))
+        except Exception as exc:
+            logging.warning(
+                "hop_k failed sid=%s rel=%s reverse=%s err=%s",
+                sid,
+                rel,
+                direction_reverse,
+                exc,
+            )
+            return []
+
     for sid in sources:
         if sid is None:
             continue
-        try:
-            neighbors = gfunc.hop_k([sid], rel, k=k, reverse=reverse)
-        except Exception as exc:
-            logging.warning("hop_k failed sid=%s rel=%s reverse=%s err=%s", sid, rel, reverse, exc)
-            neighbors = []
-        for nid in neighbors:
+        primary_hits = _safe_hop(reverse, sid)
+        used_reverse = False
+        hits = primary_hits
+        if not hits:
+            alt_hits = _safe_hop(not reverse, sid)
+            if alt_hits:
+                hits = alt_hits
+                used_reverse = True
+        if not hits:
+            pruned_sources.append(sid)
+            continue
+        kept_sources.append(sid)
+        if used_reverse:
+            reverse_only_sources.append(sid)
+        for nid in hits:
             if nid not in seen:
                 seen.add(nid)
                 result.append(nid)
-    return result
+
+    return result, kept_sources, pruned_sources, reverse_only_sources
 
 
 def compute_filter(
@@ -329,6 +447,7 @@ class PlanRollout:
                 reward=reward,
                 done=done,
                 err_code=step_info.get("err_code"),
+                meta=step_info.get("meta"),
             )
             obs, info = next_obs, step_info
             self._write_step_log(
@@ -681,6 +800,7 @@ class PlanRollout:
         reward: Optional[float] = None,
         done: Optional[bool] = None,
         err_code: Optional[Any] = None,
+        meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         record: Dict[str, Any] = {
             "qid": self.qid,
@@ -700,13 +820,20 @@ class PlanRollout:
             record["done"] = bool(done)
         if err_code is not None:
             record["err_code"] = err_code
+        if meta is not None:
+            record["meta"] = meta
         self.records.append(record)
-        if err_code:
+        warn_flag = bool(err_code)
+        warn_label = err_code
+        if not warn_flag and isinstance(meta, dict) and meta.get("auto_reverse"):
+            warn_flag = True
+            warn_label = "auto_reverse_applied"
+        if warn_flag:
             self.warning_events.append(
                 {
                     "step_index": step_index,
                     "phase": phase,
-                    "err_code": err_code,
+                    "err_code": warn_label,
                 }
             )
 
@@ -829,7 +956,36 @@ class PlanRollout:
                     sorted(self.sets.keys()),
                 )
                 return None
-            dest_nodes = compute_hop_targets(self.agent.gfunc, src_nodes, rel, reverse, k)
+            dest_nodes, filtered_srcs, pruned_srcs, reverse_only = compute_hop_targets(
+                self.agent.gfunc, src_nodes, rel, reverse, k
+            )
+            if filtered_srcs:
+                if pruned_srcs:
+                    logging.info(
+                        "hop prune uid=%s rel=%s removed=%d kept=%d first_removed=%s",
+                        step.get("uid"),
+                        rel,
+                        len(pruned_srcs),
+                        len(filtered_srcs),
+                        pruned_srcs[:3],
+                    )
+                src_for_action = filtered_srcs
+            else:
+                src_for_action = src_nodes
+                if pruned_srcs:
+                    logging.warning(
+                        "hop prune dropped all candidates uid=%s rel=%s; keeping original list",
+                        step.get("uid"),
+                        rel,
+                    )
+            if reverse_only:
+                logging.info(
+                    "hop reverse-only sources uid=%s rel=%s count=%d sample=%s",
+                    step.get("uid"),
+                    rel,
+                    len(reverse_only),
+                    reverse_only[:3],
+                )
             self.sets[produces] = dest_nodes
             logging.info(
                 "hop materialised uid=%s from=%s rel=%s reverse=%s src_size=%d dest_size=%d",
@@ -842,7 +998,7 @@ class PlanRollout:
             )
             return {
                 "name": "Hop",
-                "args": {"src": src_nodes, "rel": rel, "k": k, "reverse": reverse},
+                "args": {"src": src_for_action, "rel": rel, "k": k, "reverse": reverse},
             }
 
         if kind == "sort":
@@ -1047,6 +1203,11 @@ def main() -> None:
         help="Use planner anchor MIDs as RetrieveNode keywords to skip keyword search.",
     )
     parser.add_argument(
+        "--hide-plan-in-prompt",
+        action="store_true",
+        help="Suppress planner stage progress/hints in rendered prompts while keeping the planner active.",
+    )
+    parser.add_argument(
         "--skip-qids-file",
         type=Path,
         help="Optional file containing question IDs to skip (one per line).",
@@ -1056,15 +1217,94 @@ def main() -> None:
         type=Path,
         help="Optional file containing question IDs to process exclusively; when set, other questions are skipped.",
     )
+    parser.add_argument(
+        "--parallel-workers",
+        type=int,
+        default=1,
+        help="Spawn N worker processes automatically (each handles one shard).",
+    )
+    parser.add_argument(
+        "--parallel-index",
+        type=int,
+        default=None,
+        help="Shard index for manual splitting (0-based, use with --parallel-total).",
+    )
+    parser.add_argument(
+        "--parallel-total",
+        type=int,
+        default=None,
+        help="Total shard count when using --parallel-index for manual parallelism.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    out_path = args.output
+    warn_output_path = args.warn_qids_output
+    if warn_output_path is None:
+        warn_output_path = (
+            out_path.with_suffix(out_path.suffix + ".warnings.txt")
+            if out_path.suffix
+            else Path(str(out_path) + ".warnings.txt")
+        )
+
+    if args.parallel_index is None and args.parallel_workers > 1:
+        total = args.parallel_workers
+        filtered_args = _strip_parallel_tokens(sys.argv[1:])
+        processes = []
+        shard_outputs = []
+        shard_warnings = []
+        logging.info(
+            "Spawning %d workers for parallel execution (base output=%s)",
+            total,
+            out_path,
+        )
+        for shard_id in range(total):
+            shard_cmd = (
+                [sys.executable, "-m", "tot.sft.generate_freebase_plan_sft"]
+                + filtered_args
+                + [
+                    f"--parallel-index={shard_id}",
+                    f"--parallel-total={total}",
+                ]
+            )
+            env = os.environ.copy()
+            env["TOT_PARALLEL_SHARD"] = str(shard_id)
+            proc = subprocess.Popen(shard_cmd, env=env)
+            processes.append((proc, shard_id))
+            shard_output, shard_warn, _ = _derive_shard_artifacts(
+                out_path, warn_output_path, args.text_output, shard_id
+            )
+            shard_outputs.append(shard_output)
+            shard_warnings.append(shard_warn)
+        exit_code = 0
+        try:
+            for proc, shard_id in processes:
+                ret = proc.wait()
+                if ret != 0:
+                    logging.error("Shard %d exited with status %d", shard_id, ret)
+                    exit_code = ret
+        except KeyboardInterrupt:
+            logging.warning("KeyboardInterrupt received. Terminating workers...")
+            for proc, _ in processes:
+                proc.terminate()
+            for proc, shard_id in processes:
+                proc.wait()
+            raise
+        if exit_code != 0:
+            sys.exit(exit_code)
+        logging.info("All shards finished; merging outputs into %s", out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        _merge_jsonl_files(shard_outputs, out_path)
+        warn_output_path.parent.mkdir(parents=True, exist_ok=True)
+        _merge_warning_logs(shard_warnings, warn_output_path)
+        return
 
     data_dir = args.data_dir or (Path("tot") / "data" / args.dataset_name)
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
-    agent = build_agent(args.dataset_name, data_dir)
+    agent = build_agent(args.dataset_name, data_dir, hide_plan_hints=args.hide_plan_in_prompt)
     if args.plan_retrieve_use_mid:
         setattr(agent.args, "plan_retrieve_use_mid", True)
     env = GraphAgentEnv(
@@ -1075,15 +1315,10 @@ def main() -> None:
         data_dir=str(data_dir),
     )
 
-    dataset: Iterable[Any] = getattr(env.dataset, "items", [])
-    out_path = args.output
-    warn_output_path = args.warn_qids_output
-    if warn_output_path is None:
-        warn_output_path = (
-            out_path.with_suffix(out_path.suffix + ".warnings.txt")
-            if out_path.suffix
-            else Path(str(out_path) + ".warnings.txt")
-        )
+    dataset_items: List[Any] = list(getattr(env.dataset, "items", []))
+    if not dataset_items:
+        logging.warning("Dataset is empty; nothing to process.")
+        return
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     processed = 0
@@ -1108,9 +1343,28 @@ def main() -> None:
         content = args.only_qids_file.read_text(encoding="utf-8")
         only_qids = {line.strip() for line in content.splitlines() if line.strip()}
 
-    text_root: Optional[Path] = None
-    if args.text_output:
-        text_root = args.text_output
+    text_root: Optional[Path] = args.text_output
+    if args.parallel_index is not None:
+        if args.parallel_total is None or args.parallel_total <= 0:
+            raise ValueError("--parallel-total must be provided when using --parallel-index")
+        total = args.parallel_total
+        if not (0 <= args.parallel_index < total):
+            raise ValueError(f"--parallel-index must be in [0, {total}); got {args.parallel_index}")
+        splits = _split_samples(dataset_items, total)
+        dataset_items = splits[args.parallel_index]
+        out_path, warn_output_path, shard_text_root = _derive_shard_artifacts(
+            out_path, warn_output_path, text_root, args.parallel_index
+        )
+        if shard_text_root is not None:
+            text_root = shard_text_root
+        logging.info(
+            "Shard %d/%d assigned %d samples. Output -> %s",
+            args.parallel_index,
+            total,
+            len(dataset_items),
+            out_path,
+        )
+    if text_root:
         text_root.mkdir(parents=True, exist_ok=True)
     text_handle: Optional[Any] = None  # legacy compat; no longer used
 
@@ -1120,7 +1374,7 @@ def main() -> None:
         raise exc
 
     with fout:
-        for sample in dataset:
+        for sample in dataset_items:
             if args.limit and processed >= args.limit:
                 break
             processed += 1

@@ -55,6 +55,7 @@ _TYPE_RELATION_WHITELIST = {
     "common.topic.notable_types",
     "type.object.type",
 }
+_TYPE_RELATION_OVERRIDES = set(_TYPE_RELATION_WHITELIST)
 
 
 def _step_uses_alias(step: Step, alias: str) -> bool:
@@ -226,46 +227,109 @@ def _extract_where_body(sparql: str) -> str:
     return inside
 
 # ----- 顶层 UNION 切分 + 尾随约束分发 -----
-def _split_union_sections(where_body: str) -> Tuple[List[str], str]:
+def _split_union_sections(where_body: str) -> Tuple[List[str], str, str]:
     """
-    检测顶层 {…} UNION {…} 模式，返回 (blocks, tail)。
-    若无顶层 UNION，则返回 ([], 原始 where_body)。
-    tail 表示最后一个分支后仍位于同一层级的约束，需要并入每个分支。
+    检测顶层 {…} UNION {…} 模式，返回 (blocks, prefix, tail)。
+    若无顶层 UNION，则返回 ([], "", where_body)。
+    prefix / tail 表示位于 union 块前后的额外语句（需分发给每个分支）。
     """
-    i, n = 0, len(where_body)
+
+    def _skip_ws_and_comments(pos: int) -> int:
+        n_inner = len(where_body)
+        i_inner = pos
+        while i_inner < n_inner:
+            ch = where_body[i_inner]
+            if ch.isspace():
+                i_inner += 1
+                continue
+            if ch == "#":
+                while i_inner < n_inner and where_body[i_inner] not in {"\n", "\r"}:
+                    i_inner += 1
+                continue
+            break
+        return i_inner
+
+    n = len(where_body)
+    _UNION_GUARD_TOKENS = {"OPTIONAL", "FILTER", "GRAPH", "SERVICE", "BIND", "VALUES", "MINUS", "NOT", "EXISTS"}
+
+    def _prev_token(idx: int) -> str:
+        j = idx - 1
+        while j >= 0:
+            ch = where_body[j]
+            if ch.isspace():
+                j -= 1
+                continue
+            if ch == "#":
+                j = where_body.rfind("\n", 0, j)
+                if j < 0:
+                    return ""
+                continue
+            if ch in "{}.;":
+                return ch
+            if ch.isalnum() or ch in {":", "_", "."}:
+                end = j + 1
+                start = j
+                while start > 0 and (where_body[start - 1].isalnum() or where_body[start - 1] in {":", "_", "."}):
+                    start -= 1
+                return where_body[start:end].upper()
+            return ""
+        return ""
+
+    def _find_union_seed(start_idx: int) -> Optional[Tuple[int, int, str, int]]:
+        """返回 (block_start, block_end, block_text, pos_after_union)"""
+        i = start_idx
+        while i < n:
+            i = _skip_ws_and_comments(i)
+            if i >= n:
+                break
+            if where_body[i] != "{":
+                i += 1
+                continue
+            brace_idx = i
+            prev_tok = _prev_token(brace_idx)
+            if prev_tok in _UNION_GUARD_TOKENS:
+                blk, blk_end = _extract_block(where_body, brace_idx)
+                i = blk_end
+                continue
+            blk, blk_end = _extract_block(where_body, brace_idx)
+            k = _skip_ws_and_comments(blk_end)
+            if k < n and where_body[k:k+5].upper() == "UNION":
+                return brace_idx, blk_end, blk, k + 5
+            i = blk_end
+        return None
+
+    seed = _find_union_seed(0)
+    if not seed:
+        return [], "", where_body
+
     blocks: List[str] = []
-    saw_union = False
+    prefix = where_body[:seed[0]].strip()
+    blocks.append(seed[2])
+    i = seed[3]
+    tail = ""
 
     while True:
-        while i < n and where_body[i].isspace():
-            i += 1
+        i = _skip_ws_and_comments(i)
         if i >= n:
             break
         if where_body[i] != "{":
-            return [], where_body
-
+            tail = where_body[i:].strip()
+            break
         blk, j = _extract_block(where_body, i)
         blocks.append(blk)
-        i = j
-
-        while i < n and where_body[i].isspace():
-            i += 1
+        i = _skip_ws_and_comments(j)
         if i >= n:
             break
-
         if where_body[i:i+5].upper() == "UNION":
-            saw_union = True
             i += 5
             continue
-
         tail = where_body[i:].strip()
-        return (blocks, tail) if saw_union and len(blocks) >= 2 else ([], where_body)
+        break
 
-    if saw_union and len(blocks) >= 2:
-        tail = where_body[i:].strip() if i < n else ""
-        return blocks, tail
+    if len(blocks) < 2:
+        return [], "", where_body
 
-    return [], where_body
+    return blocks, prefix, tail
 
 # ----- Property Path（/^ 与 /）的最小静态展开 -----
 _TP_WITH_PATH = re.compile(
@@ -317,7 +381,7 @@ def parse_sparql(s: str) -> SparqlAST:
     where = _extract_where_body(s)
     # 先把 /^ 与 / 做静态展开
     where = _expand_paths_basic(where)
-    union_blocks, union_tail = _split_union_sections(where)
+    union_blocks, union_prefix, union_tail = _split_union_sections(where)
 
     if len(union_blocks) >= 2:
         order = []
@@ -335,7 +399,16 @@ def parse_sparql(s: str) -> SparqlAST:
         msel = re.search(r"SELECT\s+(DISTINCT\s+)?(?P<vs>.+?)\s+WHERE", s, re.I | re.S)
         sel_vars = SPARQL_VAR_RE.findall(msel.group("vs") or "") if msel else []
         distinct = bool(msel and msel.group(1))
-        branches = [parse_synthetic_where(f"{blk} {union_tail}".strip()) for blk in union_blocks]
+        branches = []
+        for blk in union_blocks:
+            pieces = []
+            if union_prefix:
+                pieces.append(union_prefix)
+            pieces.append(blk)
+            if union_tail:
+                pieces.append(union_tail)
+            branch_body = " ".join(pieces).strip()
+            branches.append(parse_synthetic_where(branch_body))
         return SparqlAST(
             triples=[], optionals=[], minus=[], binds=[], values={}, filters=[],
             order=order, limit=limit, select_vars=sel_vars or ["?x"], distinct=distinct,
@@ -689,6 +762,12 @@ def _is_probable_type_predicate(predicate: str) -> bool:
 
     return True
 
+def _looks_like_type_relation(predicate: str) -> bool:
+    pred_clean = _strip_ns_prefix(predicate)
+    if pred_clean in _TYPE_RELATION_OVERRIDES:
+        return True
+    return _is_probable_type_predicate(pred_clean)
+
 @dataclass
 class BuildCtx:
     counter: Dict[str,int]
@@ -786,9 +865,13 @@ def _normalize_visible_steps(steps: List[Step], catalog: GraphCatalog) -> List[D
 
     return minimal
 
-def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
-                         time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None
-                         ) -> Tuple[Optional[str], Dict[str,str], List[Tuple[str,str,str]]]:
+def _visible_from_branch(
+    sa: SparqlAST,
+    catalog: GraphCatalog,
+    *,
+    ctx: BuildCtx,
+    time_windows: Optional[List[Tuple[str,str,str,str,str]]] = None,
+) -> Tuple[Optional[str], Dict[str,str], List[Tuple[str,str,str]]]:
 
     target = (sa.select_vars[0] if sa.select_vars else "?x")
     triples = list(sa.triples)
@@ -802,11 +885,15 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
     value_to_owner: Dict[str, Tuple[str,str]] = {}  # ?valVar -> (ownerVar, ownerPred)
 
     for (s,p,o) in triples:
+        pred_is_type = _looks_like_type_relation(p)
         if _is_mid(s) and _is_var(o):
+            if pred_is_type:
+                enum_triples.append((o, p, s))
+                continue
             anchors.append((s,p,"fwd",o))
             if s == target: var_from_pred[o] = p
         elif _is_var(s) and _is_mid(o):
-            if _is_probable_type_predicate(p):
+            if pred_is_type:
                 enum_triples.append((s, p, o))
                 continue
             anchors.append((o,p,"rev",s))
@@ -838,6 +925,87 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
             u=prev[cur]; pp,dd,edge_key=pe[(u,cur)]
             seq.append((pp,dd,edge_key)); cur=u
         seq.reverse(); return seq
+
+    def relation_helper(
+        pred: str,
+        direction: str = "fwd",
+        value: Optional[str] = None,
+        *,
+        helper_from: Optional[str] = None,
+        helper_to: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        helper: Dict[str, Any] = {
+            "op": "relation_filter",
+            "relation": pred,
+            "direction": "rev" if (direction or "fwd").lower() == "rev" else "fwd",
+        }
+        if value:
+            helper["value"] = value if value.startswith("ns:") else f"ns:{value}"
+        if helper_from:
+            helper["helper_from"] = helper_from
+        if helper_to:
+            helper["helper_to"] = helper_to
+        return helper
+
+    def _walk_path_forward(src_alias: str, path: List[Tuple[str,str,Tuple[str,str,str]]]) -> str:
+        cur = src_alias
+        for (pp, dd, edge_key) in path:
+            nb = _new_sid(counter)
+            steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
+            if edge_key:
+                ctx.used_var_edges.add(edge_key)
+            cur = nb
+        return cur
+
+    def _walk_path_back(src_alias: str, path: List[Tuple[str,str,Tuple[str,str,str]]]) -> str:
+        cur = src_alias
+        for (pp, dd, _) in reversed(path):
+            nb = _new_sid(counter)
+            rev = "rev" if dd == "fwd" else "fwd"
+            steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [cur]))
+            cur = nb
+        return cur
+
+    def _enforce_mid_constraint(base_alias: Optional[str], owner_var: str, pred: str, mid: str) -> Optional[str]:
+        if not pred:
+            return base_alias
+        if owner_var == target and base_alias:
+            return apply_relation_filter(base_alias, pred, mid)
+        if base_alias:
+            path = bfs_path(target, owner_var)
+            if path:
+                reached = _walk_path_forward(base_alias, path)
+                filtered = apply_relation_filter(reached, pred, mid)
+                back = _walk_path_back(filtered, path)
+                ni = _new_sid(counter)
+                steps.append(Step("INTERSECT", {"sets": [base_alias, back]}, ni, [base_alias, back]))
+                return ni
+        return base_alias
+
+    def apply_relation_filter(alias: str, pred: str, value: str) -> str:
+        hop_alias = _new_sid(counter)
+        steps.append(Step("HOP", {"pred": pred, "direction": "fwd"}, hop_alias, [alias]))
+        filtered_alias = _new_sid(counter)
+        helper_alias = f"{filtered_alias}_helper"
+        helper_value = value if str(value or "").startswith("ns:") else f"ns:{value}"
+        steps.append(
+            Step(
+                "FILTER",
+                {"attr": "id", "op": "==", "value": helper_value},
+                filtered_alias,
+                [hop_alias],
+                helpers=[
+                    relation_helper(
+                        pred,
+                        "fwd",
+                        value,
+                        helper_from=alias,
+                        helper_to=helper_alias,
+                    )
+                ],
+            )
+        )
+        return filtered_alias
 
     # 常量互斥收集（全部放到尾部一次 DIFF）
     for f in sa.filters:
@@ -881,55 +1049,10 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
         out_alias = branch_out_aliases[0]
 
     # —— 类型常量约束：Hop → Filter(id) → ReverseHop —— 
-    if out_alias:
-        for (s, q_pred, mid) in enum_triples:
-            if not q_pred:
-                continue
-            if s == target:
-                hop_alias = _new_sid(counter)
-                steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [out_alias]))
-                filtered_alias = _new_sid(counter)
-                steps.append(
-                    Step("FILTER", {"attr": "id", "op": "==", "value": mid}, filtered_alias, [hop_alias])
-                )
-                back_alias = _new_sid(counter)
-                steps.append(
-                    Step("HOP", {"pred": q_pred, "direction": "rev"}, back_alias, [filtered_alias])
-                )
-                intersect_alias = _new_sid(counter)
-                steps.append(
-                    Step("INTERSECT", {"sets": [out_alias, back_alias]}, intersect_alias, [out_alias, back_alias])
-                )
-                out_alias = intersect_alias
-            elif _is_var(s):
-                path = bfs_path(target, s)
-                if not path:
-                    continue
-                cur = out_alias
-                for (pp, dd, _) in path:
-                    nb = _new_sid(counter)
-                    steps.append(Step("HOP", {"pred": pp, "direction": dd}, nb, [cur]))
-                    cur = nb
-                hop_alias = _new_sid(counter)
-                steps.append(Step("HOP", {"pred": q_pred, "direction": "fwd"}, hop_alias, [cur]))
-                filtered_alias = _new_sid(counter)
-                steps.append(
-                    Step("FILTER", {"attr": "id", "op": "==", "value": mid}, filtered_alias, [hop_alias])
-                )
-                back_alias = _new_sid(counter)
-                steps.append(
-                    Step("HOP", {"pred": q_pred, "direction": "rev"}, back_alias, [filtered_alias])
-                )
-                for (pp, dd, _) in reversed(path):
-                    nb = _new_sid(counter)
-                    rev = "rev" if dd == "fwd" else "fwd"
-                    steps.append(Step("HOP", {"pred": pp, "direction": rev}, nb, [back_alias]))
-                    back_alias = nb
-                intersect_alias = _new_sid(counter)
-                steps.append(
-                    Step("INTERSECT", {"sets": [out_alias, back_alias]}, intersect_alias, [out_alias, back_alias])
-                )
-                out_alias = intersect_alias
+    for (s, q_pred, mid) in enum_triples:
+        new_alias = _enforce_mid_constraint(out_alias, s, q_pred, mid)
+        if new_alias:
+            out_alias = new_alias
 
     # —— 三元组对象字面量：半连接模板 / 直接 FILTER —— 
     if out_alias:
@@ -956,28 +1079,41 @@ def _visible_from_branch(sa: SparqlAST, catalog: GraphCatalog, *, ctx: BuildCtx,
                 out_alias = ni
 
     # —— FILTER 中 “变量 vs 字面量” 比较（含 xsd:*()） → 半连接模板 —— 
-    if out_alias:
-        for (v,op,lit) in _extract_var_lit_filters(sa.filters):
-            if v not in value_to_owner: continue
-            owner, q_pred = value_to_owner[v]
-            lit_val = _strip_literal(lit) or lit.strip('"')
-            if owner == target:
-                nf=_new_sid(counter)
-                steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
-                out_alias = nf
-            else:
-                path = bfs_path(target, owner)
-                if not path: continue
-                cur = out_alias
-                for (pp,dd,_) in path:
-                    nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
-                nf=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [cur]))
-                back=nf
-                for (pp,dd,_) in reversed(path):
-                    nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
-                    steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
-                ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
-                out_alias = ni
+    for (v,op,lit) in _extract_var_lit_filters(sa.filters):
+        if v not in value_to_owner:
+            continue
+        owner, q_pred = value_to_owner[v]
+        lit_val = _strip_literal(lit) or lit.strip('"')
+        is_mid_lit = isinstance(lit_val, str) and _is_mid(lit_val)
+        mid_core = _mid_val(lit_val) if is_mid_lit else lit_val
+
+        if is_mid_lit and op == "==":
+            new_alias = _enforce_mid_constraint(out_alias, owner, q_pred, mid_core)
+            if new_alias:
+                out_alias = new_alias
+            continue
+
+        if not out_alias:
+            continue
+
+        if owner == target:
+            nf=_new_sid(counter)
+            steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, nf, [out_alias]))
+            out_alias = nf
+        else:
+            path = bfs_path(target, owner)
+            if not path:
+                continue
+            cur = out_alias
+            for (pp,dd,_) in path:
+                nb=_new_sid(counter); steps.append(Step("HOP", {"pred":pp,"direction":dd}, nb, [cur])); cur=nb
+            filtered=_new_sid(counter); steps.append(Step("FILTER", {"attr": q_pred, "op": op, "value": lit_val}, filtered, [cur]))
+            back=filtered
+            for (pp,dd,_) in reversed(path):
+                nb=_new_sid(counter); rev="rev" if dd=="fwd" else "fwd"
+                steps.append(Step("HOP", {"pred":pp,"direction":rev}, nb, [back])); back=nb
+            ni=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[out_alias, back]}, ni, [out_alias, back]))
+            out_alias = ni
 
     # ------- 时间窗（NOT EXISTS || EXISTS）→ overlap 半连接模板 -------
     if out_alias and time_windows:
@@ -1036,7 +1172,12 @@ def build_visible_plan(sa: SparqlAST, catalog: GraphCatalog, *,
     if sa.unions:
         branch_aliases: List[str] = []
         for br in sa.unions:
-            tail, _, _ = _visible_from_branch(br, catalog, ctx=ctx, time_windows=time_windows)
+            tail, _, _ = _visible_from_branch(
+                br,
+                catalog,
+                ctx=ctx,
+                time_windows=time_windows,
+            )
             if tail: branch_aliases.append(tail)
         if len(branch_aliases) >= 2:
             u=_new_sid(counter); steps.append(Step("UNION", {"sets": branch_aliases}, u, branch_aliases)); tail=u

@@ -1214,7 +1214,8 @@ def _evaluate_meta(
         from_key = spec.get("from_set") or spec.get("bind_from")
         if from_key and not _bind_from_aligned(from_key, src_ids, sets_meta):
             return _fail("bind_from_mismatch")
-        if from_key:
+        helper_override = bool(actual.get("helper_override"))
+        if from_key and not helper_override:
             base_meta = (sets_meta or {}).get(from_key) or {}
             base_raw = _members_from_meta(base_meta)
             if base_raw and _is_record_list(base_raw):
