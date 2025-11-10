@@ -363,6 +363,56 @@ def _merge_shard_outputs(base_save_file: str, shard_files: List[str]) -> None:
     os.replace(tmp_path, base_save_file)
 
 
+def _maybe_download_cwq_files(args) -> None:
+    dataset = (args.dataset or "").strip().upper()
+    if dataset != "CWQ":
+        return
+    if args.kg_backend != "freebase_sparql":
+        return
+    if getattr(args, "skip_cwq_download", False):
+        return
+    target_dir = args.path
+    if not target_dir:
+        return
+    os.makedirs(target_dir, exist_ok=True)
+    repo = args.cwq_data_repo or os.getenv("TOT_CWQ_DATA_REPO") or "YF0808/CWQ"
+    filenames = [
+        "ComplexWebQuestions_train.json",
+        "ComplexWebQuestions_dev.json",
+        "ComplexWebQuestions_test.json",
+    ]
+    missing = [
+        fname for fname in filenames if not os.path.isfile(os.path.join(target_dir, fname))
+    ]
+    if not missing:
+        return
+    try:
+        from huggingface_hub import hf_hub_download
+    except Exception as exc:  # pragma: no cover - optional dep
+        logging.warning("CWQ auto-download skipped (huggingface_hub missing): %s", exc)
+        return
+    token = (
+        args.cwq_data_token
+        or os.getenv("TOT_CWQ_DATA_TOKEN")
+        or os.getenv("HF_TOKEN")
+        or os.getenv("HUGGINGFACE_TOKEN")
+        or os.getenv("HUGGINGFACEHUB_API_TOKEN")
+    )
+    for fname in missing:
+        try:
+            hf_hub_download(
+                repo_id=repo,
+                filename=fname,
+                repo_type="dataset",
+                local_dir=target_dir,
+                local_dir_use_symlinks=False,
+                token=token,
+            )
+            logging.info("[CWQ] Downloaded %s from %s", fname, repo)
+        except Exception as exc:
+            logging.warning("[CWQ] Failed to download %s from %s: %s", fname, repo, exc)
+
+
 def main():
     ap = argparse.ArgumentParser("Run Single-line TOT with Reflection (GraphAgent)")
     ap.add_argument("--dataset", "--data", dest="dataset", default="biomedical",
@@ -373,6 +423,14 @@ def main():
                     help="QA 文件路径。支持 jsonlines(一行一个对象) 或 CWQ 的 JSON 数组。")
     ap.add_argument("--cwq_eval_from_sparql", action="store_true",
                     help="当样本没有 answers 字段时，用样本的 sparql 到 Freebase 端点查询得到 gold。")
+    ap.add_argument("--cwq-data-repo",
+                    default=os.getenv("TOT_CWQ_DATA_REPO"),
+                    help="CWQ 数据（train/dev/test）所在的 HuggingFace dataset repo，默认 YF0808/CWQ。")
+    ap.add_argument("--cwq-data-token",
+                    default=os.getenv("TOT_CWQ_DATA_TOKEN"),
+                    help="可选：下载 CWQ 数据时使用的 HuggingFace token。")
+    ap.add_argument("--skip-cwq-download", action="store_true",
+                    help="禁用 CWQ 数据文件的自动下载。")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--openai_api_key", help="OpenAI API Key")
     group.add_argument("--model_path",    help="本地 HF 模型路径")
@@ -414,6 +472,29 @@ def main():
                     help="查询向量模型")
     ap.add_argument("--faiss_gpu", action="store_true",
                     help="将索引拷到 GPU（可选）")
+    ap.add_argument("--enable-relation-filter", action="store_true",
+                    help="启用 RelationFilter（需预先准备关系向量）")
+    ap.add_argument("--relation-embed-repo", default=None,
+                    dest="relation_embedding_repo",
+                    help="关系向量所在的 HuggingFace 数据集仓库（如 YF0808/CWQ）")
+    ap.add_argument("--relation-embed-filename", default=None,
+                    dest="relation_embedding_filename",
+                    help="关系向量 NPZ 文件在仓库内的路径")
+    ap.add_argument("--relation-embed-meta", default=None,
+                    dest="relation_embedding_meta_filename",
+                    help="可选：关系向量元数据 JSON 在仓库内的路径")
+    ap.add_argument("--relation-embed-local-dir", default=None,
+                    dest="relation_embedding_local_dir",
+                    help="把关系向量下载/查找在该本地目录下（默认数据集目录）")
+    ap.add_argument("--relation-embed-local-path", default=None,
+                    dest="relation_embedding_local_path",
+                    help="关系向量 NPZ 的本地完整路径（优先级最高）")
+    ap.add_argument("--relation-embed-meta-local", default=None,
+                    dest="relation_embedding_meta_local",
+                    help="关系向量元数据 JSON 的本地完整路径")
+    ap.add_argument("--relation-embed-token", default=None,
+                    dest="relation_embedding_token",
+                    help="可选：覆盖用于下载关系向量的 HF token（默认读环境变量）")
 
     # 规划器额外参数（保留）
     ap.add_argument("--no_fallback_resolve", action="store_true")
@@ -527,6 +608,8 @@ def main():
     if args.path is None:
         base_dir = os.path.dirname(os.path.abspath(__file__))
         args.path = os.path.join(base_dir, "data", args.dataset)
+
+    _maybe_download_cwq_files(args)
 
     # LLM
     from tot.llm_factory import get_llm

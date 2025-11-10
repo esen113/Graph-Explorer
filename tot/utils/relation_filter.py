@@ -9,6 +9,7 @@ except Exception:  # pragma: no cover - numpy optional
     _np = None
 
 from .question_keywords import KeywordProfileBuilder
+from .relation_embeddings import RelationEmbeddingStore
 
 
 RelationEntry = Tuple[str, str]
@@ -31,6 +32,7 @@ class RelationFilter:
         min_keep: int = 5,
         max_phrases: int = 8,
         logger: Optional[logging.Logger] = None,
+        relation_store: Optional[RelationEmbeddingStore] = None,
     ) -> None:
         self.cfg = {
             "spacy_model": spacy_model,
@@ -46,6 +48,7 @@ class RelationFilter:
         self.builder: Optional[KeywordProfileBuilder] = None
         self.profile: Optional[dict] = None
         self.rel_cache: dict[str, Any] = {}
+        self.rel_store = relation_store
 
     # ---------- lifecycle ----------
     def reset(self) -> None:
@@ -105,6 +108,11 @@ class RelationFilter:
     def _relation_vector(self, rel: str):
         if rel in self.rel_cache:
             return self.rel_cache[rel]
+        if self.rel_store is not None:
+            vec = self.rel_store.vector(rel)
+            if vec is not None:
+                self.rel_cache[rel] = vec
+                return vec
         builder = self._ensure_builder()
         if not builder:
             self.rel_cache[rel] = None
