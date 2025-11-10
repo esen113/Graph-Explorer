@@ -315,6 +315,8 @@ class GraphAgent:
             )
         else:
             self.relation_filter = None
+        self._relation_filter_log_path: Optional[str] = None
+        self._relation_filter_dropped: Dict[str, List[Dict[str, Any]]] = {}
         hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
         env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
         if env_hide is not None:
@@ -1654,6 +1656,7 @@ class GraphAgent:
         self.key = ""
         if getattr(self, "relation_filter", None):
             self.relation_filter.reset()
+        self._relation_filter_dropped = {}
         self.debug_log: List[str] = []
         self.full_log: List[str] = []
         self.ban_edges: Set[tuple] = set()
@@ -2688,7 +2691,30 @@ class GraphAgent:
             a.pop("requires", None)
         return f"{fn}:{json.dumps(a, sort_keys=True, ensure_ascii=False)}"
 
-    def _format_relation_display(self, entries: List[Tuple[str, str]]) -> str:
+    def _relation_filter_log_file(self) -> str:
+        if self._relation_filter_log_path:
+            return self._relation_filter_log_path
+        log_dir = getattr(self, "_log_dir", ".")
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "relation_filter_stats.jsonl")
+        self._relation_filter_log_path = path
+        return path
+
+    def _log_relation_filter_event(self, payload: Dict[str, Any]) -> None:
+        try:
+            payload.setdefault("qid", getattr(self, "_qid", None))
+            payload.setdefault("step", getattr(self, "_step_no", None))
+            path = self._relation_filter_log_file()
+            with open(path, "a", encoding="utf-8") as fp:
+                fp.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.debug("Failed to write relation filter log", exc_info=True)
+
+    def _format_relation_display(
+        self,
+        node_id: str,
+        entries: List[Tuple[str, str]],
+    ) -> str:
         if not entries:
             return ""
         filtered = entries
@@ -2700,7 +2726,38 @@ class GraphAgent:
                 logger.warning("Relation filter error: %s", exc)
                 self.relation_filter = None
                 filtered = entries
+            else:
+                if filtered is not entries and len(filtered) < len(entries):
+                    kept = {rel for rel, _ in filtered}
+                    dropped = [rel for rel, _ in entries if rel not in kept]
+                    if dropped:
+                        event = {
+                            "type": "filter_applied",
+                            "node_id": node_id,
+                            "before": len(entries),
+                            "after": len(filtered),
+                            "dropped": dropped,
+                            "kept": [rel for rel, _ in filtered],
+                        }
+                        self._log_relation_filter_event(event)
+                        for rel in dropped:
+                            self._relation_filter_dropped.setdefault(rel, []).append(event)
         return ", ".join(display for _, display in filtered if display)
+
+    def _check_relation_filter_miss(self, rel: str, src_ids: Sequence[str]) -> None:
+        if not rel:
+            return
+        dropped_info = self._relation_filter_dropped.get(rel)
+        if not dropped_info:
+            return
+        event = {
+            "type": "potential_miss",
+            "relation": rel,
+            "src_ids": list(src_ids),
+            "dropped_records": dropped_info,
+        }
+        self._log_relation_filter_event(event)
+        self._relation_filter_dropped.pop(rel, None)
 
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
@@ -2726,12 +2783,12 @@ class GraphAgent:
                 rel_entries.extend(
                     (rel, rel) for rel in missing if not self._is_uri_key(rel)
                 )
-                rel_show = self._format_relation_display(rel_entries)
+                rel_show = self._format_relation_display(n.id, rel_entries)
             except AttributeError:
                 rel_entries = [
                     (rel, rel) for rel in sorted(n.relations) if not self._is_uri_key(rel)
                 ]
-                rel_show = self._format_relation_display(rel_entries)
+                rel_show = self._format_relation_display(n.id, rel_entries)
             node_name = (
                 n.name
                 or self.gfunc.graph_index.get(n.id, {}).get("features", {}).get("name", "")
@@ -3868,6 +3925,8 @@ class GraphAgent:
             old_total = len(st.get("retrieved", {}))
             rev = bool(args_local.get("reverse", False))
             kval = int(args_local.get("k", 1))
+            src_list = args_local.get("src", [])
+            self._check_relation_filter_miss(rel, src_list)
 
             ok_ids = val_extra.get("ok_ids", [])
             bad_ids = val_extra.get("bad_ids", [])
@@ -4005,7 +4064,6 @@ class GraphAgent:
                 st["retr_after_hop"] = False
 
             # 首次单节点成功 => 解锁 allow_multi_src
-            src_list = args_local.get("src", [])
             if len(src_list) == 1 and len(ok_ids) == 1:
                 if len(union_results) > 0:
                     st["allow_multi_src"] = True
