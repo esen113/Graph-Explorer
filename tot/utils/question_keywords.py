@@ -71,8 +71,9 @@ class KeywordProfileBuilder:
 
         noun_phrases: List[str] = []
         seen_np = set()
+        allow_stop = {"where", "when", "which"}
         for chunk in doc.noun_chunks:
-            tokens = [tok for tok in chunk if not tok.is_stop and not tok.is_punct and not tok.is_space]
+            tokens = [tok for tok in chunk if (not tok.is_stop or tok.text.lower() in allow_stop) and not tok.is_punct and not tok.is_space]
             if not tokens:
                 continue
             text = " ".join(tok.text for tok in tokens).strip()
