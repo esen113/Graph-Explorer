@@ -377,12 +377,14 @@ class PlanRollout:
         if env_flag is not None:
             flag = env_flag.lower() in {"1", "true", "yes", "on"}
         self._retrieve_use_mid = flag
+        self._plan_step_total: int = 0
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
         self.warning_events.clear()
+        self._plan_step_total = len(plan_steps or [])
 
         qdir = self._ensure_question_dir()
         if qdir is not None:
@@ -810,6 +812,8 @@ class PlanRollout:
             "state": self._stringify_state(state),
             "action": action_text,
         }
+        if self._plan_step_total > 0:
+            record["plan_step_total"] = self._plan_step_total
         if step_kind is not None:
             record["step_kind"] = step_kind
         if action_json is not None:
@@ -1470,3 +1474,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
