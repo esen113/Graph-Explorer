@@ -1676,7 +1676,6 @@ class GraphAgent:
                 )
         return base
 
-    ...
         if phase == "reflection":
             # 兼容：未开启拆分 → 仍用“两行合同”
             if not getattr(self, "split_reflection", False):
