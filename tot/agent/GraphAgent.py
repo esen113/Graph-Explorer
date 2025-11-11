@@ -16,10 +16,15 @@ from tot.agent.search_node import SearchNode
 
 logger = logging.getLogger(__name__)
 try:
-    from tot.prompts.graph_prompts import GRAPH_DEFINITION, EXAMPLES as BASE_EXAMPLES
+    from tot.prompts.graph_prompts import (
+        GRAPH_DEFINITION,
+        EXAMPLES as BASE_EXAMPLES,
+        GRAPH_AGENT_INSTRUCTION,
+    )
 except ImportError:
     GRAPH_DEFINITION = {}
     BASE_EXAMPLES = {}
+    GRAPH_AGENT_INSTRUCTION = ""
 
 from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
 from tot.utils.relation_filter import RelationFilter
@@ -276,6 +281,8 @@ class GraphAgent:
         self.graph_def = GRAPH_DEFINITION.get(args.dataset, "")
 
         self.agent_prompt = prompt_tmpl
+        self.prompt_instruction = GRAPH_AGENT_INSTRUCTION
+        self.prompt_instruction_block = ""
         self.system_prompt = "GraphAgent"
         self.llm = llm
         # run.py will inject runtime attrs like:
@@ -324,6 +331,7 @@ class GraphAgent:
             self.relation_filter = None
         self._relation_filter_log_path: Optional[str] = None
         self._relation_filter_dropped: Dict[str, List[Dict[str, Any]]] = {}
+        self.relation_filter_future_hops = int(os.getenv("TOT_REL_FILTER_FUTURE_HOPS", "6"))
         hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
         env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
         if env_hide is not None:
@@ -376,6 +384,7 @@ class GraphAgent:
                 )
 
             self.system_prompt = FREEBASE_SYSTEM_PROMPT
+            self.prompt_instruction = ""
             self.gfunc = FBGraphFuncs(
                 odbc_dsn=getattr(args, "freebase_odbc_dsn", os.getenv("FREEBASE_ODBC_DSN")),
                 odbc_host=getattr(args, "freebase_odbc_host", os.getenv("FREEBASE_SQL_HOST", "localhost")),
@@ -391,6 +400,9 @@ class GraphAgent:
             from .graph_funcs import graph_funcs
 
             self.gfunc = graph_funcs(self.graph)
+
+        instr_text = (self.prompt_instruction or "").strip()
+        self.prompt_instruction_block = f"{instr_text}\n\n" if instr_text else ""
 
         # ------- Retriever & value-field map (兼容旧/新两种管线) -------
         # 展示白名单（哪些字段要带值显示），优先从已有模块拿；拿不到就用空表
@@ -1674,7 +1686,7 @@ class GraphAgent:
                     "\n\n[FINALIZATION]\n"
                     "Plan completed — your single Thought must state you will call `Finish` next."
                 )
-        return base
+            return base
 
         if phase == "reflection":
             # 兼容：未开启拆分 → 仍用“两行合同”
@@ -1698,15 +1710,19 @@ class GraphAgent:
                     )
                 return base
             # 开启拆分：若外层仍调用 'reflection'，降级为 thought-only（安全）
-            return (
+            base = (
                 "System: Respond with 'Thought: <your reflection>' only.\n"
                 "[CONTRACT–REFLECTION–THOUGHT]\n"
                 "Output exactly ONE line: ^Thought: [^\\n]+$\n"
                 "- Summarize what failed and the smallest next correction.\n"
-                "- No JSON/Action/Observation/Code fences.\n"
-                + ("\nPlan completed — your single Thought must state you will call `Finish` next." if plan_done else "")
-                + "\n\nThought: "
+                "- No JSON/Action/Observation/Code fences."
             )
+            if plan_done:
+                base += (
+                    "\n[FINALIZATION]\n"
+                    "Plan completed — your single Thought must state you will call `Finish` next."
+                )
+            return base + "\n\nThought: "
 
         if phase == "reflection_thought":
             base = (
@@ -2824,8 +2840,45 @@ class GraphAgent:
                 nxt = det.current_step()
             except Exception:
                 nxt = None
-        if nxt and (nxt.get("kind") == "hop"):
+        future_rel_limit = getattr(self, "relation_filter_future_hops", 2)
+        pending_rels: List[str] = []
+        if nxt and nxt.get("kind") == "hop":
             rel_name = nxt.get("hop", {}).get("rel")
+            if rel_name:
+                pending_rels.append(rel_name)
+        if det and getattr(det, "enabled", False) and len(pending_rels) < future_rel_limit:
+            try:
+                steps = list(getattr(det, "steps", []))
+                idx = getattr(det, "idx", -1)
+                done = set(getattr(det, "_done_uids", set()))
+                j = max(idx + 1, 0)
+                while j < len(steps) and len(pending_rels) < future_rel_limit:
+                    cand = steps[j]
+                    uid = cand.get("uid")
+                    if uid in done:
+                        j += 1
+                        continue
+                    if cand.get("kind") == "hop":
+                        rel_name = cand.get("hop", {}).get("rel")
+                        if rel_name:
+                            pending_rels.append(rel_name)
+                    j += 1
+            except Exception:
+                pass
+        if not pending_rels:
+            try:
+                plan_steps = list(getattr(self, "plan_linear", []) or [])
+                for step in plan_steps:
+                    if step.get("kind") != "hop":
+                        continue
+                    rel_name = step.get("hop", {}).get("rel")
+                    if rel_name:
+                        pending_rels.append(rel_name)
+                        if len(pending_rels) >= future_rel_limit:
+                            break
+            except Exception:
+                pass
+        for rel_name in pending_rels:
             if rel_name:
                 forced.add(rel_name)
         rf = getattr(self, "relation_filter", None)
@@ -3238,6 +3291,7 @@ class GraphAgent:
             examples=self.examples,
             question=self.question,
             graph_definition=self.graph_def,
+            instruction_block=self.prompt_instruction_block,
             scratchpad=sentinel,
         ).to_messages()
         joined = "\n\n".join(str(m.content) for m in msgs) if msgs else ""

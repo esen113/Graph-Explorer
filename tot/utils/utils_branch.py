@@ -27,6 +27,7 @@ def build_branch_gen_prompt(agent, stage, ctx_chars: int | None = None) -> str:
             examples=agent.examples,
             question=agent.question,
             graph_definition=agent.graph_def,
+            instruction_block=getattr(agent, "prompt_instruction_block", ""),
             scratchpad="",
         ).to_messages()[-1].content
         workflow_block = _full_tmpl.split("### Workflow guideline", 1)[1].strip()

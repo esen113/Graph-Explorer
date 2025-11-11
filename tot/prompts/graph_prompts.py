@@ -59,7 +59,7 @@ GRAPH_DEFINITION = {
 }
 
 # ---------------- Prompt 主体 ----------------
-_GRAPH_AGENT_INSTRUCTION = escape_braces(dedent("""
+GRAPH_AGENT_INSTRUCTION = escape_braces(dedent("""
 You will answer a question by reasoning **step‑by‑step**.
 At each step, follow the **Phase‑Contract** appended at the end of the prompt:
 • **THOUGHT** → output exactly one line: `Thought: ...` (plain text, no braces). Do not output any JSON or Action here.
@@ -602,10 +602,10 @@ from langchain.prompts import ChatPromptTemplate  # prompt template builder
 graph_agent_prompt = ChatPromptTemplate.from_messages(
     [
         ("system", "{system_prompt}"),
-        ("human", _GRAPH_AGENT_INSTRUCTION + "\n\n"
+        ("human", "{instruction_block}"
                     "Below are example QA sessions:\n{examples}\n\n"
                     "Definition of the graph:\n{graph_definition}\n\n"
-                    "{scratchpad}")
+                    "Context information:\n{scratchpad}")
     ]
 )
 
@@ -613,8 +613,8 @@ graph_agent_prompt = ChatPromptTemplate.from_messages(
 graph_agent_prompt_zeroshot = ChatPromptTemplate.from_messages(
     [
         ("system", "{system_prompt}"),
-        ("human", _GRAPH_AGENT_INSTRUCTION + "\n\n"
+        ("human", "{instruction_block}"
                     "Definition of the graph:\n{graph_definition}\n\n"
-                    "{scratchpad}")
+                    "Context information:\n{scratchpad}")
     ]
 )
