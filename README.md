@@ -78,6 +78,42 @@ backend sets `expect_json=True`), the local model backend automatically adds
 the line `(Respond in pure JSON only.)` to the prompt so that HuggingFace models
 also return valid JSON.
 
+## Relation Embeddings (CWQ + Freebase)
+
+The CWQ/Freebase pipeline now supports precomputed relation embeddings so you
+only need to encode question phrases at runtime:
+
+1. Build (and optionally upload) the relation vectors once:
+   ```bash
+   python scripts/build_relation_embeddings.py \
+     --output-dir tot/data/CWQ \
+     --repo-id YF0808/CWQ
+   ```
+   This writes `relation_embeddings_mpnet.npz` and metadata JSON locally and
+   pushes them to `YF0808/CWQ` unless `--no-upload` is provided.
+
+2. Enable the semantic relation filter when running the agent:
+   ```bash
+   python -m tot.run \
+     --data CWQ \
+     --kg_backend freebase_sparql \
+     --enable-relation-filter \
+     --relation-embed-repo YF0808/CWQ \
+     --relation-embed-filename relation_embeddings_mpnet.npz \
+     --relation-embed-meta relation_embeddings_meta.json \
+     …
+   ```
+   If the NPZ/JSON files are missing locally, `GraphAgent` automatically
+   downloads them from the configured HuggingFace repo (defaults match CWQ).
+
+## CWQ Data Auto-download
+
+When running `tot.run` on CWQ with the Freebase backend, the runner now checks
+for `ComplexWebQuestions_{train,dev,test}.json` under `tot/data/CWQ/` and, if
+missing, fetches them from the HuggingFace dataset repo (defaults to
+`YF0808/CWQ`). Use `--cwq-data-repo`, `--cwq-data-token`, or
+`--skip-cwq-download` to customise this behaviour.
+
 You may also use the convenience wrapper script which expects the
 `OPENAI_API_KEY` environment variable:
 
@@ -100,4 +136,3 @@ should trigger a reflection step:
 
 When any of the above conditions occurs, the agent marks the node as stuck and
 may attempt a self-reflection to get back on track.
-

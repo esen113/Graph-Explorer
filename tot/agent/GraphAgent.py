@@ -1,6 +1,6 @@
 
 
-import os, re, json, copy, logging, random, datetime, uuid, string, time, collections
+import os, re, json, copy, logging, random, datetime, uuid, string, time, collections, shutil
 import importlib.util
 from typing import List, Dict, Any, Set, Optional, Tuple, Iterable, Sequence
 from gpt4_eval import gpt4_score
@@ -23,6 +23,11 @@ except ImportError:
 
 from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
 from tot.utils.relation_filter import RelationFilter
+from tot.utils.relation_embeddings import (
+    RelationEmbeddingStore,
+    download_relation_asset,
+    load_relation_store,
+)
 
 _ERROR_MESSAGES = {
     "rel_banned": "rel_banned: The relation is banned by ban_edges.",
@@ -292,6 +297,7 @@ class GraphAgent:
         rel_filter_env = os.getenv("TOT_ENABLE_REL_FILTER", "0") == "1"
         rel_filter_flag = bool(getattr(args, "enable_relation_filter", False) or rel_filter_env)
         if rel_filter_flag:
+            relation_store = self._prepare_relation_embedding_store(args, dataset_key)
             rel_spacy = getattr(args, "relation_filter_spacy_model", None) or os.getenv(
                 "TOT_REL_FILTER_SPACY", "en_core_web_sm"
             )
@@ -312,6 +318,7 @@ class GraphAgent:
                 min_keep=min_keep,
                 max_phrases=max_phrases,
                 logger=logger,
+                relation_store=relation_store,
             )
         else:
             self.relation_filter = None
@@ -592,6 +599,97 @@ class GraphAgent:
         self._reflect_anchor_node: Optional[SearchNode] = None
         self._in_step: bool = False
         self._stage_idx_before: Optional[int] = None
+
+    # ---------- relation embedding helpers ----------
+    @staticmethod
+    def _relation_embedding_defaults(dataset_key: str) -> Dict[str, Optional[str]]:
+        key = (dataset_key or "").strip().upper()
+        repo = os.getenv(f"TOT_REL_EMBED_REPO_{key}") if key else None
+        if not repo:
+            repo = os.getenv("TOT_REL_EMBED_REPO")
+        filename = os.getenv(f"TOT_REL_EMBED_FILE_{key}") if key else None
+        if not filename:
+            filename = os.getenv("TOT_REL_EMBED_FILE")
+        meta = os.getenv(f"TOT_REL_EMBED_META_{key}") if key else None
+        if not meta:
+            meta = os.getenv("TOT_REL_EMBED_META")
+        if key == "CWQ":
+            repo = repo or "YF0808/CWQ"
+            filename = filename or "relation_embeddings_mpnet.npz"
+            meta = meta or "relation_embeddings_meta.json"
+        return {"repo": repo, "filename": filename, "meta": meta}
+
+    @staticmethod
+    def _relation_embedding_token(args) -> Optional[str]:
+        for attr in ("relation_embedding_token", "relation_embedding_hf_token"):
+            val = getattr(args, attr, None)
+            if val:
+                return val
+        for env_key in ("TOT_REL_EMBED_TOKEN", "HF_TOKEN", "HUGGINGFACE_TOKEN", "HUGGINGFACEHUB_API_TOKEN"):
+            val = os.getenv(env_key)
+            if val:
+                return val
+        return None
+
+    @staticmethod
+    def _safe_join_remote(local_dir: Optional[str], remote_name: Optional[str]) -> Optional[str]:
+        if not local_dir or not remote_name:
+            return None
+        parts = [p for p in remote_name.replace("\\", "/").split("/") if p and p not in {".", ".."}]
+        if not parts:
+            return None
+        return os.path.join(local_dir, *parts)
+
+    def _prepare_relation_embedding_store(self, args, dataset_key: str) -> Optional[RelationEmbeddingStore]:
+        specs = self._relation_embedding_defaults(dataset_key)
+        repo = getattr(args, "relation_embedding_repo", None) or specs.get("repo")
+        filename = getattr(args, "relation_embedding_filename", None) or specs.get("filename")
+        meta_filename = getattr(args, "relation_embedding_meta_filename", None) or specs.get("meta")
+        local_dir = (
+            getattr(args, "relation_embedding_local_dir", None)
+            or os.getenv("TOT_REL_EMBED_LOCAL_DIR")
+            or getattr(args, "path", None)
+            or os.getcwd()
+        )
+        data_override = getattr(args, "relation_embedding_local_path", None) or os.getenv("TOT_REL_EMBED_LOCAL")
+        meta_override = getattr(args, "relation_embedding_meta_local", None) or os.getenv("TOT_REL_EMBED_META_LOCAL")
+        token = self._relation_embedding_token(args)
+
+        def _ensure(remote_name: Optional[str], override_path: Optional[str]) -> Optional[str]:
+            if override_path and os.path.isfile(override_path):
+                return override_path
+            target_path = override_path or self._safe_join_remote(local_dir, remote_name)
+            if target_path and os.path.isfile(target_path):
+                return target_path
+            if repo and remote_name:
+                downloaded = download_relation_asset(
+                    repo_id=repo,
+                    filename=remote_name,
+                    local_dir=local_dir,
+                    token=token,
+                )
+                if downloaded:
+                    if override_path and os.path.abspath(downloaded) != os.path.abspath(override_path):
+                        try:
+                            os.makedirs(os.path.dirname(override_path), exist_ok=True)
+                            shutil.copy2(downloaded, override_path)
+                            return override_path
+                        except Exception as exc:  # pragma: no cover - filesystem edge cases
+                            logger.warning("Failed to copy %s -> %s: %s", downloaded, override_path, exc)
+                    return downloaded
+            return target_path if target_path and os.path.isfile(target_path) else None
+
+        data_path = _ensure(filename, data_override)
+        if not data_path:
+            return None
+        meta_path = _ensure(meta_filename, meta_override) if meta_filename else None
+        store = load_relation_store(data_path, meta_path=meta_path)
+        if store:
+            dim = store.matrix.shape[1] if hasattr(store, "matrix") else "?"
+            logger.info("Loaded %d relation embeddings (dim=%s) from %s", len(store), dim, data_path)
+        else:
+            logger.warning("Relation embeddings unavailable at %s; falling back to on-demand encoding.", data_path)
+        return store
 
     def set_retriever(self, retriever):
         """供 run.py 在构造后注入只读索引检索器"""
@@ -1576,8 +1674,9 @@ class GraphAgent:
                     "\n\n[FINALIZATION]\n"
                     "Plan completed — your single Thought must state you will call `Finish` next."
                 )
-            return base
+        return base
 
+    ...
         if phase == "reflection":
             # 兼容：未开启拆分 → 仍用“两行合同”
             if not getattr(self, "split_reflection", False):
