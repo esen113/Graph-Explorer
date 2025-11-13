@@ -104,10 +104,16 @@ class HFWrapper:
                 model_path, torch_dtype=dtype, trust_remote_code=True
             )
 
+        no_split = [
+            "LlamaDecoderLayer",
+            "Qwen2DecoderLayer",
+            "QwenDecoderLayer",
+            "QwenBlock",
+        ]
         device_map = infer_auto_device_map(
             _tmp,
             max_memory={0: max_gpu_mem, "cpu": "48GiB"},
-            no_split_module_classes=["LlamaDecoderLayer"],
+            no_split_module_classes=no_split,
         )
         del _tmp
 

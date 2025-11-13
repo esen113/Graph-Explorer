@@ -12,7 +12,7 @@ import math
 import json
 import argparse
 from dataclasses import dataclass
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Set
 
 import torch
 from torch.utils.data import default_collate
@@ -248,15 +248,49 @@ def load_qlora_base(model_name: str, attn_impl: str, compute_dtype: torch.dtype)
     return model
 
 
+def _collect_leaf_module_suffixes(model: AutoModelForCausalLM) -> Set[str]:
+    names: Set[str] = set()
+    for name, _ in model.named_modules():
+        suffix = name.split(".")[-1]
+        names.add(suffix)
+    return names
+
+
+def infer_default_lora_modules(model: AutoModelForCausalLM) -> List[str]:
+    """Best-effort LoRA target modules based on model_type + actual module names."""
+    model_type = (getattr(model.config, "model_type", "") or "").lower()
+    suffixes = _collect_leaf_module_suffixes(model)
+
+    def _filter(candidates: List[str]) -> List[str]:
+        existing = [m for m in candidates if m in suffixes]
+        return existing if existing else candidates
+
+    if "qwen" in model_type:
+        # Qwen2/3：MLP 仍使用 gate/up/down，早期版本保留 w1/w2/w3
+        return _filter([
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+            "w1", "w2", "w3",
+        ])
+    if any(tag in model_type for tag in ("llama", "mistral", "yi")):
+        return _filter([
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+        ])
+    # Fallback：保守沿用常见投影层
+    return _filter([
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+    ])
+
+
 def attach_lora(model: AutoModelForCausalLM,
                 r: int = 16,
                 alpha: int = 32,
                 dropout: float = 0.05,
                 target_modules: Optional[List[str]] = None):
-    if target_modules is None:
-        # 适配 LLaMA 系列（3.x/2.x 常见命名）
-        target_modules = ["q_proj", "k_proj", "v_proj", "o_proj",
-                          "gate_proj", "up_proj", "down_proj"]
+    if target_modules is None or len(target_modules) == 0:
+        target_modules = infer_default_lora_modules(model)
     lora_cfg = LoraConfig(
         r=r,
         lora_alpha=alpha,
@@ -309,6 +343,8 @@ def main():
     parser.add_argument("--lora_r", type=int, default=16)
     parser.add_argument("--lora_alpha", type=int, default=32)
     parser.add_argument("--lora_dropout", type=float, default=0.05)
+    parser.add_argument("--lora_target_modules", type=str, default="",
+                        help="逗号分隔的 LoRA 目标模块；为空则按模型类型自动推断（支持 Llama/Qwen 等）。")
 
     # 数据混合
     parser.add_argument("--mix", type=str, default="concat", choices=["concat", "interleave"],
@@ -372,12 +408,16 @@ def main():
     if hasattr(model, "config") and hasattr(model.config, "use_cache"):
         model.config.use_cache = False
 
+    cli_target_modules = None
+    if args.lora_target_modules:
+        cli_target_modules = [m.strip() for m in args.lora_target_modules.split(",") if m.strip()]
+
     model = attach_lora(
         model,
         r=args.lora_r,
         alpha=args.lora_alpha,
         dropout=args.lora_dropout,
-        target_modules=None,  # 使用默认（适配 LLaMA）
+        target_modules=cli_target_modules,
     )
 
     # ---- collator ----
