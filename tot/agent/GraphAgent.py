@@ -455,6 +455,12 @@ class GraphAgent:
         # 若还是 None，就等 run.py 的 agent.set_retriever(...) 注入
 
         self.no_fallback_resolve = getattr(args, "no_fallback_resolve", False)
+        anchor_flag = getattr(args, "retrieve_anchor_only", False)
+        env_flag = os.getenv("RETRIEVE_ANCHOR_ONLY")
+        if env_flag is not None:
+            anchor_flag = env_flag.lower() in {"1", "true", "yes", "on"}
+        self.retrieve_anchor_only = bool(anchor_flag)
+        self.anchor_pool: List[str] = []
         self.best_path_hint = None  # type: Any
         self.entity_hint: Dict[str, str] = {}
 
@@ -2805,6 +2811,100 @@ class GraphAgent:
             a.pop("requires", None)
         return f"{fn}:{json.dumps(a, sort_keys=True, ensure_ascii=False)}"
 
+    def _materialize_nodes_from_candidates(
+        self,
+        candidates: Sequence[Any],
+        keyword: str,
+        st: dict,
+    ) -> Tuple[List[Node], Set[str], Set[str], List[str]]:
+        nodes: List[Node] = []
+        relu: Set[str] = set()
+        featu: Set[str] = set()
+        newly_added: List[str] = []
+        retrieved = st.setdefault("retrieved", {})
+        for entry in candidates:
+            cand = None
+            if isinstance(entry, dict):
+                cand = entry
+            elif isinstance(entry, (tuple, list)) and entry and isinstance(entry[-1], dict):
+                cand = entry[-1]
+            elif isinstance(entry, str):
+                cand = {"id": entry}
+            if not isinstance(cand, dict):
+                continue
+            nid = cand.get("id")
+            if not nid:
+                continue
+            nid = str(nid)
+            if not nid:
+                continue
+            if nid not in retrieved:
+                newly_added.append(nid)
+            retrieved[nid] = True
+            ndata = self.gfunc.graph_index.get(nid, {}) if hasattr(self, "gfunc") else {}
+            feats_dict = (ndata or {}).get("features", {}) or {}
+            name_hint = cand.get("name") or feats_dict.get("name", "")
+            ntype = cand.get("type") or cand.get("node_type") or ""
+            if isinstance(ntype, (list, tuple)):
+                ntype = ntype[0] if ntype else ""
+            if not ntype:
+                try:
+                    types = self.gfunc.get_type(nid)
+                    if isinstance(types, (list, tuple)) and types:
+                        ntype = types[0]
+                except Exception:
+                    ntype = ""
+            if not ntype:
+                feat_nt = feats_dict.get("node_type")
+                if isinstance(feat_nt, (list, tuple)):
+                    feat_nt = feat_nt[0] if feat_nt else ""
+                elif feat_nt:
+                    feat_nt = str(feat_nt)
+                ntype = feat_nt or ""
+            try:
+                rels = cand.get("relations")
+                if rels is None:
+                    rels = self.gfunc.list_relations(nid)
+            except Exception:
+                rels = []
+            try:
+                feat_keys = cand.get("feature_keys")
+                if feat_keys is None:
+                    feat_keys = self.gfunc.list_features(nid)
+            except Exception:
+                feat_keys = list(feats_dict.keys())
+            rel_list = list(rels or [])
+            feat_list = list(feat_keys or [])
+            node_obj = Node(
+                id=nid,
+                name=str(name_hint or ""),
+                node_type=str(ntype or ""),
+                relations=rel_list,
+                features=feat_list,
+            )
+            nodes.append(node_obj)
+            label_candidate = (
+                self._normalize_label_value(node_obj.name)
+                or self._normalize_label_value((feats_dict or {}).get("type.object.name"))
+                or self._normalize_label_value((feats_dict or {}).get("fb:type.object.name"))
+            )
+            if label_candidate:
+                self._remember_label(nid, label_candidate)
+            st.setdefault("retrieved_nodes", []).append(node_obj)
+            keys = self._feature_keys_from_any(node_obj.features)
+            self._remember_feature_keys(st, node_obj.id, keys)
+            relu.update(rel_list)
+            featu.update(feat_list)
+            if nid not in self.g_evidence:
+                self.g_evidence[nid] = {"keyword": keyword, "type": node_obj.node_type, "name": node_obj.name}
+            else:
+                self.g_evidence[nid].setdefault("keyword", keyword)
+                if node_obj.node_type and not self.g_evidence[nid].get("type"):
+                    self.g_evidence[nid]["type"] = node_obj.node_type
+                if node_obj.name and not self.g_evidence[nid].get("name"):
+                    self.g_evidence[nid]["name"] = node_obj.name
+        return nodes, relu, featu, newly_added
+
     def _relation_filter_log_file(self) -> str:
         if self._relation_filter_log_path:
             return self._relation_filter_log_path
@@ -3986,62 +4086,44 @@ class GraphAgent:
             st["used_keywords_global"].add(kw)
             self.used_keywords_global.add(kw)
 
-            try:
-                pairs = self.retriever.search_and_filter(
-                    kw,
-                    k=3,
-                    min_score=0.50,
-                    question=getattr(self, "question", ""),
-                )[:4]
-            except TypeError:
-                pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
-            if not pairs:
-                obs_text = self._error("not_found")
-                st["last_err_code"] = "not_found"
-                return (obs_text, False, None, 0, False, [])
+            nodes: List[Node] = []
+            relu: Set[str] = set()
+            featu: Set[str] = set()
+            newly_added_ids: List[str] = []
+            anchor_candidates: List[Dict[str, Any]] = []
+            if self.retrieve_anchor_only and getattr(self, "anchor_pool", []):
+                anchor_candidates = [{"id": aid} for aid in self.anchor_pool if aid]
+                nodes, relu, featu, newly_added_ids = self._materialize_nodes_from_candidates(
+                    anchor_candidates,
+                    kw or "__anchor__",
+                    st,
+                )
 
-            nodes = []
-            relu, featu = set(), set()
-            newly_added_ids = []
-            for score, node in pairs:
-                nid = node.get("id")
-                ntype = node.get("type") or ""
-                if nid not in st["retrieved"]:
-                    newly_added_ids.append(nid)
-                st["retrieved"][nid] = True
-                ndata = self.gfunc.graph_index.get(nid, {})
-                feats = ndata.get("features", {})
+            if not nodes:
                 try:
-                    _types = self.gfunc.get_type(nid)
-                    ntype_final = (_types[0] if isinstance(_types, (list, tuple)) and _types else ntype)
-                except Exception:
-                    ntype_final = ntype
-                if nid not in self.g_evidence:
-                    self.g_evidence[nid] = {
-                        "keyword": kw,
-                        "type": ntype_final,
-                        "name": feats.get("name", ""),
-                    }
-                r_ = self.gfunc.list_relations(nid)
-                f_ = self.gfunc.list_features(nid)
-                relu.update(r_)
-                featu.update(f_)
-                node_obj = Node(
-                    id=nid,
-                    name=feats.get("name", ""),
-                    node_type=ntype_final,
-                    relations=r_,
-                    features=f_,
+                    pairs = self.retriever.search_and_filter(
+                        kw,
+                        k=3,
+                        min_score=0.50,
+                        question=getattr(self, "question", ""),
+                    )[:4]
+                except TypeError:
+                    pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
+                if not pairs:
+                    obs_text = self._error("not_found")
+                    st["last_err_code"] = "not_found"
+                    return (obs_text, False, None, 0, False, [])
+                candidate_nodes = [node for _, node in pairs if isinstance(node, dict)]
+                nodes, relu, featu, newly_added_ids = self._materialize_nodes_from_candidates(
+                    candidate_nodes,
+                    kw,
+                    st,
                 )
-                label_candidate = (
-                    self._normalize_label_value(node_obj.name)
-                    or self._normalize_label_value((feats or {}).get("type.object.name"))
-                    or self._normalize_label_value((feats or {}).get("fb:type.object.name"))
-                )
-                if label_candidate:
-                    self._remember_label(nid, label_candidate)
-                st.setdefault("retrieved_nodes", []).append(node_obj)
-                nodes.append(node_obj)
+                if not nodes:
+                    obs_text = self._error("not_found")
+                    st["last_err_code"] = "not_found"
+                    return (obs_text, False, None, 0, False, [])
+
             st["last_relations"] = sorted(relu)
             st["last_features"] = sorted(featu)
             raw_obs = self._format_candidates(nodes)

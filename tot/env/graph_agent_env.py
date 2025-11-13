@@ -363,6 +363,14 @@ class GraphAgentEnv:
             "entity_hint",
             dict(plan_bundle.get("resolved_entities", {})) if plan_bundle else {},
         )
+        anchors: List[str] = []
+        if plan_bundle:
+            subgraph = plan_bundle.get("subgraph")
+            if isinstance(subgraph, dict):
+                raw_anchors = subgraph.get("anchors") or []
+                if isinstance(raw_anchors, (list, tuple, set)):
+                    anchors = [str(a) for a in raw_anchors if a]
+        setattr(self.agent, "anchor_pool", anchors)
         if hasattr(self.agent, "_planner_injected"):
             try:
                 delattr(self.agent, "_planner_injected")
@@ -630,4 +638,3 @@ class GraphAgentEnv:
                 bundle = None
 
         return bundle
-

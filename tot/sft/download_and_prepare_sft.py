@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+Utility script to fetch planner SFT batches from Hugging Face, merge them into a
+single JSONL, and optionally convert each record into the chat-style format
+expected by `train_qlora_sft.py`.
+
+Example:
+    python -m tot.sft.download_and_prepare_sft \
+        --repo-id YF0808/CWQ \
+        --allow-pattern "CWQ/batches/*.jsonl" \
+        --download-dir data/downloads/cwq_plan_batches \
+        --merged-jsonl tot/sft/freebase_plan_sft_all.jsonl \
+        --chat-jsonl tot/sft/freebase_plan_sft_chat.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+from typing import Iterable, List
+
+from huggingface_hub import snapshot_download
+
+
+def download_batches(
+    repo_id: str,
+    *,
+    download_dir: Path,
+    repo_type: str = "dataset",
+    allow_pattern: str | None = None,
+) -> Path:
+    """
+    Download all files matching `allow_pattern` from Hugging Face and return the
+    local directory path.
+    """
+    download_dir = download_dir.resolve()
+    download_dir.mkdir(parents=True, exist_ok=True)
+    logging.info(
+        "Downloading from HF repo=%s repo_type=%s allow_pattern=%s -> %s",
+        repo_id,
+        repo_type,
+        allow_pattern,
+        download_dir,
+    )
+    snapshot_download(
+        repo_id=repo_id,
+        repo_type=repo_type,
+        local_dir=str(download_dir),
+        local_dir_use_symlinks=False,
+        allow_patterns=allow_pattern,
+    )
+    return download_dir
+
+
+def iter_jsonl_files(root: Path, pattern: str = "*.jsonl") -> List[Path]:
+    """
+    Return all JSONL files under `root`, sorted for deterministic merging.
+    """
+    files = sorted(root.rglob(pattern))
+    logging.info("Found %d jsonl files under %s", len(files), root)
+    return files
+
+
+def merge_and_convert(
+    files: Iterable[Path],
+    *,
+    merged_path: Path,
+    chat_path: Path | None,
+    system_text: str,
+) -> None:
+    """
+    Stream all JSONL lines from `files` into `merged_path`, while converting each
+    record into the chat format and writing it to `chat_path` when provided.
+    """
+    merged_path = merged_path.resolve()
+    merged_path.parent.mkdir(parents=True, exist_ok=True)
+    if chat_path is not None:
+        chat_path = chat_path.resolve()
+        chat_path.parent.mkdir(parents=True, exist_ok=True)
+
+    total_lines = 0
+    converted = 0
+    skipped = 0
+
+    with merged_path.open("w", encoding="utf-8") as merged_fp:
+        chat_fp = chat_path.open("w", encoding="utf-8") if chat_path else None
+        try:
+            for jsonl_file in files:
+                logging.info("Processing %s", jsonl_file)
+                with jsonl_file.open("r", encoding="utf-8") as fp:
+                    for line in fp:
+                        if not line.strip():
+                            continue
+                        merged_fp.write(line)
+                        total_lines += 1
+                        if not chat_fp:
+                            continue
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError:
+                            skipped += 1
+                            continue
+                        user_text = record.get("state")
+                        assistant_text = record.get("action")
+                        if not user_text or not assistant_text:
+                            skipped += 1
+                            continue
+                        convo = {
+                            "conversations": [
+                                {"from": "system", "value": system_text},
+                                {"from": "user", "value": str(user_text)},
+                                {"from": "assistant", "value": str(assistant_text)},
+                            ]
+                        }
+                        chat_fp.write(json.dumps(convo, ensure_ascii=False) + "\n")
+                        converted += 1
+        finally:
+            if chat_fp:
+                chat_fp.close()
+
+    logging.info(
+        "Merged %d lines -> %s", total_lines, merged_path
+    )
+    if chat_path:
+        logging.info(
+            "Converted %d lines (skipped %d) -> %s", converted, skipped, chat_path
+        )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Download HF Plan-SFT batches, merge them, and convert to chat format."
+    )
+    parser.add_argument("--repo-id", default="YF0808/CWQ", help="HF dataset repo id.")
+    parser.add_argument(
+        "--repo-type",
+        default="dataset",
+        choices=("dataset", "model", "space"),
+        help="HF repo type.",
+    )
+    parser.add_argument(
+        "--allow-pattern",
+        default="CWQ/batches/*.jsonl",
+        help="Glob passed to snapshot_download.allow_patterns.",
+    )
+    parser.add_argument(
+        "--download-dir",
+        type=Path,
+        default=Path("data/downloads/cwq_plan_batches"),
+        help="Local directory for HF snapshot.",
+    )
+    parser.add_argument(
+        "--merged-jsonl",
+        type=Path,
+        default=Path("tot/sft/freebase_plan_sft_merged.jsonl"),
+        help="Path to write the merged raw JSONL.",
+    )
+    parser.add_argument(
+        "--chat-jsonl",
+        type=Path,
+        default=Path("tot/sft/freebase_plan_sft_chat.jsonl"),
+        help="Path to write chat-format SFT data.",
+    )
+    parser.add_argument(
+        "--system-text",
+        default="",
+        help="System prompt to place in each conversation.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        help="Python logging level (e.g. INFO, DEBUG).",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    download_dir = download_batches(
+        args.repo_id,
+        download_dir=args.download_dir,
+        repo_type=args.repo_type,
+        allow_pattern=args.allow_pattern,
+    )
+    files = iter_jsonl_files(download_dir)
+    if not files:
+        raise FileNotFoundError(
+            f"No JSONL files found under {download_dir}. Check --allow-pattern."
+        )
+    merge_and_convert(
+        files,
+        merged_path=args.merged_jsonl,
+        chat_path=args.chat_jsonl,
+        system_text=args.system_text,
+    )
+    logging.info("All done.")
+
+
+if __name__ == "__main__":
+    main()
