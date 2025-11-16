@@ -189,6 +189,14 @@ class StageManager:
             (cur_node.scratchpad if branch_point is not None else stage.dynamic_log),
             limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
         )
+        compress_window = getattr(getattr(self, "agent", None), "context_compress_window", 0)
+        compress_trigger = getattr(getattr(self, "agent", None), "context_compress_trigger", 0)
+        if compress_window and hasattr(self.agent, "_compress_context_window"):
+            try:
+                if compress_trigger <= 0 or len(base_ctx) >= compress_trigger:
+                    base_ctx = self.agent._compress_context_window(base_ctx, compress_window)
+            except Exception as exc:
+                self.agent._log("prompt", f"context_compress_fail: {exc}")
         # 直接传完整上下文，避免无意义的前后缀拆分
         text = self.agent._render_prompt("", base_ctx, phase, st)
         # PROMPT/BUILD 统计

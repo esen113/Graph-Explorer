@@ -378,6 +378,8 @@ class PlanRollout:
             flag = env_flag.lower() in {"1", "true", "yes", "on"}
         self._retrieve_use_mid = flag
         self._plan_step_total: int = 0
+        self.sets_meta_state: Optional[Dict[str, Any]] = None
+        self._history_summaries: List[str] = []
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         obs = self.env.obs
@@ -415,6 +417,8 @@ class PlanRollout:
         last_step: Optional[Dict[str, Any]] = None
         last_step_idx = -1
 
+        self._sync_sets_from_agent()
+        self._history_summaries.clear()
         for idx, step in enumerate(plan_steps):
             if done:
                 break
@@ -696,16 +700,40 @@ class PlanRollout:
         direction = "reverse " if reverse else ""
         return f"{direction}{rel}"
 
-    def _describe_retrieve(self, action: Dict[str, Any]) -> str:
+    def _describe_step_context(self) -> str:
+        if self.sets_meta_state is None:
+            return ""
+        last_id = (self.sets_meta_state.get("last_set_id") or "").strip()
+        sets_meta = self.sets_meta_state.get("sets_meta") or {}
+        if not last_id or last_id not in sets_meta:
+            return ""
+        meta = sets_meta.get(last_id) or {}
+        size = meta.get("size")
+        summary = meta.get("summary") or (meta.get("actual") or {}).get("summary")
+        pieces: List[str] = []
+        if size is not None:
+            pieces.append(f"{size} candidate{'s' if size != 1 else ''}")
+        if summary:
+            pieces.append(summary)
+        if not pieces:
+            return ""
+        return f"Previous step yielded {' and '.join(pieces)}, so "
+
+    def _describe_retrieve(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
         display = args.get("display")
         keyword = args.get("keyword") or ""
         target = display or keyword
+        if not target and planner_step:
+            anchor_id = (planner_step.get("retrieve") or {}).get("anchor_id")
+            if anchor_id:
+                label = self._value_label(anchor_id)
+                target = label or anchor_id
         if target:
-            return f'Ground the question "{self._question_hint}" by retrieving entity "{target}".'
-        return f'Ground the question "{self._question_hint}" by retrieving the main entity.'
+            return f'pin down key entity "{target}" to anchor the reasoning.'
+        return "locate the most relevant entity mentioned in the question."
 
-    def _describe_hop(self, action: Dict[str, Any]) -> str:
+    def _describe_hop(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
         rel = args.get("rel", "")
         reverse = bool(args.get("reverse", False))
@@ -715,11 +743,16 @@ class PlanRollout:
             if len(src_ids) > 2:
                 src_preview += " …"
         else:
-            src_preview = "current candidates"
+            src_preview = "当前候选"
         hint = self._relation_hint(rel, reverse)
-        return f'Traverse {hint} starting from {src_preview} to reach new candidates.'
+        target_text = ""
+        if planner_step:
+            produces = planner_step.get("produces")
+            if produces:
+                target_text = f"收集 {produces} 所需的节点"
+        return f"follow {hint} from {src_preview} to {target_text or 'expand the candidate set'}."
 
-    def _describe_filter(self, action: Dict[str, Any]) -> str:
+    def _describe_filter(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
         from_set = args.get("from_set")
         attr = args.get("attr")
@@ -735,7 +768,12 @@ class PlanRollout:
                 )
             return f"Keep nodes in {from_text} whose identifier {op} {mid}."
         formatted_value = self._format_value(attr, value)
-        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}."
+        goal = ""
+        if planner_step:
+            produces = planner_step.get("produces")
+            if produces:
+                goal = f" to refine {produces}"
+        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}{goal}."
 
     def _describe_order(self, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
@@ -743,16 +781,20 @@ class PlanRollout:
         direction = str(args.get("dir", "ASC")).upper()
         from_set = args.get("from_set")
         from_text = self._set_preview(from_set) if from_set else "current candidates"
-        return (
-            f"Sort {from_text} by {attr} in {direction} order to align with the question."
-        )
+        reason = ""
+        if attr and attr.lower() in (self._question_hint or "").lower():
+            reason = " so the attribute mentioned in the question surfaces early"
+        return f"Sort {from_text} by {attr} in {direction} order{reason}."
 
     def _describe_topk(self, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
         k = int(args.get("k", 1))
         from_set = args.get("from_set")
         from_text = self._set_preview(from_set) if from_set else "the sorted candidates"
-        return f"Keep the top {k} entries from {from_text} to focus on the most relevant nodes."
+        qualifier = "most relevant nodes"
+        if k == 1:
+            qualifier = "single best candidate"
+        return f"Keep the top {k} entries from {from_text} to focus on the {qualifier}."
 
     def _describe_set_op(self, name: str, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
@@ -775,7 +817,8 @@ class PlanRollout:
                 labels += " …"
         else:
             labels = "the target node"
-        return f"Read attribute {attr} from {labels} to answer the question."
+        attr_text = attr or "the requested attribute"
+        return f"Read {attr_text} from {labels} so the question can be answered with factual details."
 
     def _wrap_thought(self, text: str) -> str:
         clean = (text or "").strip()
@@ -905,6 +948,10 @@ class PlanRollout:
         sets_meta = state.get("sets_meta") or {}
         if not isinstance(sets_meta, dict):
             return
+        self.sets_meta_state = {
+            "sets_meta": sets_meta,
+            "last_set_id": state.get("last_set_id"),
+        }
         for name, meta in sets_meta.items():
             if not name or not isinstance(meta, dict):
                 continue
@@ -1108,15 +1155,22 @@ class PlanRollout:
         logging.debug("unsupported step kind=%s uid=%s", kind, step.get("uid"))
         return None
 
+    def _build_history_prefix(self) -> str:
+        if not self._history_summaries:
+            return ""
+        joined = "; ".join(self._history_summaries)
+        return f"I have done: {joined}. "
+
     def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any]) -> str:
         name = action.get("name")
         text: Optional[str] = None
+        context_hint = self._describe_step_context()
         if name == "RetrieveNode":
-            text = self._describe_retrieve(action)
+            text = self._describe_retrieve(action, step)
         elif name == "Hop":
-            text = self._describe_hop(action)
+            text = self._describe_hop(action, step)
         elif name == "Filter":
-            text = self._describe_filter(action)
+            text = self._describe_filter(action, step)
         elif name == "OrderBy":
             text = self._describe_order(action)
         elif name == "TopK":
@@ -1125,9 +1179,15 @@ class PlanRollout:
             text = self._describe_set_op(name, action)
         elif name == "NodeFeature":
             text = self._describe_node_feature(action)
-        if not text:
-            text = "Execute the planned action to continue solving the question."
-        return self._wrap_thought(text)
+        fallback = f"continue executing {name or 'this step'}."
+        desc_body = text or fallback
+        if context_hint:
+            desc_body = f"{context_hint}{desc_body}"
+        history_prefix = self._build_history_prefix()
+        combined = f"{history_prefix}To solve the question, I will {desc_body}" if history_prefix else desc_body
+        summary = desc_body
+        self._history_summaries.append(summary)
+        return self._wrap_thought(combined)
 
     def _ensure_question_dir(self) -> Optional[Path]:
         if not self.text_output_dir:
@@ -1474,4 +1534,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

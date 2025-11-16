@@ -60,6 +60,11 @@ _ERROR_MESSAGES = {
     "duplicate_thought": "ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.",
 }
 
+_OBS_BLOCK_PATTERN = re.compile(
+    r"(\n?Observation:.*?)(?=\n(?:Thought:|Action:|Reflection|Do not repeat|System:|\Z))",
+    re.S,
+)
+
 
 
 # ---- Validation helper copy (English) ----
@@ -536,6 +541,22 @@ class GraphAgent:
 
         # -------- NEW ★ build a global whitelist of relations --------
         self.allowed_relations: Set[str] = set()
+        compress_window = int(getattr(args, "context_compress_window", 0) or 0)
+        env_ctx = os.getenv("CONTEXT_COMPRESS_WINDOW")
+        if env_ctx is not None:
+            try:
+                compress_window = int(env_ctx)
+            except ValueError:
+                pass
+        self.context_compress_window = max(0, compress_window)
+        compress_trigger = int(getattr(args, "context_compress_trigger", 0) or 0)
+        env_trigger = os.getenv("CONTEXT_COMPRESS_TRIGGER")
+        if env_trigger is not None:
+            try:
+                compress_trigger = int(env_trigger)
+            except ValueError:
+                pass
+        self.context_compress_trigger = max(0, compress_trigger)
         # (a) 正向约束表里的每条关系
         for rel_set in self.type_constraints.values():
             self.allowed_relations.update(rel_set)
@@ -3287,6 +3308,108 @@ class GraphAgent:
     def _wrap_observation(self, st: dict, raw_text: str) -> str:
         lines = raw_text.splitlines() if raw_text else []
         return self._compose_observation(st, fallback_lines=lines)
+
+    def _extract_prev_action_name(self, text: str, start: int) -> Optional[str]:
+        idx = text.rfind("Action:", 0, start)
+        if idx == -1:
+            return None
+        end = text.find("\n", idx)
+        if end == -1:
+            end = len(text)
+        line = text[idx:end]
+        m = re.search(r'"name"\s*:\s*"([^"]+)"', line)
+        return m.group(1) if m else None
+
+    def _compress_context_window(self, text: str, window: int) -> str:
+        if window <= 0 or not text:
+            return text
+        matches = list(_OBS_BLOCK_PATTERN.finditer(text))
+        if len(matches) <= window:
+            return text
+        keep_from = len(matches) - window
+        parts: List[str] = []
+        last_end = 0
+        for idx, match in enumerate(matches):
+            start, end = match.span()
+            parts.append(text[last_end:start])
+            block_text = match.group(1)
+            leading_newline = block_text.startswith("\n")
+            block = block_text[1:] if leading_newline else block_text
+            action_name = self._extract_prev_action_name(text, start)
+            if idx < keep_from and action_name != "RetrieveNode":
+                compressed = self._compress_observation_block(block)
+                replacement = ("\n" if leading_newline else "") + compressed
+                parts.append(replacement)
+            else:
+                parts.append(block_text)
+            last_end = end
+        parts.append(text[last_end:])
+        return "".join(parts)
+
+    def _compress_observation_block(self, block: str) -> str:
+        lines = block.splitlines()
+        if not lines:
+            return block
+        header = lines[0].strip()
+        remainder = lines[1:]
+        summary_lines: List[str] = []
+        info_lines: List[str] = []
+        # Keep up to 2 high-level info lines before candidates
+        for line in remainder:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("Candidates"):
+                break
+            if stripped.startswith("Observation"):
+                continue
+            if stripped.startswith("Set Registry") or stripped.startswith("Last action result"):
+                continue
+            info_lines.append(stripped)
+            if len(info_lines) >= 2:
+                break
+        if info_lines:
+            summary_lines.extend(info_lines)
+        pending: Optional[Dict[str, str]] = None
+        candidates_started = False
+        for line in remainder:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("Candidates"):
+                candidates_started = True
+                summary_lines.append("Candidates (compressed):")
+                continue
+            if not candidates_started:
+                continue
+            if stripped.startswith("[") and "]" in stripped:
+                node_id = stripped[1:stripped.index("]")]
+                node_type = ""
+                m = re.search(r"node_type=([^\s]+)", stripped)
+                if m:
+                    node_type = m.group(1)
+                pending = {"id": node_id.strip(), "node_type": node_type}
+                continue
+            if "features=[" in stripped and pending:
+                name = ""
+                m_name = re.search(r'name:"([^"]+)"', stripped)
+                if m_name:
+                    name = m_name.group(1)
+                node_type = pending.get("node_type") or ""
+                m_type2 = re.search(r'node_type:"([^"]+)"', stripped)
+                if m_type2:
+                    node_type = m_type2.group(1)
+                summary = f"[{pending['id']}]"
+                if node_type:
+                    summary += f" type={node_type}"
+                if name:
+                    summary += f' name="{name}"'
+                summary_lines.append(summary)
+                pending = None
+        if len(summary_lines) == 0:
+            return block
+        new_header = "Observation (compressed):"
+        return "\n".join([new_header] + summary_lines)
     def _log(self, phase: str, content: str):
         """Append a formatted line to debug log."""
         self.debug_log.append(f"{phase.capitalize()}: {content}")

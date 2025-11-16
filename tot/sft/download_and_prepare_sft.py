@@ -10,7 +10,7 @@ Example:
         --allow-pattern "CWQ/batches/*.jsonl" \
         --download-dir data/downloads/cwq_plan_batches \
         --merged-jsonl tot/sft/freebase_plan_sft_all.jsonl \
-        --chat-jsonl tot/sft/freebase_plan_sft_chat.jsonl
+        --chat-jsonl tot/sft/freebase_plan_sft_compress/chat.jsonl
 """
 
 from __future__ import annotations
@@ -154,13 +154,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--merged-jsonl",
         type=Path,
-        default=Path("tot/sft/freebase_plan_sft_merged.jsonl"),
+        default=Path("tot/sft/freebase_plan_sft_compress/raw.jsonl"),
         help="Path to write the merged raw JSONL.",
     )
     parser.add_argument(
         "--chat-jsonl",
         type=Path,
-        default=Path("tot/sft/freebase_plan_sft_chat.jsonl"),
+        default=Path("tot/sft/freebase_plan_sft_compress/chat.jsonl"),
         help="Path to write chat-format SFT data.",
     )
     parser.add_argument(
