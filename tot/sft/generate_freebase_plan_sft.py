@@ -19,8 +19,10 @@ Only questions whose planner produces a non-empty plan are kept.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
+import posixpath
 import re
 from pathlib import Path
 import os
@@ -28,6 +30,11 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+try:  # pragma: no cover - platform-specific
+    import fcntl
+except Exception:  # pragma: no cover
+    fcntl = None  # type: ignore
 
 from tot.agent.GraphAgent import GraphAgent
 from tot.env.graph_agent_env import GraphAgentEnv
@@ -157,6 +164,177 @@ def _merge_warning_logs(shard_paths: Sequence[Path], merged_path: Path) -> None:
                 for line in fin:
                     fout.write(line)
     tmp_path.replace(merged_path)
+
+
+_FILE_LOCK_WARNED = False
+
+
+@contextlib.contextmanager
+def _locked_file(path: Path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = path.open("a+", encoding="utf-8")
+    global _FILE_LOCK_WARNED
+    try:
+        if fcntl is not None:  # pragma: no cover - depends on platform
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        elif not _FILE_LOCK_WARNED:
+            logging.warning("File locking unavailable on this platform; HF upload coordination may race.")
+            _FILE_LOCK_WARNED = True
+        fh.seek(0)
+        yield fh
+    finally:
+        try:
+            if fcntl is not None:  # pragma: no cover
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _derive_upload_state_path(base_output: Path) -> Path:
+    base_output = Path(base_output)
+    suffix = ".hf_state.json"
+    if base_output.suffix:
+        return base_output.with_suffix(base_output.suffix + suffix)
+    return Path(str(base_output) + suffix)
+
+
+class HFUploadManager:
+    def __init__(
+        self,
+        *,
+        repo_id: Optional[str],
+        subdir: Optional[str],
+        batch_questions: int,
+        token: Optional[str],
+        progress_path: Optional[Path],
+        shard_label: str,
+        local_output_path: Path,
+        output_handle: Optional[Any],
+        warn_output_path: Optional[Path] = None,
+    ) -> None:
+        self.enabled = bool(repo_id)
+        if not self.enabled:
+            self.repo_id = None
+            return
+        if batch_questions <= 0:
+            raise ValueError("--hf-upload-batch-questions must be > 0 when --hf-upload-repo is set.")
+        if progress_path is None:
+            raise ValueError("progress_path is required for HF uploads.")
+        self.repo_id = repo_id
+        self.remote_prefix = (subdir or "").strip().strip("/")
+        self.batch_questions = int(batch_questions)
+        self.token = token or os.getenv("HF_TOKEN")
+        self.progress_path = Path(progress_path)
+        self.shard_label = shard_label or "worker"
+        self.local_output_path = Path(local_output_path)
+        self.output_handle = output_handle
+        self.warn_output_path = Path(warn_output_path) if warn_output_path else None
+        self.local_generation = 0
+        self._api = None
+
+    def _ensure_api(self):
+        if self._api is None:
+            try:
+                from huggingface_hub import HfApi  # type: ignore
+            except Exception as exc:  # pragma: no cover - requires hub
+                raise RuntimeError(
+                    "huggingface_hub is required for --hf-upload-repo. Install via `pip install huggingface_hub`."
+                ) from exc
+            self._api = HfApi()
+        return self._api
+
+    def _remote_path(self, local: Path) -> str:
+        name = Path(local).name
+        if self.remote_prefix:
+            return posixpath.join(self.remote_prefix, name)
+        return name
+
+    def _flush_output(self) -> None:
+        handle = self.output_handle
+        if handle is None:
+            return
+        if getattr(handle, "closed", False):
+            return
+        try:
+            handle.flush()
+            os.fsync(handle.fileno())
+        except Exception:
+            logging.debug("Failed to fsync HF upload file handle.", exc_info=True)
+
+    def _upload_file(self, path: Path, *, label: str, generation: int) -> None:
+        path = Path(path)
+        if not path.exists():
+            return
+        remote_path = self._remote_path(path)
+        try:
+            self._ensure_api().upload_file(
+                repo_id=self.repo_id,
+                repo_type="dataset",
+                path_or_fileobj=str(path),
+                path_in_repo=remote_path,
+                token=self.token,
+                commit_message=f"[{self.shard_label}] sync generation {generation} ({label})",
+            )
+            logging.info(
+                "Uploaded %s to HF repo %s:%s (generation=%d)",
+                path,
+                self.repo_id,
+                remote_path,
+                generation,
+            )
+        except Exception as exc:  # pragma: no cover - network
+            logging.error("HF upload failed for %s -> %s: %s", path, remote_path, exc)
+
+    def _update_progress(self, question_delta: int) -> int:
+        if question_delta <= 0:
+            return self.local_generation
+        with _locked_file(self.progress_path) as fh:
+            try:
+                raw = fh.read()
+                state = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                state = {}
+            completed = int(state.get("completed") or 0) + question_delta
+            prev_gen = int(state.get("generation") or 0)
+            new_gen = max(prev_gen, completed // self.batch_questions)
+            state = {
+                "completed": completed,
+                "generation": new_gen,
+                "batch_size": self.batch_questions,
+            }
+            fh.seek(0)
+            fh.truncate()
+            fh.write(json.dumps(state, ensure_ascii=False))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except Exception:
+                pass
+            return new_gen
+
+    def _sync_generation(self, generation: int) -> None:
+        if generation <= self.local_generation:
+            return
+        self.local_generation = generation
+        self._flush_output()
+        self._upload_file(self.local_output_path, label="records", generation=generation)
+
+    def notify_question_finished(self, question_count: int = 1) -> None:
+        if not self.enabled:
+            return
+        generation = self._update_progress(question_count)
+        self._sync_generation(generation)
+
+    def finalize(self, upload_warnings: bool = False) -> None:
+        if not self.enabled:
+            return
+        # Ensure final state is uploaded even if generation didn't advance.
+        self._flush_output()
+        generation = max(0, self.local_generation)
+        self._upload_file(self.local_output_path, label="records-final", generation=generation)
+        if upload_warnings and self.warn_output_path is not None:
+            self._upload_file(self.warn_output_path, label="warnings", generation=generation)
 
 
 def ensure_action_phase(env: GraphAgentEnv, thought_text: str) -> Tuple[str, Dict[str, Any], bool]:
@@ -717,7 +895,8 @@ class PlanRollout:
             pieces.append(summary)
         if not pieces:
             return ""
-        return f"Previous step yielded {' and '.join(pieces)}, so "
+        detail = "; ".join(pieces)
+        return f"build on that result ({detail}) to "
 
     def _describe_retrieve(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
@@ -743,13 +922,13 @@ class PlanRollout:
             if len(src_ids) > 2:
                 src_preview += " …"
         else:
-            src_preview = "当前候选"
+            src_preview = "the current candidates"
         hint = self._relation_hint(rel, reverse)
         target_text = ""
         if planner_step:
             produces = planner_step.get("produces")
             if produces:
-                target_text = f"收集 {produces} 所需的节点"
+                target_text = f"collect the nodes needed for {produces}"
         return f"follow {hint} from {src_preview} to {target_text or 'expand the candidate set'}."
 
     def _describe_filter(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
@@ -819,6 +998,12 @@ class PlanRollout:
             labels = "the target node"
         attr_text = attr or "the requested attribute"
         return f"Read {attr_text} from {labels} so the question can be answered with factual details."
+
+    def _lowercase_leading_word(self, text: str) -> str:
+        for idx, ch in enumerate(text):
+            if ch.isalpha():
+                return text[:idx] + ch.lower() + text[idx + 1 :]
+        return text
 
     def _wrap_thought(self, text: str) -> str:
         clean = (text or "").strip()
@@ -1158,8 +1343,20 @@ class PlanRollout:
     def _build_history_prefix(self) -> str:
         if not self._history_summaries:
             return ""
-        joined = "; ".join(self._history_summaries)
-        return f"I have done: {joined}. "
+        total = len(self._history_summaries)
+        sentences: List[str] = []
+        for idx, summary in enumerate(self._history_summaries):
+            clean = summary.strip().rstrip(". ")
+            if idx == 0:
+                prefix = "I began by "
+            elif idx == 1:
+                prefix = "Next, "
+            elif idx == total - 1 and total > 2:
+                prefix = "Most recently, "
+            else:
+                prefix = "Then, "
+            sentences.append(f"{prefix}{clean}.")
+        return " ".join(sentences) + " "
 
     def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any]) -> str:
         name = action.get("name")
@@ -1184,8 +1381,12 @@ class PlanRollout:
         if context_hint:
             desc_body = f"{context_hint}{desc_body}"
         history_prefix = self._build_history_prefix()
-        combined = f"{history_prefix}To solve the question, I will {desc_body}" if history_prefix else desc_body
-        summary = desc_body
+        if history_prefix:
+            desc_body = self._lowercase_leading_word(desc_body)
+            combined = f"{history_prefix}To solve the question, I will {desc_body}"
+        else:
+            combined = desc_body
+        summary = text or fallback
         self._history_summaries.append(summary)
         return self._wrap_thought(combined)
 
@@ -1299,9 +1500,41 @@ def main() -> None:
         default=None,
         help="Total shard count when using --parallel-index for manual parallelism.",
     )
+    parser.add_argument(
+        "--hf-upload-repo",
+        default=None,
+        help="HuggingFace dataset repo to upload partial outputs for durability (e.g. user/repo).",
+    )
+    parser.add_argument(
+        "--hf-upload-subdir",
+        default=None,
+        help="Optional subdirectory inside the HF repo (e.g. CWQ_CP).",
+    )
+    parser.add_argument(
+        "--hf-upload-token",
+        default=os.getenv("HF_TOKEN"),
+        help="Token for HuggingFace Hub uploads (defaults to HF_TOKEN env).",
+    )
+    parser.add_argument(
+        "--hf-upload-batch-questions",
+        type=int,
+        default=0,
+        help="Upload to HF after this many successfully generated questions across all workers.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    base_out_path = args.output
+    hf_progress_path: Optional[Path] = None
+    if args.hf_upload_repo:
+        if args.hf_upload_batch_questions <= 0:
+            raise ValueError("--hf-upload-batch-questions must be > 0 when using --hf-upload-repo.")
+        hf_progress_path = _derive_upload_state_path(base_out_path)
+        if args.parallel_index is None:
+            hf_progress_path.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                hf_progress_path.unlink()
 
     out_path = args.output
     warn_output_path = args.warn_qids_output
@@ -1437,6 +1670,23 @@ def main() -> None:
     except Exception as exc:
         raise exc
 
+    shard_label = os.getenv("TOT_PARALLEL_SHARD")
+    if not shard_label:
+        shard_label = f"shard-{args.parallel_index}" if args.parallel_index is not None else "worker"
+    upload_manager: Optional[HFUploadManager] = None
+    if args.hf_upload_repo:
+        upload_manager = HFUploadManager(
+            repo_id=args.hf_upload_repo,
+            subdir=args.hf_upload_subdir,
+            batch_questions=args.hf_upload_batch_questions,
+            token=args.hf_upload_token,
+            progress_path=hf_progress_path,
+            shard_label=shard_label,
+            local_output_path=out_path,
+            output_handle=fout,
+            warn_output_path=warn_output_path,
+        )
+
     with fout:
         for sample in dataset_items:
             if args.limit and processed >= args.limit:
@@ -1501,6 +1751,9 @@ def main() -> None:
             for rec in rollout.records:
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
             written += len(rollout.records)
+            fout.flush()
+            if upload_manager:
+                upload_manager.notify_question_finished()
 
             if processed % max(1, args.log_every) == 0:
                 logging.info(
@@ -1518,6 +1771,9 @@ def main() -> None:
     with warn_output_path.open("w", encoding="utf-8") as wout:
         for entry in warning_entries:
             wout.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    if upload_manager:
+        upload_manager.finalize(upload_warnings=True)
 
     logging.info(
         "Done processed=%d written=%d skipped=%d skip_list=%d skip_not_in_only=%d warn_filtered=%d output=%s warn_log=%s",
