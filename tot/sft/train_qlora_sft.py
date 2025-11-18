@@ -177,8 +177,10 @@ def build_preprocess_fn(tokenizer: AutoTokenizer, max_seq_len: int, recheck_anti
         prompt_ids = apply_chat_template_to_prompt(tokenizer, conv)
         answer_ids = encode_answer(tokenizer, assistant)
 
+        total_len = len(prompt_ids) + len(answer_ids)
+        if total_len > max_seq_len:
+            return {"input_ids": [], "labels": [], "ignore": True}
         prompt_ids, answer_ids = truncate_pair(prompt_ids, answer_ids, max_seq_len)
-
         input_ids = prompt_ids + answer_ids
         labels = [-100] * len(prompt_ids) + answer_ids  # 仅答案部分计算loss
 

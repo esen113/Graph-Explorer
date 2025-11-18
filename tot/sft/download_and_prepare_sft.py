@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import shutil
 from pathlib import Path
 from typing import Iterable, List
 
@@ -69,13 +70,17 @@ def merge_and_convert(
     merged_path: Path,
     chat_path: Path | None,
     system_text: str,
+    write_merged: bool = True,
 ) -> None:
     """
     Stream all JSONL lines from `files` into `merged_path`, while converting each
     record into the chat format and writing it to `chat_path` when provided.
     """
-    merged_path = merged_path.resolve()
-    merged_path.parent.mkdir(parents=True, exist_ok=True)
+    merged_fp = None
+    if write_merged:
+        merged_path = merged_path.resolve()
+        merged_path.parent.mkdir(parents=True, exist_ok=True)
+        merged_fp = merged_path.open("w", encoding="utf-8")
     if chat_path is not None:
         chat_path = chat_path.resolve()
         chat_path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,45 +89,46 @@ def merge_and_convert(
     converted = 0
     skipped = 0
 
-    with merged_path.open("w", encoding="utf-8") as merged_fp:
-        chat_fp = chat_path.open("w", encoding="utf-8") if chat_path else None
-        try:
-            for jsonl_file in files:
-                logging.info("Processing %s", jsonl_file)
-                with jsonl_file.open("r", encoding="utf-8") as fp:
-                    for line in fp:
-                        if not line.strip():
-                            continue
+    chat_fp = chat_path.open("w", encoding="utf-8") if chat_path else None
+    try:
+        for jsonl_file in files:
+            logging.info("Processing %s", jsonl_file)
+            with jsonl_file.open("r", encoding="utf-8") as fp:
+                for line in fp:
+                    if not line.strip():
+                        continue
+                    if merged_fp:
                         merged_fp.write(line)
-                        total_lines += 1
-                        if not chat_fp:
-                            continue
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError:
-                            skipped += 1
-                            continue
-                        user_text = record.get("state")
-                        assistant_text = record.get("action")
-                        if not user_text or not assistant_text:
-                            skipped += 1
-                            continue
-                        convo = {
-                            "conversations": [
-                                {"from": "system", "value": system_text},
-                                {"from": "user", "value": str(user_text)},
-                                {"from": "assistant", "value": str(assistant_text)},
-                            ]
-                        }
-                        chat_fp.write(json.dumps(convo, ensure_ascii=False) + "\n")
-                        converted += 1
-        finally:
-            if chat_fp:
-                chat_fp.close()
+                    total_lines += 1
+                    if not chat_fp:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        skipped += 1
+                        continue
+                    user_text = record.get("state")
+                    assistant_text = record.get("action")
+                    if not user_text or not assistant_text:
+                        skipped += 1
+                        continue
+                    convo = {
+                        "conversations": [
+                            {"from": "system", "value": system_text},
+                            {"from": "user", "value": str(user_text)},
+                            {"from": "assistant", "value": str(assistant_text)},
+                        ]
+                    }
+                    chat_fp.write(json.dumps(convo, ensure_ascii=False) + "\n")
+                    converted += 1
+    finally:
+        if merged_fp:
+            merged_fp.close()
+        if chat_fp:
+            chat_fp.close()
 
-    logging.info(
-        "Merged %d lines -> %s", total_lines, merged_path
-    )
+    if merged_fp:
+        logging.info("Merged %d lines -> %s", total_lines, merged_path)
     if chat_path:
         logging.info(
             "Converted %d lines (skipped %d) -> %s", converted, skipped, chat_path
@@ -142,7 +148,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--allow-pattern",
-        default="CWQ/batches/*.jsonl",
+        default="CWQ_test/cwq_train_plan.shard00.jsonl",
         help="Glob passed to snapshot_download.allow_patterns.",
     )
     parser.add_argument(
@@ -169,6 +175,20 @@ def parse_args() -> argparse.Namespace:
         help="System prompt to place in each conversation.",
     )
     parser.add_argument(
+        "--skip-merge",
+        dest="skip_merge",
+        action="store_true",
+        help="Assume downloaded file(s) are already merged; copy the single file to --merged-jsonl "
+        "and only run chat conversion. Use --force-merge to rebuild merged output.",
+    )
+    parser.add_argument(
+        "--force-merge",
+        dest="skip_merge",
+        action="store_false",
+        help="Force rewriting the merged JSONL even if files already merged.",
+    )
+    parser.set_defaults(skip_merge=True)
+    parser.add_argument(
         "--log-level",
         default="INFO",
         help="Python logging level (e.g. INFO, DEBUG).",
@@ -194,12 +214,31 @@ def main() -> None:
         raise FileNotFoundError(
             f"No JSONL files found under {download_dir}. Check --allow-pattern."
         )
-    merge_and_convert(
-        files,
-        merged_path=args.merged_jsonl,
-        chat_path=args.chat_jsonl,
-        system_text=args.system_text,
-    )
+    if args.skip_merge:
+        if len(files) != 1:
+            raise ValueError(
+                f"--skip-merge expected a single file, found {len(files)} under {download_dir}"
+            )
+        src = files[0]
+        merged_path = args.merged_jsonl.resolve()
+        merged_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, merged_path)
+        logging.info("Copied merged dataset %s -> %s", src, merged_path)
+        if args.chat_jsonl:
+            merge_and_convert(
+                [src],
+                merged_path=args.merged_jsonl,
+                chat_path=args.chat_jsonl,
+                system_text=args.system_text,
+                write_merged=False,
+            )
+    else:
+        merge_and_convert(
+            files,
+            merged_path=args.merged_jsonl,
+            chat_path=args.chat_jsonl,
+            system_text=args.system_text,
+        )
     logging.info("All done.")
 
 
