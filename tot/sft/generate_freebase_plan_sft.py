@@ -541,6 +541,7 @@ class PlanRollout:
         self.qid = qid
         self.sets: Dict[str, List[str]] = {}
         self.uid_to_set: Dict[str, str] = {}
+        self.plan_goals: Dict[str, str] = {}
         self.records: List[Dict[str, Any]] = []
         self.warning_events: List[Dict[str, Any]] = []
         self.text_output_dir = text_output_dir
@@ -574,7 +575,9 @@ class PlanRollout:
             except Exception:
                 logging.debug("failed to write plan metadata for %s", self.qid)
 
+        self._sync_sets_from_agent()
         self.uid_to_set.clear()
+        self.plan_goals.clear()
         for step in plan_steps or []:
             uid = step.get("uid")
             produces = step.get("produces")
@@ -585,6 +588,9 @@ class PlanRollout:
             if not uid_str:
                 continue
             self.uid_to_set[uid_str] = prod_str
+            goal = self._infer_plan_goal(step)
+            if goal:
+                self.plan_goals[prod_str] = goal
             if uid_str.startswith(("s", "S")) and uid_str[1:].isdigit():
                 canonical = "S" + uid_str[1:]
                 self.uid_to_set.setdefault(canonical, prod_str)
@@ -878,6 +884,91 @@ class PlanRollout:
         direction = "reverse " if reverse else ""
         return f"{direction}{rel}"
 
+    def _sets_meta_summary(self, set_name: Optional[str]) -> Optional[str]:
+        if not set_name or not self.sets_meta_state:
+            return None
+        sets_meta = self.sets_meta_state.get("sets_meta") or {}
+        meta = sets_meta.get(set_name)
+        if not isinstance(meta, dict):
+            return None
+        summary = meta.get("summary") or (meta.get("actual") or {}).get("summary")
+        if summary:
+            return summary
+        size = meta.get("size")
+        if isinstance(size, int):
+            return f"{size} candidate{'s' if size != 1 else ''}"
+        return None
+
+    def _relation_keyword(self, rel: Optional[str]) -> str:
+        if not rel:
+            return ""
+        parts = rel.split(".")
+        keyword = parts[-1] if parts else rel
+        keyword = keyword.replace("_", " ").strip()
+        return keyword
+
+    def _relation_goal_from_name(self, rel: Optional[str]) -> Optional[str]:
+        keyword = self._relation_keyword(rel)
+        if not keyword:
+            return None
+        return f"{keyword} candidates"
+
+    def _target_label_for_produces(self, produces: Optional[str], rel: Optional[str]) -> str:
+        summary = self._sets_meta_summary(produces)
+        if summary:
+            return summary
+        if produces:
+            goal = self.plan_goals.get(str(produces))
+            if goal:
+                return goal
+        rel_goal = self._relation_goal_from_name(rel)
+        if rel_goal:
+            return rel_goal
+        return "the next nodes needed"
+
+    def _infer_plan_goal(self, step: Dict[str, Any]) -> str:
+        produces = step.get("produces")
+        summary = self._sets_meta_summary(produces)
+        if summary:
+            return summary
+        kind = step.get("kind")
+        if kind == "hop":
+            rel = (step.get("hop") or {}).get("rel")
+            rel_goal = self._relation_goal_from_name(rel)
+            if rel_goal:
+                return rel_goal
+        if kind == "node_feature":
+            nf_cfg = step.get("node_feature") or {}
+            attr = nf_cfg.get("attr")
+            if attr:
+                attr_text = attr.replace("_", " ")
+                return f"{attr_text} values"
+        if kind == "retrieve":
+            anchor_id = (step.get("retrieve") or {}).get("anchor_id")
+            label = self._value_label(anchor_id) if anchor_id else None
+            if label:
+                return f"{label} as the anchor entity"
+        return "the next nodes needed"
+
+    def _question_mentions(self, text: Optional[str]) -> bool:
+        if not text:
+            return False
+        clean = re.sub(r"[^a-z0-9]+", " ", text.lower())
+        if not clean:
+            return False
+        question = re.sub(r"[^a-z0-9]+", " ", (self._question_hint or "").lower())
+        compressed_question = question.replace(" ", "")
+        compressed_clean = clean.replace(" ", "")
+        return clean in question or compressed_clean in compressed_question
+
+    def _ensure_sentence(self, text: str) -> str:
+        clean = (text or "").strip()
+        if not clean:
+            return ""
+        if clean[-1] not in ".!?":
+            clean += "."
+        return clean
+
     def _describe_step_context(self) -> str:
         if self.sets_meta_state is None:
             return ""
@@ -885,18 +976,17 @@ class PlanRollout:
         sets_meta = self.sets_meta_state.get("sets_meta") or {}
         if not last_id or last_id not in sets_meta:
             return ""
-        meta = sets_meta.get(last_id) or {}
-        size = meta.get("size")
-        summary = meta.get("summary") or (meta.get("actual") or {}).get("summary")
-        pieces: List[str] = []
-        if size is not None:
-            pieces.append(f"{size} candidate{'s' if size != 1 else ''}")
+        nodes = self.sets.get(last_id, [])
+        if nodes:
+            labels = [self._node_label(n) for n in nodes[:3]]
+            label_text = ", ".join(labels)
+            if len(nodes) > 3:
+                label_text += f" …(+{len(nodes) - 3})"
+            return f"I'm currently holding {label_text} from the previous step."
+        summary = self._sets_meta_summary(last_id)
         if summary:
-            pieces.append(summary)
-        if not pieces:
-            return ""
-        detail = "; ".join(pieces)
-        return f"build on that result ({detail}) to "
+            return f"So far I've gathered {summary}."
+        return ""
 
     def _describe_retrieve(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
@@ -909,8 +999,8 @@ class PlanRollout:
                 label = self._value_label(anchor_id)
                 target = label or anchor_id
         if target:
-            return f'pin down key entity "{target}" to anchor the reasoning.'
-        return "locate the most relevant entity mentioned in the question."
+            return f'Pin down key entity "{target}" to anchor the reasoning.'
+        return "Locate the most relevant entity mentioned in the question."
 
     def _describe_hop(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
@@ -924,12 +1014,13 @@ class PlanRollout:
         else:
             src_preview = "the current candidates"
         hint = self._relation_hint(rel, reverse)
-        target_text = ""
-        if planner_step:
-            produces = planner_step.get("produces")
-            if produces:
-                target_text = f"collect the nodes needed for {produces}"
-        return f"follow {hint} from {src_preview} to {target_text or 'expand the candidate set'}."
+        produces = planner_step.get("produces") if planner_step else None
+        target_text = self._target_label_for_produces(produces, rel)
+        reason = ""
+        rel_keyword = self._relation_keyword(rel)
+        if rel_keyword and self._question_mentions(rel_keyword):
+            reason = f" because the question mentions {rel_keyword}"
+        return f"Follow {hint} from {src_preview} to reach {target_text}{reason}."
 
     def _describe_filter(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
@@ -951,7 +1042,8 @@ class PlanRollout:
         if planner_step:
             produces = planner_step.get("produces")
             if produces:
-                goal = f" to refine {produces}"
+                target = self._target_label_for_produces(produces, None)
+                goal = f" to refine {target}"
         return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}{goal}."
 
     def _describe_order(self, action: Dict[str, Any]) -> str:
@@ -997,7 +1089,11 @@ class PlanRollout:
         else:
             labels = "the target node"
         attr_text = attr or "the requested attribute"
-        return f"Read {attr_text} from {labels} so the question can be answered with factual details."
+        attr_hint = attr.replace("_", " ") if attr else ""
+        reason = ""
+        if attr_hint and self._question_mentions(attr_hint):
+            reason = f" because the question asks about {attr_hint}"
+        return f"Read {attr_text} from {labels} to surface concrete facts{reason}."
 
     def _lowercase_leading_word(self, text: str) -> str:
         for idx, ch in enumerate(text):
@@ -1343,20 +1439,21 @@ class PlanRollout:
     def _build_history_prefix(self) -> str:
         if not self._history_summaries:
             return ""
-        total = len(self._history_summaries)
+        tail = self._history_summaries[-3:]
+        templates = [
+            "So far, {}",
+            "Previously, {}",
+            "Up to this point, {}",
+            "With that done, {}",
+        ]
+        start_idx = len(self._history_summaries) - len(tail)
         sentences: List[str] = []
-        for idx, summary in enumerate(self._history_summaries):
+        for offset, summary in enumerate(tail):
             clean = summary.strip().rstrip(". ")
-            if idx == 0:
-                prefix = "I began by "
-            elif idx == 1:
-                prefix = "Next, "
-            elif idx == total - 1 and total > 2:
-                prefix = "Most recently, "
-            else:
-                prefix = "Then, "
-            sentences.append(f"{prefix}{clean}.")
-        return " ".join(sentences) + " "
+            idx = (start_idx + offset) % len(templates)
+            base = templates[idx].format(self._lowercase_leading_word(clean))
+            sentences.append(self._ensure_sentence(base))
+        return " ".join(sentences)
 
     def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any]) -> str:
         name = action.get("name")
@@ -1376,17 +1473,15 @@ class PlanRollout:
             text = self._describe_set_op(name, action)
         elif name == "NodeFeature":
             text = self._describe_node_feature(action)
-        fallback = f"continue executing {name or 'this step'}."
-        desc_body = text or fallback
-        if context_hint:
-            desc_body = f"{context_hint}{desc_body}"
-        history_prefix = self._build_history_prefix()
-        if history_prefix:
-            desc_body = self._lowercase_leading_word(desc_body)
-            combined = f"{history_prefix}To solve the question, I will {desc_body}"
-        else:
-            combined = desc_body
-        summary = text or fallback
+        fallback = f"Continue executing {name or 'this step'}."
+        desc_sentence = text or fallback
+        recap_sentence = context_hint or self._build_history_prefix()
+        sentences: List[str] = []
+        if recap_sentence:
+            sentences.append(self._ensure_sentence(recap_sentence))
+        sentences.append(self._ensure_sentence(desc_sentence))
+        combined = " ".join(sentences).strip()
+        summary = self._ensure_sentence(text or fallback)
         self._history_summaries.append(summary)
         return self._wrap_thought(combined)
 
