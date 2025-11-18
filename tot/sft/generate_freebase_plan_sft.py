@@ -28,6 +28,7 @@ from pathlib import Path
 import os
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -199,6 +200,65 @@ def _derive_upload_state_path(base_output: Path) -> Path:
     return Path(str(base_output) + suffix)
 
 
+def _read_progress_state(progress_path: Optional[Path]) -> Dict[str, int]:
+    if not progress_path:
+        return {"completed": 0, "generation": 0, "batch_size": 0}
+    path = Path(progress_path)
+    if not path.exists():
+        return {"completed": 0, "generation": 0, "batch_size": 0}
+    try:
+        text = path.read_text(encoding="utf-8")
+        raw = json.loads(text) if text.strip() else {}
+        return {
+            "completed": int(raw.get("completed") or 0),
+            "generation": int(raw.get("generation") or 0),
+            "batch_size": int(raw.get("batch_size") or 0),
+        }
+    except Exception:
+        return {"completed": 0, "generation": 0, "batch_size": 0}
+
+
+def _update_progress_file(
+    progress_path: Path,
+    batch_size: int,
+    question_delta: int,
+) -> Tuple[int, int]:
+    if question_delta <= 0:
+        state = _read_progress_state(progress_path)
+        return state.get("completed", 0), state.get("generation", 0)
+    with _locked_file(progress_path) as fh:
+        try:
+            raw = fh.read()
+            state = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            state = {}
+        completed = int(state.get("completed") or 0) + question_delta
+        prev_gen = int(state.get("generation") or 0)
+        batch = int(state.get("batch_size") or 0) or int(batch_size)
+        if batch <= 0:
+            batch = 1
+        new_gen = max(prev_gen, completed // batch)
+        new_state = {
+            "completed": completed,
+            "generation": new_gen,
+            "batch_size": batch,
+        }
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps(new_state, ensure_ascii=False))
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except Exception:
+            pass
+        return completed, new_gen
+
+
+def _progress_generation(progress_path: Optional[Path]) -> int:
+    state = _read_progress_state(progress_path)
+    return int(state.get("generation") or 0)
+
+
 class HFUploadManager:
     def __init__(
         self,
@@ -287,31 +347,10 @@ class HFUploadManager:
             logging.error("HF upload failed for %s -> %s: %s", path, remote_path, exc)
 
     def _update_progress(self, question_delta: int) -> int:
-        if question_delta <= 0:
+        if not self.progress_path:
             return self.local_generation
-        with _locked_file(self.progress_path) as fh:
-            try:
-                raw = fh.read()
-                state = json.loads(raw) if raw.strip() else {}
-            except Exception:
-                state = {}
-            completed = int(state.get("completed") or 0) + question_delta
-            prev_gen = int(state.get("generation") or 0)
-            new_gen = max(prev_gen, completed // self.batch_questions)
-            state = {
-                "completed": completed,
-                "generation": new_gen,
-                "batch_size": self.batch_questions,
-            }
-            fh.seek(0)
-            fh.truncate()
-            fh.write(json.dumps(state, ensure_ascii=False))
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except Exception:
-                pass
-            return new_gen
+        _, generation = _update_progress_file(self.progress_path, self.batch_questions, question_delta)
+        return generation
 
     def _sync_generation(self, generation: int) -> None:
         if generation <= self.local_generation:
@@ -324,6 +363,11 @@ class HFUploadManager:
         if not self.enabled:
             return
         generation = self._update_progress(question_count)
+        self._sync_generation(generation)
+
+    def sync_generation(self, generation: int) -> None:
+        if not self.enabled:
+            return
         self._sync_generation(generation)
 
     def finalize(self, upload_warnings: bool = False) -> None:
@@ -1643,9 +1687,23 @@ def main() -> None:
     if args.parallel_index is None and args.parallel_workers > 1:
         total = args.parallel_workers
         filtered_args = _strip_parallel_tokens(sys.argv[1:])
-        processes = []
-        shard_outputs = []
-        shard_warnings = []
+        processes: List[Tuple[subprocess.Popen, int]] = []
+        shard_outputs: List[Path] = []
+        shard_warnings: List[Path] = []
+        coordinator: Optional[HFUploadManager] = None
+        last_uploaded_generation = -1
+        if args.hf_upload_repo and hf_progress_path is not None:
+            coordinator = HFUploadManager(
+                repo_id=args.hf_upload_repo,
+                subdir=args.hf_upload_subdir,
+                batch_questions=args.hf_upload_batch_questions,
+                token=args.hf_upload_token,
+                progress_path=hf_progress_path,
+                shard_label="coordinator",
+                local_output_path=out_path,
+                output_handle=None,
+                warn_output_path=warn_output_path,
+            )
         logging.info(
             "Spawning %d workers for parallel execution (base output=%s)",
             total,
@@ -1662,6 +1720,8 @@ def main() -> None:
             )
             env = os.environ.copy()
             env["TOT_PARALLEL_SHARD"] = str(shard_id)
+            if args.hf_upload_repo:
+                env["TOT_COORDINATED_HF_UPLOAD"] = "1"
             proc = subprocess.Popen(shard_cmd, env=env)
             processes.append((proc, shard_id))
             shard_output, shard_warn, _ = _derive_shard_artifacts(
@@ -1670,17 +1730,34 @@ def main() -> None:
             shard_outputs.append(shard_output)
             shard_warnings.append(shard_warn)
         exit_code = 0
+        active = {proc: shard_id for proc, shard_id in processes}
         try:
-            for proc, shard_id in processes:
-                ret = proc.wait()
-                if ret != 0:
-                    logging.error("Shard %d exited with status %d", shard_id, ret)
-                    exit_code = ret
+            while active:
+                time.sleep(2.0)
+                for proc in list(active.keys()):
+                    ret = proc.poll()
+                    if ret is None:
+                        continue
+                    shard_id = active.pop(proc)
+                    if ret != 0:
+                        logging.error("Shard %d exited with status %d", shard_id, ret)
+                        exit_code = ret
+                if coordinator:
+                    generation = _progress_generation(hf_progress_path)
+                    if generation > last_uploaded_generation:
+                        logging.info(
+                            "HF coordinator detected generation %d; merging shard outputs",
+                            generation,
+                        )
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        _merge_jsonl_files(shard_outputs, out_path)
+                        coordinator.sync_generation(generation)
+                        last_uploaded_generation = generation
         except KeyboardInterrupt:
             logging.warning("KeyboardInterrupt received. Terminating workers...")
-            for proc, _ in processes:
+            for proc in list(active.keys()):
                 proc.terminate()
-            for proc, shard_id in processes:
+            for proc in list(active.keys()):
                 proc.wait()
             raise
         if exit_code != 0:
@@ -1690,6 +1767,10 @@ def main() -> None:
         _merge_jsonl_files(shard_outputs, out_path)
         warn_output_path.parent.mkdir(parents=True, exist_ok=True)
         _merge_warning_logs(shard_warnings, warn_output_path)
+        if coordinator:
+            final_generation = max(last_uploaded_generation, _progress_generation(hf_progress_path))
+            coordinator.sync_generation(final_generation)
+            coordinator.finalize(upload_warnings=True)
         return
 
     data_dir = args.data_dir or (Path("tot") / "data" / args.dataset_name)
@@ -1768,19 +1849,24 @@ def main() -> None:
     shard_label = os.getenv("TOT_PARALLEL_SHARD")
     if not shard_label:
         shard_label = f"shard-{args.parallel_index}" if args.parallel_index is not None else "worker"
+    coordinated_upload_mode = os.getenv("TOT_COORDINATED_HF_UPLOAD") == "1"
+    progress_tracker_only = False
     upload_manager: Optional[HFUploadManager] = None
     if args.hf_upload_repo:
-        upload_manager = HFUploadManager(
-            repo_id=args.hf_upload_repo,
-            subdir=args.hf_upload_subdir,
-            batch_questions=args.hf_upload_batch_questions,
-            token=args.hf_upload_token,
-            progress_path=hf_progress_path,
-            shard_label=shard_label,
-            local_output_path=out_path,
-            output_handle=fout,
-            warn_output_path=warn_output_path,
-        )
+        if coordinated_upload_mode and args.parallel_index is not None:
+            progress_tracker_only = True
+        else:
+            upload_manager = HFUploadManager(
+                repo_id=args.hf_upload_repo,
+                subdir=args.hf_upload_subdir,
+                batch_questions=args.hf_upload_batch_questions,
+                token=args.hf_upload_token,
+                progress_path=hf_progress_path,
+                shard_label=shard_label,
+                local_output_path=out_path,
+                output_handle=fout,
+                warn_output_path=warn_output_path,
+            )
 
     with fout:
         for sample in dataset_items:
@@ -1849,6 +1935,8 @@ def main() -> None:
             fout.flush()
             if upload_manager:
                 upload_manager.notify_question_finished()
+            elif progress_tracker_only and hf_progress_path is not None:
+                _update_progress_file(hf_progress_path, args.hf_upload_batch_questions, 1)
 
             if processed % max(1, args.log_every) == 0:
                 logging.info(
