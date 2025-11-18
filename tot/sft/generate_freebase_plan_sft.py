@@ -26,6 +26,7 @@ import posixpath
 import re
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -202,20 +203,28 @@ def _derive_upload_state_path(base_output: Path) -> Path:
 
 def _read_progress_state(progress_path: Optional[Path]) -> Dict[str, int]:
     if not progress_path:
-        return {"completed": 0, "generation": 0, "batch_size": 0}
+        return {"completed": 0, "generation": 0, "batch_size": 0, "offsets": {}}
     path = Path(progress_path)
     if not path.exists():
-        return {"completed": 0, "generation": 0, "batch_size": 0}
+        return {"completed": 0, "generation": 0, "batch_size": 0, "offsets": {}}
     try:
         text = path.read_text(encoding="utf-8")
         raw = json.loads(text) if text.strip() else {}
+        offsets_raw = raw.get("offsets") or {}
+        offsets: Dict[str, int] = {}
+        for key, value in offsets_raw.items():
+            try:
+                offsets[str(key)] = int(value)
+            except Exception:
+                continue
         return {
             "completed": int(raw.get("completed") or 0),
             "generation": int(raw.get("generation") or 0),
             "batch_size": int(raw.get("batch_size") or 0),
+            "offsets": offsets,
         }
     except Exception:
-        return {"completed": 0, "generation": 0, "batch_size": 0}
+        return {"completed": 0, "generation": 0, "batch_size": 0, "offsets": {}}
 
 
 def _update_progress_file(
@@ -238,10 +247,12 @@ def _update_progress_file(
         if batch <= 0:
             batch = 1
         new_gen = max(prev_gen, completed // batch)
+        offsets = state.get("offsets") if isinstance(state.get("offsets"), dict) else {}
         new_state = {
             "completed": completed,
             "generation": new_gen,
             "batch_size": batch,
+            "offsets": offsets,
         }
         fh.seek(0)
         fh.truncate()
@@ -257,6 +268,70 @@ def _update_progress_file(
 def _progress_generation(progress_path: Optional[Path]) -> int:
     state = _read_progress_state(progress_path)
     return int(state.get("generation") or 0)
+
+
+def _progress_offsets(progress_path: Optional[Path]) -> Dict[str, int]:
+    state = _read_progress_state(progress_path)
+    offsets = state.get("offsets")
+    if isinstance(offsets, dict):
+        return {str(k): int(v) for k, v in offsets.items()}
+    return {}
+
+
+def _update_progress_offsets(progress_path: Path, offsets: Dict[str, int]) -> None:
+    with _locked_file(progress_path) as fh:
+        try:
+            raw = fh.read()
+            state = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            state = {}
+        state["offsets"] = offsets
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps(state, ensure_ascii=False))
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except Exception:
+            pass
+
+
+def _derive_generation_chunk_path(base_output: Path, generation: int) -> Path:
+    base_output = Path(base_output)
+    suffix = base_output.suffix or ".jsonl"
+    root = base_output.with_suffix("").name
+    parent = base_output.parent
+    return parent / f"{root}.gen{generation:04d}{suffix}"
+
+
+def _collect_incremental_chunk(
+    shard_paths: Sequence[Path],
+    prior_offsets: Dict[str, int],
+    chunk_path: Path,
+) -> Tuple[bool, Dict[str, int]]:
+    chunk_path = Path(chunk_path)
+    chunk_path.parent.mkdir(parents=True, exist_ok=True)
+    any_written = False
+    new_offsets: Dict[str, int] = {}
+    with chunk_path.open("wb") as fout:
+        for shard in shard_paths:
+            shard = Path(shard)
+            key = str(shard)
+            start = int(prior_offsets.get(key, 0))
+            if not shard.exists():
+                new_offsets[key] = start
+                continue
+            size = shard.stat().st_size
+            new_offsets[key] = size
+            if size <= start:
+                continue
+            with shard.open("rb") as fin:
+                fin.seek(start)
+                shutil.copyfileobj(fin, fout)
+                any_written = True
+    if not any_written:
+        chunk_path.unlink(missing_ok=True)
+    return any_written, new_offsets
 
 
 class HFUploadManager:
@@ -365,10 +440,10 @@ class HFUploadManager:
         generation = self._update_progress(question_count)
         self._sync_generation(generation)
 
-    def sync_generation(self, generation: int) -> None:
+    def upload_chunk(self, path: Path, *, generation: int, label: str = "records-incremental") -> None:
         if not self.enabled:
             return
-        self._sync_generation(generation)
+        self._upload_file(path, label=label, generation=generation)
 
     def finalize(self, upload_warnings: bool = False) -> None:
         if not self.enabled:
@@ -1745,13 +1820,25 @@ def main() -> None:
                 if coordinator:
                     generation = _progress_generation(hf_progress_path)
                     if generation > last_uploaded_generation:
-                        logging.info(
-                            "HF coordinator detected generation %d; merging shard outputs",
-                            generation,
+                        logging.info("HF coordinator preparing incremental chunk for generation %d", generation)
+                        offsets = _progress_offsets(hf_progress_path)
+                        chunk_path = _derive_generation_chunk_path(out_path, generation)
+                        chunk_written, new_offsets = _collect_incremental_chunk(
+                            shard_outputs, offsets, chunk_path
                         )
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-                        _merge_jsonl_files(shard_outputs, out_path)
-                        coordinator.sync_generation(generation)
+                        if chunk_written:
+                            coordinator.upload_chunk(chunk_path, generation=generation)
+                            _update_progress_offsets(hf_progress_path, new_offsets)
+                            logging.info(
+                                "HF coordinator uploaded incremental file %s for generation %d",
+                                chunk_path,
+                                generation,
+                            )
+                        else:
+                            logging.info(
+                                "HF coordinator found no new data for generation %d; skipping upload",
+                                generation,
+                            )
                         last_uploaded_generation = generation
         except KeyboardInterrupt:
             logging.warning("KeyboardInterrupt received. Terminating workers...")
@@ -1769,7 +1856,13 @@ def main() -> None:
         _merge_warning_logs(shard_warnings, warn_output_path)
         if coordinator:
             final_generation = max(last_uploaded_generation, _progress_generation(hf_progress_path))
-            coordinator.sync_generation(final_generation)
+            if final_generation > last_uploaded_generation:
+                offsets = _progress_offsets(hf_progress_path)
+                chunk_path = _derive_generation_chunk_path(out_path, final_generation)
+                chunk_written, new_offsets = _collect_incremental_chunk(shard_outputs, offsets, chunk_path)
+                if chunk_written:
+                    coordinator.upload_chunk(chunk_path, generation=final_generation)
+                    _update_progress_offsets(hf_progress_path, new_offsets)
             coordinator.finalize(upload_warnings=True)
         return
 
