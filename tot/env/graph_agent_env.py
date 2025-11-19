@@ -113,11 +113,62 @@ def _read_jsonl(path: str) -> List[Dict[str, Any]]:
     return rows
 
 
+def _extract_sparql_from_parses(obj: Dict[str, Any]) -> Optional[str]:
+    parses = obj.get("Parses") or obj.get("parses")
+    if not isinstance(parses, list):
+        return None
+    for parse in parses:
+        if not isinstance(parse, dict):
+            continue
+        sparql = parse.get("Sparql") or parse.get("sparql")
+        if sparql:
+            return sparql
+    return None
+
+
+def _answers_from_parses(obj: Dict[str, Any]) -> List[str]:
+    parses = obj.get("Parses") or obj.get("parses")
+    if not isinstance(parses, list):
+        return []
+    answers: List[str] = []
+    for parse in parses:
+        if not isinstance(parse, dict):
+            continue
+        parse_answers = parse.get("Answers") or parse.get("answers")
+        if not isinstance(parse_answers, list):
+            continue
+        for ans in parse_answers:
+            if isinstance(ans, dict):
+                for key in ("AnswerArgument", "EntityName", "EntityMid", "TopicEntityMid"):
+                    val = ans.get(key)
+                    if isinstance(val, str) and val.strip():
+                        answers.append(val.strip())
+                        break
+            elif isinstance(ans, str) and ans.strip():
+                answers.append(ans.strip())
+    return answers
+
+
 def _coerce_sample(obj: Dict[str, Any]) -> Optional[_Sample]:
-    question = _one(obj.get("question") or obj.get("query") or obj.get("q"))
+    question = _one(
+        obj.get("question")
+        or obj.get("query")
+        or obj.get("q")
+        or obj.get("RawQuestion")
+        or obj.get("rawQuestion")
+        or obj.get("question_text")
+        or obj.get("utterance")
+        or obj.get("machine_question")
+        or obj.get("webqsp_question")
+    )
     answer_raw = obj.get("answer")
     if answer_raw is None:
         answer_raw = obj.get("answers") or obj.get("a")
+    if answer_raw is None:
+        from_parses = _answers_from_parses(obj)
+        if from_parses:
+            answer_raw = from_parses
+
     if question.strip() == "":
         return None
     if answer_raw is None:
@@ -126,6 +177,12 @@ def _coerce_sample(obj: Dict[str, Any]) -> Optional[_Sample]:
         gold = [str(x) for x in answer_raw if str(x).strip()]
     else:
         gold = str(answer_raw).strip()
+    normalized = dict(obj)
+    if not normalized.get("sparql"):
+        sparql = _extract_sparql_from_parses(obj)
+        if sparql:
+            normalized["sparql"] = sparql
+
     qid = str(
         obj.get("id")
         or obj.get("qid")
@@ -133,7 +190,7 @@ def _coerce_sample(obj: Dict[str, Any]) -> Optional[_Sample]:
         or obj.get("_id")
         or ("q_" + re.sub(r"[^a-z0-9]+", "_", question.lower()))[:48]
     )
-    return _Sample(qid=qid, question=question, answer=gold, raw=dict(obj))
+    return _Sample(qid=qid, question=question, answer=gold, raw=normalized)
 
 
 def _load_dataset(data_dir: Optional[str], dataset_name: Optional[str]) -> _Dataset:
@@ -160,7 +217,15 @@ def _load_dataset(data_dir: Optional[str], dataset_name: Optional[str]) -> _Data
                 rows = _read_jsonl(path)
             else:
                 data = json.load(open(path, "r", encoding="utf-8"))
-                rows = data.get("data") if isinstance(data, dict) else data
+                if isinstance(data, dict):
+                    rows = (
+                        data.get("data")
+                        or data.get("Data")
+                        or data.get("questions")
+                        or data.get("Questions")
+                    )
+                else:
+                    rows = data
                 if not isinstance(rows, list):
                     continue
             items = []
