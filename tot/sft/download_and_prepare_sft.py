@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import logging
 import shutil
+import random
 from pathlib import Path
 from typing import Iterable, List
 
@@ -135,6 +137,28 @@ def merge_and_convert(
         )
 
 
+def _collect_by_qid(files: Iterable[Path]) -> tuple[list[str], dict[str, list[str]]]:
+    order: list[str] = []
+    buckets: dict[str, list[str]] = {}
+    for fp in files:
+        with fp.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                qid = str(obj.get("qid") or obj.get("id") or obj.get("question_id") or "")
+                if not qid:
+                    continue
+                if qid not in buckets:
+                    buckets[qid] = []
+                    order.append(qid)
+                buckets[qid].append(line)
+    return order, buckets
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download HF Plan-SFT batches, merge them, and convert to chat format."
@@ -150,6 +174,18 @@ def parse_args() -> argparse.Namespace:
         "--allow-pattern",
         default="CWQ_test/cwq_train_plan.shard00.jsonl",
         help="Glob passed to snapshot_download.allow_patterns.",
+    )
+    parser.add_argument(
+        "--mix-source",
+        action="append",
+        default=[],
+        help="Optional multi-source mode: each entry 'pattern::ratio'. Downloads that pattern, samples qids at ratio, appends to final merged/chat. Example: WebQSP_train/webqsp_train_plan.gen*.jsonl::0.05",
+    )
+    parser.add_argument(
+        "--mix-seed",
+        type=int,
+        default=42,
+        help="Random seed for qid sampling in --mix-source mode.",
     )
     parser.add_argument(
         "--download-dir",
@@ -203,6 +239,66 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
+    # -------- Mix mode: multiple sources with per-ratio sampling -----------
+    if args.mix_source:
+        rng = random.Random(args.mix_seed)
+        final_raw = args.merged_jsonl.resolve()
+        final_chat = args.chat_jsonl.resolve() if args.chat_jsonl else None
+        final_raw.parent.mkdir(parents=True, exist_ok=True)
+        if final_chat:
+            final_chat.parent.mkdir(parents=True, exist_ok=True)
+
+        with final_raw.open("w", encoding="utf-8") as fout:
+            for idx, spec in enumerate(args.mix_source):
+                if "::" not in spec:
+                    raise ValueError(f"--mix-source entry must be 'pattern::ratio', got: {spec}")
+                pattern, ratio_str = spec.split("::", 1)
+                ratio = float(ratio_str)
+                if ratio <= 0 or ratio > 1:
+                    raise ValueError(f"ratio must be in (0,1], got {ratio}")
+                sub_dir = args.download_dir / f"mix_{idx}"
+                logging.info("Mix[%d] downloading pattern=%s ratio=%.3f -> %s", idx, pattern, ratio, sub_dir)
+                dl_dir = download_batches(
+                    args.repo_id,
+                    download_dir=sub_dir,
+                    repo_type=args.repo_type,
+                    allow_pattern=pattern,
+                )
+                files = iter_jsonl_files(dl_dir)
+                if not files:
+                    raise FileNotFoundError(
+                        f"No JSONL files found under {dl_dir}. Check pattern={pattern}"
+                    )
+                order, buckets = _collect_by_qid(files)
+                total_qids = len(order)
+                keep_n = max(1, math.ceil(total_qids * ratio))
+                keep_set = set(order if keep_n >= total_qids else rng.sample(order, keep_n))
+                written = 0
+                for qid in order:
+                    if qid in keep_set:
+                        fout.writelines(buckets.get(qid, []))
+                        written += len(buckets.get(qid, []))
+                logging.info(
+                    "Mix[%d] kept %d/%d qids (%.1f%%), wrote %d lines",
+                    idx,
+                    len(keep_set),
+                    total_qids,
+                    100.0 * len(keep_set) / max(1, total_qids),
+                    written,
+                )
+
+        if final_chat:
+            merge_and_convert(
+                [final_raw],
+                merged_path=final_raw,
+                chat_path=final_chat,
+                system_text=args.system_text,
+                write_merged=False,
+            )
+        logging.info("Mix mode done. raw=%s chat=%s", final_raw, final_chat)
+        return
+
+    # -------- Single-source legacy path ------------------------------------
     download_dir = download_batches(
         args.repo_id,
         download_dir=args.download_dir,
