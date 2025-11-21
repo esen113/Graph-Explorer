@@ -28,6 +28,7 @@ except ImportError:
 
 from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
 from tot.utils.relation_filter import RelationFilter
+from tot.utils.relation_alias import load_alias_inverse_map
 from tot.utils.relation_embeddings import (
     RelationEmbeddingStore,
     download_relation_asset,
@@ -294,6 +295,32 @@ class GraphAgent:
         #   self._log_dir, self._qid
         self.temperature = getattr(args, "temperature", 0.0)
         self.eval_mode = getattr(args, "eval_mode", "exact")
+        self.rel_usage_count: collections.defaultdict[str, int] = collections.defaultdict(int)
+
+        # Optional relation alias map (alias -> canonical) for schema-noisy SFT.
+        self.rel_alias_inverse: Dict[str, str] = {}
+        explicit_alias = getattr(args, "rel_alias_map", None)
+        if isinstance(explicit_alias, dict):
+            try:
+                self.rel_alias_inverse = {
+                    str(k): str(v)
+                    for k, v in explicit_alias.items()
+                    if v is not None and str(v).strip()
+                }
+            except Exception:
+                self.rel_alias_inverse = {}
+        if not self.rel_alias_inverse:
+            alias_path = (
+                getattr(args, "rel_alias_json", None)
+                or getattr(args, "schema_alias_map", None)
+                or os.getenv("TOT_REL_ALIAS_JSON")
+            )
+            alias_mode = getattr(args, "rel_alias_mode", None) or os.getenv("TOT_REL_ALIAS_MODE")
+            if alias_path:
+                try:
+                    self.rel_alias_inverse = load_alias_inverse_map(alias_path, mode=alias_mode)
+                except Exception as exc:
+                    logger.warning("Failed to load relation alias map from %s: %s", alias_path, exc)
 
         # ---------- Branching mode (default OFF) ----------
         # 通过 args.enable_branches 控制是否启用多分枝；默认 False（关闭）
@@ -1797,6 +1824,7 @@ class GraphAgent:
         self.key = ""
         if getattr(self, "relation_filter", None):
             self.relation_filter.reset()
+        self.rel_usage_count = collections.defaultdict(int)
         self._relation_filter_dropped = {}
         self.debug_log: List[str] = []
         self.full_log: List[str] = []
@@ -3005,7 +3033,11 @@ class GraphAgent:
         rf = getattr(self, "relation_filter", None)
         if rf is not None:
             try:
-                filtered = rf.filter_relations(entries, forced_keep=forced)
+                filtered = rf.filter_relations(
+                    entries,
+                    forced_keep=forced,
+                    rel_usage=getattr(self, "rel_usage_count", None),
+                )
             except Exception as exc:
                 logger.warning("Relation filter error: %s", exc)
                 self.relation_filter = None
@@ -4081,6 +4113,26 @@ class GraphAgent:
         # RetrieveNode / Finish => no extra check
         return (True, "", val_extra)
 
+    def _apply_rel_alias_map(self, action: dict) -> dict:
+        """Translate alias rel -> canonical for Hop-family actions."""
+        if not self.rel_alias_inverse or not isinstance(action, dict):
+            return action
+        name = (action.get("name") or "").strip()
+        if name not in {"Hop", "ForwardHop", "ReverseHop"}:
+            return action
+        args = action.get("args") or {}
+        if not isinstance(args, dict) or "rel" not in args:
+            return action
+        rel_alias = args.get("rel")
+        rel_canon = self.rel_alias_inverse.get(str(rel_alias), rel_alias)
+        if rel_canon == rel_alias:
+            return action
+        updated = copy.deepcopy(action)
+        new_args = dict(updated.get("args") or {})
+        new_args["rel"] = rel_canon
+        updated["args"] = new_args
+        return updated
+
     def _exec_single(self, action: dict, st: dict):
         """
         改动2：把全部失败的 Observation 改成第一行就是 "ERROR: all_src_failed\n"。
@@ -4109,6 +4161,7 @@ class GraphAgent:
 
         action_orig_for_echo = copy.deepcopy(action)
         action = _canon_action(action)
+        action = self._apply_rel_alias_map(action)
         fn = action.get("name", "")
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args", {}))
@@ -4546,6 +4599,18 @@ class GraphAgent:
                     self.allowed_relations.update(getattr(self.gfunc, "rel_types", []))
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
                     self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
+                # 记录 relation 使用，供 RelationFilter 衰减/惩罚
+                if union_results:
+                    try:
+                        if getattr(self, "relation_filter", None):
+                            self.relation_filter.mark_relation_used(rel)
+                    except Exception:
+                        logger.debug("relation_filter mark_relation_used failed", exc_info=True)
+                    try:
+                        if hasattr(self, "rel_usage_count"):
+                            self.rel_usage_count[rel] += 1
+                    except Exception:
+                        pass
             return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":

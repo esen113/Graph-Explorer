@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import numpy as _np  # type: ignore
@@ -33,6 +33,9 @@ class RelationFilter:
         max_phrases: int = 8,
         logger: Optional[logging.Logger] = None,
         relation_store: Optional[RelationEmbeddingStore] = None,
+        cover_threshold: float = 0.4,
+        cover_decay: float = 0.6,
+        usage_penalty: float = 0.1,
     ) -> None:
         self.cfg = {
             "spacy_model": spacy_model,
@@ -42,6 +45,9 @@ class RelationFilter:
             "topk": topk,
             "min_keep": min_keep,
             "max_phrases": max_phrases,
+            "cover_threshold": cover_threshold,
+            "cover_decay": cover_decay,
+            "usage_penalty": usage_penalty,
         }
         self.logger = logger or logging.getLogger(__name__)
         self.enabled = True
@@ -98,6 +104,7 @@ class RelationFilter:
         self.profile = {
             "phrases": prof.get("phrase_texts") or prof.get("noun_phrases") or [],
             "emb": emb,
+            "weights": _np.ones(len(emb), dtype=_np.float32) if _np is not None else [1.0] * len(emb),
         }
 
     # ---------- relation embeddings ----------
@@ -138,10 +145,67 @@ class RelationFilter:
         return vec
 
     # ---------- filtering ----------
+    def mark_relation_used(self, rel: str) -> None:
+        """Update phrase weights based on a used relation (semantic coverage decay)."""
+        if not self.enabled or not self.profile or not rel:
+            return
+        vec = self._relation_vector(rel)
+        if vec is None:
+            return
+        emb = self.profile.get("emb")
+        weights = self.profile.get("weights")
+        if emb is None or weights is None:
+            return
+        try:
+            sims = emb @ vec
+        except Exception:
+            return
+        if _np is not None and not isinstance(sims, _np.ndarray):
+            sims = _np.asarray(sims)
+        th = float(self.cfg.get("cover_threshold", 0.4))
+        decay = float(self.cfg.get("cover_decay", 0.6))
+        try:
+            for i, s in enumerate(sims):
+                if s >= th:
+                    weights[i] = weights[i] * decay
+        except Exception:
+            return
+        self.profile["weights"] = weights
+
+    def _semantic_score(self, rel_vec) -> float:
+        if not self.profile:
+            return 0.0
+        emb = self.profile.get("emb")
+        weights = self.profile.get("weights")
+        if emb is None or weights is None:
+            return 0.0
+        try:
+            if _np is not None:
+                weighted = emb * weights[:, None]
+                sims = weighted @ rel_vec
+                return float(_np.max(sims))
+            else:
+                sims = []
+                for row, w in zip(emb, weights):
+                    sims.append(sum(a * b * w for a, b in zip(row, rel_vec)))
+                return max(sims) if sims else 0.0
+        except Exception:
+            return 0.0
+
+    def _apply_usage_penalty(self, rel: str, score: float, rel_usage: Optional[Dict[str, int]]) -> float:
+        if not rel_usage:
+            return score
+        used = int(rel_usage.get(rel, 0))
+        if used <= 0:
+            return score
+        penalty = float(self.cfg.get("usage_penalty", 0.1)) * used
+        return score - penalty
+
     def filter_relations(
         self,
         entries: Sequence[RelationEntry],
         forced_keep: Optional[Sequence[str]] = None,
+        rel_usage: Optional[Dict[str, int]] = None,
     ) -> List[RelationEntry]:
         if not entries:
             return []
@@ -155,42 +219,46 @@ class RelationFilter:
                 always_keep.append(item)
             else:
                 remaining.append(item)
-        if (
-            not remaining
-            or not self.enabled
-            or not self.profile
-            or len(remaining) <= int(self.cfg["trigger_len"])
-        ):
+        if not remaining or not self.enabled or not self.profile:
             combined = always_keep + remaining
             return combined
         emb = self.profile.get("emb")
         if emb is None or not len(emb):
             combined = always_keep + remaining
             return combined
+
+        # degree-aware thresholds
+        deg = len(remaining)
+        base_topk = int(self.cfg["topk"])
+        if deg <= 5:
+            threshold = 0.05
+            min_keep = deg
+            max_keep = deg
+        elif deg <= 25:
+            threshold = 0.15
+            min_keep = min(5, deg)
+            max_keep = deg
+        else:
+            threshold = 0.20
+            min_keep = min(8, deg)
+            max_keep = max(base_topk, deg // 3)
+
         sims: List[Tuple[int, float]] = []
         for idx, (rel, _) in enumerate(remaining):
             vec = self._relation_vector(rel)
             if vec is None:
                 sims.append((idx, 0.0))
                 continue
-            try:
-                score_vec = emb @ vec
-                score = float(_np.max(score_vec)) if _np is not None else float(max(score_vec))
-            except Exception:
-                score = 0.0
+            score_sem = self._semantic_score(vec)
+            score = self._apply_usage_penalty(rel, score_sem, rel_usage)
             sims.append((idx, score))
 
-        threshold = 0.20
-        min_keep = max(1, int(self.cfg["min_keep"]))
-        base_topk = int(self.cfg["topk"])
-        topk = max(20, min(len(remaining), base_topk + len(remaining) // 5))
-
-        keep = [idx for idx, score in sims if score >= threshold]
         sims_sorted = sorted(sims, key=lambda x: x[1], reverse=True)
+        keep = [idx for idx, score in sims if score >= threshold]
         if len(keep) < min_keep:
             keep = [idx for idx, _ in sims_sorted[:min_keep]]
-        if topk > 0 and len(keep) > topk:
-            keep = [idx for idx, _ in sims_sorted[:topk]]
+        if len(keep) > max_keep:
+            keep = [idx for idx, _ in sims_sorted[:max_keep]]
         keep_set = {idx for idx in keep if 0 <= idx < len(remaining)}
         if not keep_set:
             combined = always_keep + remaining

@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import posixpath
+import random
 import re
 from pathlib import Path
 import os
@@ -41,6 +42,7 @@ except Exception:  # pragma: no cover
 from tot.agent.GraphAgent import GraphAgent
 from tot.env.graph_agent_env import GraphAgentEnv
 from tot.prompts.graph_prompts import graph_agent_prompt
+from tot.utils.relation_alias import RelationAliasMapper, build_alias_mappers
 
 
 class ConstantLLM:
@@ -653,6 +655,7 @@ class PlanRollout:
         question: str,
         qid: str,
         text_output_dir: Optional[Path] = None,
+        alias_view: Optional[RelationAliasMapper] = None,
     ):
         self.env = env
         self.agent = env.agent
@@ -667,6 +670,8 @@ class PlanRollout:
         self._question_dir: Optional[Path] = None
         self._question_hint = (question or "").strip().rstrip("?")
         self._value_label_cache: Dict[str, str] = {}
+        self.alias_view = alias_view
+        self.alias_mode = alias_view.mode if alias_view is not None else "canonical"
         flag = False
         agent_args = getattr(self.agent, "args", None)
         if agent_args is not None:
@@ -1247,20 +1252,48 @@ class PlanRollout:
         err_code: Optional[Any] = None,
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
+        state_text = self._stringify_state(state)
+        action_text_out = action_text
+        action_json_out = action_json
+
+        if self.alias_view is not None:
+            try:
+                state_text = self.alias_view.text_to_alias(state_text)
+            except Exception:
+                pass
+            if action_json is not None:
+                try:
+                    aliased = self.alias_view.action_to_alias(action_json)
+                except Exception:
+                    aliased = action_json
+                action_json_out = aliased
+                try:
+                    action_text_out = json.dumps(aliased, ensure_ascii=False)
+                except Exception:
+                    action_text_out = action_text
+            try:
+                action_text_out = self.alias_view.text_to_alias(action_text_out)
+            except Exception:
+                pass
+
         record: Dict[str, Any] = {
             "qid": self.qid,
             "question": self.question,
             "step_index": step_index,
             "phase": phase,
-            "state": self._stringify_state(state),
-            "action": action_text,
+            "state": state_text,
+            "action": action_text_out,
         }
         if self._plan_step_total > 0:
             record["plan_step_total"] = self._plan_step_total
         if step_kind is not None:
             record["step_kind"] = step_kind
-        if action_json is not None:
-            record["action_json"] = action_json
+        if self.alias_view is not None:
+            record["alias_mode"] = self.alias_mode
+        if action_json_out is not None:
+            record["action_json"] = action_json_out
+            if self.alias_view is not None and action_json is not None and action_json_out != action_json:
+                record["action_canonical"] = action_json
         if reward is not None:
             record["reward"] = reward
         if done is not None:
@@ -1687,6 +1720,33 @@ def main() -> None:
         help="Suppress planner stage progress/hints in rendered prompts while keeping the planner active.",
     )
     parser.add_argument(
+        "--schema-alias-modes",
+        nargs="+",
+        default=["canonical"],
+        help="Schema alias modes to sample from (prop_only, short, nl, dbpedia, id). Include canonical to keep originals.",
+    )
+    parser.add_argument(
+        "--schema-alias-ratio",
+        type=float,
+        default=0.0,
+        help="Probability to replace canonical relations with aliases when dumping SFT (0 disables).",
+    )
+    parser.add_argument(
+        "--schema-alias-map-out",
+        type=Path,
+        help="Optional path to save the alias tables used for this run (JSON). Defaults to <output>.alias_map.json when ratio>0.",
+    )
+    parser.add_argument(
+        "--schema-alias-id-map",
+        type=Path,
+        help="Optional canonical->id JSON mapping for alias mode 'id'.",
+    )
+    parser.add_argument(
+        "--schema-alias-id-prefix",
+        default="r",
+        help="Prefix when synthesizing id-style aliases.",
+    )
+    parser.add_argument(
         "--skip-qids-file",
         type=Path,
         help="Optional file containing question IDs to skip (one per line).",
@@ -1738,6 +1798,9 @@ def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    if args.schema_alias_ratio < 0 or args.schema_alias_ratio > 1:
+        raise ValueError("--schema-alias-ratio must be between 0 and 1.")
 
     base_out_path = args.output
     hf_progress_path: Optional[Path] = None
@@ -1934,10 +1997,74 @@ def main() -> None:
         text_root.mkdir(parents=True, exist_ok=True)
     text_handle: Optional[Any] = None  # legacy compat; no longer used
 
+    # ---------------- Relation alias config (I/O only) ----------------
+    alias_tables: Dict[str, RelationAliasMapper] = {}
+    rel2id_map: Optional[Dict[str, str]] = None
+    if args.schema_alias_id_map:
+        try:
+            raw = json.loads(Path(args.schema_alias_id_map).read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                rel2id_map = {str(k): str(v) for k, v in raw.items()}
+        except Exception as exc:
+            logging.warning("Failed to read --schema-alias-id-map=%s err=%s", args.schema_alias_id_map, exc)
+    alias_map_out = args.schema_alias_map_out
+    if alias_map_out is None and args.schema_alias_ratio > 0:
+        alias_map_out = out_path.with_suffix(out_path.suffix + ".alias_map.json")
+    if args.parallel_index is not None and alias_map_out is not None:
+        alias_map_out = _derive_shard_file(alias_map_out, args.parallel_index)
+
+    relation_vocab = sorted({str(r) for r in getattr(agent, "allowed_relations", []) if r})
+    if not relation_vocab:
+        relation_vocab = sorted({str(r) for r in getattr(agent.gfunc, "rel_types", []) if r})
+
+    alias_plan_enabled = (args.schema_alias_ratio > 0 or alias_map_out is not None) and bool(relation_vocab)
+    if alias_plan_enabled:
+        alias_tables = build_alias_mappers(
+            relation_vocab,
+            args.schema_alias_modes,
+            rel2id=rel2id_map,
+            id_prefix=args.schema_alias_id_prefix,
+        )
+        if alias_map_out:
+            payload = {
+                "relations": relation_vocab,
+                "modes": list(alias_tables.keys()),
+                "tables": {
+                    mode: {
+                        "rel2alias": mapper.rel2alias,
+                        "alias2rel": mapper.alias2rel,
+                        "collisions": mapper.collisions,
+                    }
+                    for mode, mapper in alias_tables.items()
+                },
+            }
+            alias_map_out.parent.mkdir(parents=True, exist_ok=True)
+            alias_map_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            logging.info("Wrote alias map -> %s", alias_map_out)
+        collisions_total = sum(len(v) for m in alias_tables.values() for v in m.collisions.values())
+        logging.info(
+            "Alias config: modes=%s ratio=%.3f relations=%d collisions=%d",
+            ",".join(alias_tables.keys()),
+            args.schema_alias_ratio,
+            len(relation_vocab),
+            collisions_total,
+        )
+
     try:
         fout = out_path.open("w", encoding="utf-8")
     except Exception as exc:
         raise exc
+
+    def _pick_alias_view() -> Optional[RelationAliasMapper]:
+        if not alias_tables or args.schema_alias_ratio <= 0:
+            return None
+        if random.random() >= args.schema_alias_ratio:
+            return None
+        candidates = [m for m in alias_tables.keys() if m != "canonical"]
+        if not candidates:
+            return None
+        mode = random.choice(candidates)
+        return alias_tables.get(mode)
 
     shard_label = os.getenv("TOT_PARALLEL_SHARD")
     if not shard_label:
@@ -1991,6 +2118,7 @@ def main() -> None:
                 sample.question,
                 str(sample.qid),
                 text_output_dir=text_root,
+                alias_view=_pick_alias_view(),
             )
             rollout.run(plan_steps)
             if not rollout.records:
