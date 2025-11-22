@@ -1825,7 +1825,7 @@ class GraphAgent:
         if getattr(self, "relation_filter", None):
             self.relation_filter.reset()
         self.rel_usage_count = collections.defaultdict(int)
-        self._relation_filter_dropped = {}
+        self._relation_filter_recent_drops: List[Dict[str, Any]] = []
         self.debug_log: List[str] = []
         self.full_log: List[str] = []
         self.ban_edges: Set[tuple] = set()
@@ -3056,24 +3056,36 @@ class GraphAgent:
                             "kept": [rel for rel, _ in filtered],
                         }
                         self._log_relation_filter_event(event)
+                        cur_step = getattr(self, "_step_no", None)
                         for rel in dropped:
-                            self._relation_filter_dropped.setdefault(rel, []).append(event)
+                            self._relation_filter_recent_drops.append(
+                                {"rel": rel, "node_id": node_id, "step": cur_step}
+                            )
         return ", ".join(display for _, display in filtered if display)
 
     def _check_relation_filter_miss(self, rel: str, src_ids: Sequence[str]) -> None:
         if not rel:
             return
-        dropped_info = self._relation_filter_dropped.get(rel)
-        if not dropped_info:
-            return
-        event = {
-            "type": "potential_miss",
-            "relation": rel,
-            "src_ids": list(src_ids),
-            "dropped_records": dropped_info,
-        }
-        self._log_relation_filter_event(event)
-        self._relation_filter_dropped.pop(rel, None)
+        src_set = {str(s) for s in src_ids}
+        cur_step = getattr(self, "_step_no", None)
+        hits = []
+        remaining = []
+        for rec in self._relation_filter_recent_drops:
+            if rec.get("rel") == rel and (not src_set or rec.get("node_id") in src_set):
+                step_rec = rec.get("step")
+                if cur_step is None or step_rec is None or (cur_step - step_rec) <= 1:
+                    hits.append(rec)
+                    continue
+            remaining.append(rec)
+        self._relation_filter_recent_drops = remaining
+        if hits:
+            event = {
+                "type": "potential_miss",
+                "relation": rel,
+                "src_ids": list(src_ids),
+                "dropped_records": hits,
+            }
+            self._log_relation_filter_event(event)
 
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
