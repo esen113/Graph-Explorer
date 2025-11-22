@@ -227,21 +227,8 @@ class RelationFilter:
             combined = always_keep + remaining
             return combined
 
-        # degree-aware thresholds
-        deg = len(remaining)
-        base_topk = int(self.cfg["topk"])
-        if deg <= 5:
-            threshold = 0.05
-            min_keep = deg
-            max_keep = deg
-        elif deg <= 25:
-            threshold = 0.15
-            min_keep = min(5, deg)
-            max_keep = deg
-        else:
-            threshold = 0.20
-            min_keep = min(8, deg)
-            max_keep = max(base_topk, deg // 3)
+        # 统一阈值：score >= 0.2 的都保留，不再按度数/topk裁剪
+        threshold = 0.20
 
         sims: List[Tuple[int, float]] = []
         for idx, (rel, _) in enumerate(remaining):
@@ -253,12 +240,7 @@ class RelationFilter:
             score = self._apply_usage_penalty(rel, score_sem, rel_usage)
             sims.append((idx, score))
 
-        sims_sorted = sorted(sims, key=lambda x: x[1], reverse=True)
         keep = [idx for idx, score in sims if score >= threshold]
-        if len(keep) < min_keep:
-            keep = [idx for idx, _ in sims_sorted[:min_keep]]
-        if len(keep) > max_keep:
-            keep = [idx for idx, _ in sims_sorted[:max_keep]]
         keep_set = {idx for idx in keep if 0 <= idx < len(remaining)}
         if not keep_set:
             combined = always_keep + remaining
