@@ -2043,7 +2043,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--noise-expose-mode",
-        choices=["soft", "hard", "real"],
+        choices=["soft", "hard", "real", "strip"],
         default="soft",
         help="Exposure mode at the end of a noise chain.",
     )

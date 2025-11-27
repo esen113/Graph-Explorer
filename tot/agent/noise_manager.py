@@ -290,6 +290,7 @@ class NoiseManager:
         anchor_id = None
         keyword = None
         target_relation = ""
+        target_feature = ""
         target_type = step_ctx.get("produces_type") or step_ctx.get("output_type")
 
         if kind == "retrieve":
@@ -303,12 +304,14 @@ class NoiseManager:
         elif kind in {"node_feature", "node_feature_scan"}:
             nf_spec = step_ctx.get("node_feature") or step_ctx.get("node_feature_scan") or {}
             anchor_id = nf_spec.get("from_set") or nf_spec.get("ids")
+            target_feature = nf_spec.get("attr") or nf_spec.get("feature") or ""
 
         context = {
             "kind": kind,
             "question": self.question,
             "keyword": keyword,
             "target_relation": target_relation,
+            "target_attr": target_feature,
             "target_type": target_type,
             "anchor_id": anchor_id,
             "step_uid": step_ctx.get("uid"),
@@ -382,26 +385,50 @@ class NoiseManager:
         if not available_buckets:
             return []
 
-        bucket = self._choose_bucket(kind, available_buckets)
+        # Prefer semantic bucket when we want GT-adjacent ambiguity.
+        bucket = "semantic" if "semantic" in available_buckets else self._choose_bucket(kind, available_buckets)
         elements = nodes.get(bucket, [])
         if not elements:
             return []
-        element = self.random.choice(elements)
 
         relations = material.get("relations", {})
         features = material.get("features", {})
 
         relation = None
         if action_name == "Hop":
-            rel_candidates = relations.get(bucket) or relations.get("random") or []
+            target_rel = material.get("context", {}).get("target_relation")
+            rel_candidates: List[str] = []
+            for key in ("semantic", bucket, "structural", "random"):
+                rel_candidates.extend(relations.get(key) or [])
+            rel_candidates = sorted(set(rel_candidates))
             if rel_candidates:
-                relation = self.random.choice(rel_candidates)
+                relation = self._pick_similar_rel(target_rel, rel_candidates)
+            # Avoid non-ambiguous/no-op noise
+            if target_rel and (not relation or relation == target_rel):
+                return []
 
         feature = None
         if action_name == "NodeFeature":
-            feat_candidates = features.get(bucket) or features.get("random") or []
+            target_feat = (material.get("context", {}) or {}).get("target_attr") or (material.get("context", {}) or {}).get("target_feature")
+            feat_candidates: List[str] = []
+            for key in ("semantic", bucket, "structural", "random"):
+                feat_candidates.extend(features.get(key) or [])
+            feat_candidates = sorted(set(feat_candidates))
             if feat_candidates:
-                feature = self.random.choice(feat_candidates)
+                feature = self._pick_similar_feat(target_feat, feat_candidates)
+            if target_feat and (not feature or feature == target_feat):
+                return []
+
+        # Pick an element, preferring one that is actually reachable via the alt relation/feature.
+        element: Optional[NoiseElement] = None
+        anchor_id = material.get("context", {}).get("anchor_id")
+        if action_name == "Hop" and anchor_id and relation:
+            alt_nodes = self._neighbors_for_relation(anchor_id, relation)
+            if alt_nodes:
+                nid = self.random.choice(alt_nodes)
+                element = self._make_element_from_graph(str(nid), label=bucket)
+        if element is None:
+            element = self.random.choice(elements)
 
         skip_graph = self._should_skip(kind, bucket)
         reveal_step = self._compute_reveal_step(step_idx)
@@ -423,6 +450,8 @@ class NoiseManager:
                 "kind": kind,
                 "prob": self._prob_for_kind(kind),
                 "anchor_id": material.get("context", {}).get("anchor_id"),
+                "target_relation": material.get("context", {}).get("target_relation"),
+                "target_feature": (material.get("context", {}) or {}).get("target_attr"),
             },
         )
         return [spec]
@@ -531,6 +560,21 @@ class NoiseManager:
             if mode == "hard":
                 base = "ERROR: dead_end\nNo promising relations; try another path."
                 return _with_hint(base)
+            if mode == "strip":
+                tokens = []
+                if spec.relation:
+                    tokens.append(str(spec.relation))
+                if spec.feature:
+                    tokens.append(str(spec.feature))
+                try:
+                    if spec.element and getattr(spec.element, "node_id", None):
+                        tokens.append(str(spec.element.node_id))
+                except Exception:
+                    pass
+                stripped = self._strip_tokens_from_obs(real_obs or "", tokens)
+                if stripped:
+                    return _with_hint(stripped)
+                # fallback to soft if stripping produced nothing useful
             # soft: 空心/轻提示
             if real_obs:
                 # 仅保留头几行，移除 samples/registry，提示无进展
@@ -634,6 +678,20 @@ class NoiseManager:
             data["meta"] = copy.deepcopy(ev.get("meta"))
         return data
 
+    def _strip_tokens_from_obs(self, obs: str, tokens: List[str]) -> str:
+        if not obs:
+            return ""
+        tokens = [str(t).strip().lower() for t in tokens if t and str(t).strip()]
+        if not tokens:
+            return obs
+        lines = []
+        for ln in obs.splitlines():
+            low = ln.lower()
+            if any(tok in low for tok in tokens):
+                continue
+            lines.append(ln)
+        return "\n".join(lines).strip()
+
     def _should_fire(self, spec: NoiseActionSpec) -> bool:
         prob = spec.meta.get("prob")
         if prob is None:
@@ -643,6 +701,38 @@ class NoiseManager:
             return False
         roll = self.random.random()
         return roll < prob
+
+    def _pick_similar_rel(self, target: Optional[str], candidates: List[str]) -> Optional[str]:
+        if not candidates:
+            return None
+        cand_list = [str(r) for r in candidates if r]
+        if not target:
+            return self.random.choice(cand_list)
+        tgt = str(target)
+        prefix2 = ".".join(tgt.split(".")[:2])
+        domain = tgt.split(".")[0] if "." in tgt else tgt
+        same_prefix2 = [r for r in cand_list if r != tgt and r.startswith(prefix2)]
+        same_domain = [r for r in cand_list if r != tgt and r.split(".")[0] == domain]
+        others = [r for r in cand_list if r != tgt]
+        for pool in (same_prefix2, same_domain, others):
+            if pool:
+                return self.random.choice(pool)
+        return self.random.choice(cand_list)
+
+    def _pick_similar_feat(self, target: Optional[str], candidates: List[str]) -> Optional[str]:
+        if not candidates:
+            return None
+        cand_list = [str(f) for f in candidates if f]
+        if not target:
+            return self.random.choice(cand_list)
+        tgt = str(target)
+        prefix = tgt.split(".")[0] if "." in tgt else tgt
+        same_prefix = [f for f in cand_list if f != tgt and f.startswith(prefix)]
+        others = [f for f in cand_list if f != tgt]
+        for pool in (same_prefix, others):
+            if pool:
+                return self.random.choice(pool)
+        return self.random.choice(cand_list)
 
     def _prob_for_kind(self, kind: Optional[str]) -> float:
         if kind is None:
@@ -761,6 +851,66 @@ class NoiseManager:
                     out[key] = state[key]
         return out
 
+    def _make_element_from_graph(self, node_id: str, label: str = "") -> Optional[NoiseElement]:
+        graph_index = getattr(self.gfunc, "graph_index", None)
+        if not isinstance(graph_index, dict) or node_id not in graph_index:
+            return None
+        info = graph_index.get(node_id, {}) or {}
+        feats = info.get("features", {}) or {}
+        name = ""
+        try:
+            raw_name = feats.get("name") or feats.get("label") or self.gfunc.get_feature(node_id, "name")
+            if isinstance(raw_name, (list, tuple)):
+                raw_name = raw_name[0] if raw_name else ""
+            name = str(raw_name or "")
+        except Exception:
+            name = str(feats.get("name") or "")
+        node_type = str(feats.get("node_type") or feats.get("type") or "")
+        if hasattr(self.gfunc, "ensure_node_type"):
+            try:
+                node_type = self.gfunc.ensure_node_type(node_id)
+            except Exception:
+                pass
+        relations = []
+        try:
+            relations = list(self.gfunc.list_relations(node_id))
+        except Exception:
+            if "neighbors" in info:
+                relations = list((info.get("neighbors") or {}).keys())
+        features = []
+        try:
+            features = list(self.gfunc.list_features(node_id))
+        except Exception:
+            features = list((feats or {}).keys())
+        return NoiseElement(
+            node_id=str(node_id),
+            name=name,
+            node_type=str(node_type or ""),
+            relations=relations,
+            features=features,
+            feature_values={
+                "name": name,
+                "node_type": node_type,
+            },
+            label=label,
+        )
+
+    def _neighbors_for_relation(self, anchor_id: Optional[Any], relation: Optional[str]) -> List[str]:
+        if not anchor_id or not relation:
+            return []
+        graph_index = getattr(self.gfunc, "graph_index", None)
+        if not isinstance(graph_index, dict):
+            return []
+        anchor_id_str = str(anchor_id)
+        rel_key = str(relation)
+        nbrs = graph_index.get(anchor_id_str, {}).get("neighbors", {}) or {}
+        vals = nbrs.get(rel_key) or []
+        try:
+            vals = list(vals)
+        except Exception:
+            vals = []
+        return [str(v) for v in vals if v]
+
     def _collect_noise_nodes(
         self,
         *,
@@ -775,53 +925,10 @@ class NoiseManager:
 
         target_type_norm = _safe_lower(target_type or "")
 
-        def make_element(nid: str, label: str) -> Optional[NoiseElement]:
-            info = graph_index.get(nid)
-            if not isinstance(info, dict):
-                return None
-            feats = info.get("features", {}) or {}
-            name = ""
-            try:
-                raw_name = feats.get("name") or feats.get("label") or self.gfunc.get_feature(nid, "name")
-                if isinstance(raw_name, (list, tuple)):
-                    raw_name = raw_name[0] if raw_name else ""
-                name = str(raw_name or "")
-            except Exception:
-                name = str(feats.get("name") or "")
-            node_type = str(feats.get("node_type") or feats.get("type") or "")
-            if hasattr(self.gfunc, "ensure_node_type"):
-                try:
-                    node_type = self.gfunc.ensure_node_type(nid)
-                except Exception:
-                    pass
-            relations = []
-            try:
-                relations = list(self.gfunc.list_relations(nid))
-            except Exception:
-                if "neighbors" in info:
-                    relations = list((info.get("neighbors") or {}).keys())
-            features = []
-            try:
-                features = list(self.gfunc.list_features(nid))
-            except Exception:
-                features = list((feats or {}).keys())
-            return NoiseElement(
-                node_id=str(nid),
-                name=name,
-                node_type=str(node_type or ""),
-                relations=relations,
-                features=features,
-                feature_values={
-                    "name": name,
-                    "node_type": node_type,
-                },
-                label=label,
-            )
-
         def append(bucket: str, nid: Any) -> None:
             if len(buckets[bucket]) >= 8:
                 return
-            elem = make_element(str(nid), bucket)
+            elem = self._make_element_from_graph(str(nid), bucket)
             if elem:
                 buckets[bucket].append(elem)
 
