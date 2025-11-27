@@ -66,7 +66,12 @@ class ConstantLLM:
         return self.thought_text
 
 
-def build_agent(dataset: str, data_dir: Path, hide_plan_hints: bool = False) -> GraphAgent:
+def build_agent(
+    dataset: str,
+    data_dir: Path,
+    hide_plan_hints: bool = False,
+    noise_profile: Optional[Dict[str, Any]] = None,
+) -> GraphAgent:
     args = SimpleNamespace()
     args.dataset = dataset
     args.path = str(data_dir)
@@ -79,6 +84,7 @@ def build_agent(dataset: str, data_dir: Path, hide_plan_hints: bool = False) -> 
     args.reason_max = 70
     args.json_max = 80
     args.hide_plan_hints = hide_plan_hints
+    args.noise_profile = noise_profile
 
     agent = GraphAgent(ConstantLLM(), args, graph_agent_prompt)
     if not hasattr(agent, "args"):
@@ -654,6 +660,7 @@ class PlanRollout:
         env: GraphAgentEnv,
         question: str,
         qid: str,
+        answer: Any,
         text_output_dir: Optional[Path] = None,
         alias_view: Optional[RelationAliasMapper] = None,
     ):
@@ -661,6 +668,7 @@ class PlanRollout:
         self.agent = env.agent
         self.question = question
         self.qid = qid
+        self.answer = answer
         self.sets: Dict[str, List[str]] = {}
         self.uid_to_set: Dict[str, str] = {}
         self.plan_goals: Dict[str, str] = {}
@@ -685,6 +693,78 @@ class PlanRollout:
         self._history_summaries: List[str] = []
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
+        # Helper: single rollout (no logging), optional noise toggle
+        def _rollout(plan_steps: List[Dict[str, Any]], *, enable_noise: bool, record: bool) -> Dict[int, str]:
+            if getattr(self.agent, "noise_mgr", None):
+                self.agent.noise_mgr.enabled = enable_noise
+            obs, info, done, _ = self.env.reset(
+                question=self.question,
+                answer=self.answer,
+                qid=self.qid,
+                sample="epoch",
+            )
+            clean_obs_by_step: Dict[int, str] = {}
+            last_step_local: Optional[Dict[str, Any]] = None
+            last_step_idx_local = -1
+            for idx, step in enumerate(plan_steps):
+                if done:
+                    break
+                action = self._materialise_action(step)
+                if action is None:
+                    logging.warning("skip step uid=%s kind=%s (unsupported)", step.get("uid"), step.get("kind"))
+                    continue
+                thought_hint = None
+                if getattr(self.agent, "noise_mgr", None) and getattr(self.agent.noise_mgr, "enabled", False):
+                    thought_hint = "If I get stuck or observations look off, I'll consider an Expand step to revisit earlier context."
+                thought = self._wrap_thought(self._generate_thought(step, action), hint=thought_hint)
+                if not done and (info or {}).get("phase") == "thought":
+                    if record:
+                        self._append_sft_record(
+                            step_index=idx,
+                            phase="thought",
+                            state=obs,
+                            action_text=thought,
+                            step_kind=step.get("kind"),
+                        )
+                    obs, info, done = ensure_action_phase(self.env, thought)
+                if done:
+                    break
+                state_before_action = obs
+                action_text = json.dumps(action, ensure_ascii=False)
+                next_obs, reward, done, step_info = self.env.step(action)
+                step_no = getattr(self.agent, "_step_no", None)
+                if isinstance(step_no, int):
+                    clean_obs_by_step[step_no] = next_obs
+                if record:
+                    self._append_sft_record(
+                        step_index=idx,
+                        phase="action",
+                        state=state_before_action,
+                        action_text=action_text,
+                        step_kind=step.get("kind"),
+                        action_json=action,
+                        reward=reward,
+                        done=done,
+                        err_code=step_info.get("err_code"),
+                        meta=step_info.get("meta"),
+                    )
+                    self._write_step_log(
+                        step_index=idx,
+                        step=step,
+                        action=action,
+                        thought=thought,
+                        state_before=state_before_action,
+                        next_state=next_obs,
+                        reward=reward,
+                        done=done,
+                        info=step_info,
+                    )
+                obs, info = next_obs, step_info
+                self._sync_sets_from_agent()
+                last_step_local = step
+                last_step_idx_local = idx
+            return clean_obs_by_step
+
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
@@ -722,10 +802,19 @@ class PlanRollout:
                 self.uid_to_set.setdefault(uid_str.upper(), prod_str)
             self.uid_to_set.setdefault(f"ret:{uid_str}", prod_str)
 
+        # clean pass (no noise)
+        clean_obs_by_step = _rollout(plan_steps, enable_noise=False, record=False)
+        # noisy pass (recorded)
+        if getattr(self.agent, "noise_mgr", None):
+            self.agent.noise_mgr.enabled = True
+        obs, info, done, _ = self.env.reset(
+            question=self.question,
+            answer=self.answer,
+            qid=self.qid,
+            sample="epoch",
+        )
         last_step: Optional[Dict[str, Any]] = None
         last_step_idx = -1
-
-        self._sync_sets_from_agent()
         self._history_summaries.clear()
         for idx, step in enumerate(plan_steps):
             if done:
@@ -734,9 +823,14 @@ class PlanRollout:
             if action is None:
                 logging.warning("skip step uid=%s kind=%s (unsupported)", step.get("uid"), step.get("kind"))
                 continue
-            thought = self._generate_thought(step, action)
+            thought_hint = None
+            if getattr(self.agent, "noise_mgr", None) and getattr(self.agent.noise_mgr, "enabled", False):
+                thought_hint = "If stuck or observations look off, consider Expand(step_ids=...) to revisit earlier context."
+            thought = self._wrap_thought(self._generate_thought(step, action), hint=thought_hint)
             needs_thought = not done and (info or {}).get("phase") == "thought"
+            thought_rec_idx: Optional[int] = None
             if needs_thought:
+                thought_rec_idx = len(self.records)
                 self._append_sft_record(
                     step_index=idx,
                     phase="thought",
@@ -764,6 +858,42 @@ class PlanRollout:
                 meta=step_info.get("meta"),
             )
             obs, info = next_obs, step_info
+            # 检测噪声暴露，插入 Expand（使用 clean obs）
+            noise_info = (info or {}).get("noise") if isinstance(info, dict) else None
+            if noise_info and thought_rec_idx is not None and thought_rec_idx < len(self.records):
+                events = noise_info.get("events") or []
+                meta = (events[0] or {}).get("meta") if events else None
+                if isinstance(meta, dict):
+                    alt_thought = self._build_ambiguous_thought(step, action, meta)
+                    if alt_thought:
+                        try:
+                            self.records[thought_rec_idx]["action"] = alt_thought
+                        except Exception:
+                            pass
+            if isinstance(noise_info, dict):
+                for ev in noise_info.get("events", []):
+                    try:
+                        meta = ev.get("meta") or {}
+                        if not meta.get("chain_expose"):
+                            continue
+                        sid = ev.get("step_idx")
+                        clean_ob = clean_obs_by_step.get(int(sid)) if sid is not None else None
+                        expand_action = {"name": "Expand", "args": {"step_ids": [sid] if sid is not None else []}}
+                        self._append_sft_record(
+                            step_index=idx + 1000,  # keep ordering after current action
+                            phase="action",
+                            state=clean_ob or next_obs,
+                            action_text=json.dumps(expand_action, ensure_ascii=False),
+                            step_kind="expand",
+                            action_json=expand_action,
+                            reward=0.0,
+                            done=False,
+                            err_code=None,
+                            meta={"noise": ev},
+                        )
+                    except Exception:
+                        continue
+
             self._write_step_log(
                 step_index=idx,
                 step=step,
@@ -1225,10 +1355,12 @@ class PlanRollout:
                 return text[:idx] + ch.lower() + text[idx + 1 :]
         return text
 
-    def _wrap_thought(self, text: str) -> str:
+    def _wrap_thought(self, text: str, hint: Optional[str] = None) -> str:
         clean = (text or "").strip()
         if not clean:
             clean = "Execute the planned action to continue solving the question."
+        if hint:
+            clean = f"{clean} {hint}".strip()
         if clean[-1] not in ".!?":
             clean += "."
         return f"Thought: {clean}"
@@ -1607,7 +1739,7 @@ class PlanRollout:
             sentences.append(self._ensure_sentence(base))
         return " ".join(sentences)
 
-    def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any]) -> str:
+    def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any], next_step: Optional[Dict[str, Any]] = None) -> str:
         name = action.get("name")
         text: Optional[str] = None
         context_hint = self._describe_step_context()
@@ -1628,14 +1760,132 @@ class PlanRollout:
         fallback = f"Continue executing {name or 'this step'}."
         desc_sentence = text or fallback
         recap_sentence = context_hint or self._build_history_prefix()
+        expect_sentence = self._build_expectation(name, action, next_step)
+        fallback_sentence = self._build_fallback(name, action)
         sentences: List[str] = []
         if recap_sentence:
             sentences.append(self._ensure_sentence(recap_sentence))
         sentences.append(self._ensure_sentence(desc_sentence))
+        if expect_sentence:
+            sentences.append(self._ensure_sentence(expect_sentence))
+        if fallback_sentence:
+            sentences.append(self._ensure_sentence(fallback_sentence))
         combined = " ".join(sentences).strip()
         summary = self._ensure_sentence(text or fallback)
         self._history_summaries.append(summary)
         return self._wrap_thought(combined)
+
+    def _build_ambiguous_thought(self, step: Dict[str, Any], action: Dict[str, Any], noise_meta: Dict[str, Any]) -> Optional[str]:
+        """Build an ambiguous thought mentioning two plausible choices (current vs alternative)."""
+        name = action.get("name")
+        args = action.get("args") or {}
+        alt_rel = noise_meta.get("relation")
+        alt_feat = noise_meta.get("feature")
+        # Only proceed if we have an alternative signal
+        if name == "Hop":
+            rel_gt = args.get("rel")
+            if not alt_rel or not rel_gt or alt_rel == rel_gt:
+                return None
+            return (
+                f"Thought: I currently hold {self._describe_step_context() or 'the latest set'}. "
+                f"Two relations look plausible: {alt_rel} (trying now) vs {rel_gt} (backup). "
+                f"I will try this path first; if it is empty or odd, I will Expand back to the previous step and switch to the alternative."
+            )
+        if name == "NodeFeature":
+            attr_gt = args.get("attr")
+            if not alt_feat or not attr_gt or alt_feat == attr_gt:
+                return None
+            return (
+                f"Thought: I have the current candidates ready. Two attributes could work: {alt_feat} (trying now) vs {attr_gt} (backup). "
+                f"I will read this first; if missing or odd, I will Expand back to the previous step and try the alternative."
+            )
+        return None
+
+    def _build_expectation(self, name: Optional[str], action: Dict[str, Any], next_step: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not name:
+            return None
+        args = action.get("args", {}) or {}
+        if name == "Hop":
+            rel = args.get("rel") or ""
+            direction = self._relation_direction_hint(rel)
+            next_attr = self._next_attr_hint(next_step)
+            core = f"Expect to expand via {rel}"
+            if direction:
+                core += f" into {direction} neighbors"
+            if next_attr:
+                core += f" and surface context for later checks on {next_attr}"
+            else:
+                core += " and surface candidates for later steps"
+            return core + "."
+        if name == "Filter":
+            next_attr = self._next_attr_hint(next_step)
+            if next_attr:
+                return f"Expect to narrow the current set before examining {next_attr} later."
+            return "Expect to narrow the current set so following steps can use it more precisely."
+        if name == "OrderBy":
+            next_attr = self._next_attr_hint(next_step)
+            if next_attr:
+                return f"Expect to reorder candidates to make later checks on {next_attr} simpler."
+            return "Expect to reorder candidates so the next selection is simpler."
+        if name == "TopK":
+            k = args.get("k")
+            return f"Keep top-{k} items to focus subsequent reasoning."
+        if name in {"Union", "Intersect", "Diff"}:
+            return f"Combine sets to reshape candidates before moving on."
+        if name == "NodeFeature":
+            attr = args.get("attr") or ""
+            return f"Read {attr} to surface facts for the following decision."
+        if name == "RetrieveNode":
+            return "Ground the query with anchor entities to start the path."
+        return None
+
+    def _build_fallback(self, name: Optional[str], action: Dict[str, Any]) -> Optional[str]:
+        if not name:
+            return None
+        if name in {"Hop", "Filter", "OrderBy", "TopK"}:
+            return "If this step is empty or looks off, I will Expand back to the previous step to try another path."
+        return None
+    def _build_fallback(self, name: Optional[str], action: Dict[str, Any]) -> Optional[str]:
+        if not name:
+            return None
+        if name in {"Hop", "Filter", "OrderBy", "TopK"}:
+            return "If this step is empty or looks off, I will Expand back to the previous step and try another path."
+        return None
+
+    def _relation_direction_hint(self, rel: Optional[str]) -> Optional[str]:
+        if not rel:
+            return None
+        s = str(rel).lower()
+        if any(tok in s for tok in ["education", "school", "university", "college"]):
+            return "school-related"
+        if any(tok in s for tok in ["person", "people", "actor", "artist", "author"]):
+            return "person-related"
+        if any(tok in s for tok in ["location", "place", "city", "country", "state"]):
+            return "location-related"
+        if any(tok in s for tok in ["film", "movie", "tv", "media", "episode", "character"]):
+            return "media-related"
+        if any(tok in s for tok in ["sports", "team", "athlete", "league", "coach"]):
+            return "sports-related"
+        if any(tok in s for tok in ["government", "politic", "office", "position", "election"]):
+            return "government-related"
+        return None
+
+    def _next_attr_hint(self, next_step: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not isinstance(next_step, dict):
+            return None
+        kind = str(next_step.get("kind") or "").lower()
+        if kind == "filter":
+            nf = next_step.get("filter") or {}
+            return nf.get("attr")
+        if kind == "orderby":
+            nf = next_step.get("order_by") or next_step.get("order") or {}
+            return nf.get("attr")
+        if kind == "node_feature":
+            nf = next_step.get("node_feature") or {}
+            return nf.get("attr")
+        # For hop/topk/others we skip exposing action/type, keep it abstract
+        return None
+
 
     def _ensure_question_dir(self) -> Optional[Path]:
         if not self.text_output_dir:
@@ -1773,6 +2023,34 @@ def main() -> None:
         type=int,
         default=None,
         help="Total shard count when using --parallel-index for manual parallelism.",
+    )
+    parser.add_argument(
+        "--noise-enable",
+        action="store_true",
+        help="Enable noise injection during replay (uses NoiseManager profile).",
+    )
+    parser.add_argument(
+        "--noise-prob",
+        type=float,
+        default=0.3,
+        help="Base probability for noise per step (applied to hop/node_feature/retrieve).",
+    )
+    parser.add_argument(
+        "--noise-chain-len",
+        type=int,
+        default=2,
+        help="Noise chain length (number of consecutive noisy steps).",
+    )
+    parser.add_argument(
+        "--noise-expose-mode",
+        choices=["soft", "hard", "real"],
+        default="soft",
+        help="Exposure mode at the end of a noise chain.",
+    )
+    parser.add_argument(
+        "--noise-expose-hint",
+        action="store_true",
+        help="Append a hint line when noise exposure happens.",
     )
     parser.add_argument(
         "--hf-upload-repo",
@@ -1933,7 +2211,19 @@ def main() -> None:
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
-    agent = build_agent(args.dataset_name, data_dir, hide_plan_hints=args.hide_plan_in_prompt)
+    noise_profile = None
+    if args.noise_enable:
+        p = max(0.0, float(args.noise_prob))
+        noise_profile = {
+            "enabled": True,
+            "prob": p,
+            "per_kind": {"hop": p, "node_feature": p, "retrieve": p},
+            "chain_len": int(args.noise_chain_len),
+            "expose_mode": args.noise_expose_mode,
+            "expose_hint": bool(args.noise_expose_hint),
+            "skip_graph_prob": 0.0,  # 仅注入，不伪造
+        }
+    agent = build_agent(args.dataset_name, data_dir, hide_plan_hints=args.hide_plan_in_prompt, noise_profile=noise_profile)
     if args.plan_retrieve_use_mid:
         setattr(agent.args, "plan_retrieve_use_mid", True)
     env = GraphAgentEnv(
@@ -2117,6 +2407,7 @@ def main() -> None:
                 env,
                 sample.question,
                 str(sample.qid),
+                sample.answer,
                 text_output_dir=text_root,
                 alias_view=_pick_alias_view(),
             )

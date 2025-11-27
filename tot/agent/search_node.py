@@ -5,6 +5,7 @@ class SearchNode:
     __slots__ = (
         "state",
         "delta",
+        "step_no",
         "finished",
         "answer",
         "depth",
@@ -23,9 +24,11 @@ class SearchNode:
         parent: "SearchNode" = None,
         *,
         backbone_log: str = "",
+        step_no: int = None,
     ):
         self.state = state
         self.delta = delta
+        self.step_no = step_no
         self.finished = False
         self.answer = None
         self.depth = depth

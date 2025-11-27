@@ -189,8 +189,25 @@ class StageManager:
             (cur_node.scratchpad if branch_point is not None else stage.dynamic_log),
             limit=getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
         )
+        alt_ctx = None
+        if hasattr(self.agent, "_render_history_with_expand"):
+            try:
+                alt_ctx = self.agent._render_history_with_expand(
+                    cur_node,
+                    getattr(self, "_ctx_limit", MAX_BACKBONE_CHARS),
+                    base_ctx,
+                )
+            except Exception as exc:
+                try:
+                    self.agent._log("prompt", f"expand_render_fail: {exc}")
+                except Exception:
+                    pass
         compress_window = getattr(getattr(self, "agent", None), "context_compress_window", 0)
         compress_trigger = getattr(getattr(self, "agent", None), "context_compress_trigger", 0)
+        if alt_ctx:
+            base_ctx = alt_ctx
+            compress_window = 0
+            compress_trigger = 0
         if compress_window and hasattr(self.agent, "_compress_context_window"):
             try:
                 if compress_trigger <= 0 or len(base_ctx) >= compress_trigger:

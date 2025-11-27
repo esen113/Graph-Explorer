@@ -136,6 +136,25 @@ class NoiseManager:
         self._bucket_weights_raw = self.profile.get("bucket_weights") or {}
         self._skip_conf = self.profile.get("skip_graph") or {}
         reward_cfg = self.profile.get("reward") or {}
+        self._chain_len = int(self.profile.get("chain_len", 0) or 0)
+        self._expose_mode = str(self.profile.get("expose_mode", "soft")).strip().lower() or "soft"
+        self._expose_hint = bool(self.profile.get("expose_hint", False))
+        self._difficulty_dist = self.profile.get("difficulty_dist") or {}
+        self._difficulty_presets = self.profile.get("difficulty_presets") or {
+            "easy": {
+                "chain_len": [1, 2],
+                "expose_mode": "real",
+                "expose_hint": True,
+                "skip_graph_prob": 0.2,
+            },
+            "hard": {
+                "chain_len": [3, 5],
+                "expose_mode": "soft",
+                "expose_hint": False,
+                "skip_graph_prob": 0.5,
+            },
+        }
+        self._skip_graph_prob = float(self.profile.get("skip_graph_prob", 0.0) or 0.0)
 
         self.enabled = bool(self.profile) and (
             self._base_prob > 0.0 or any(p > 0.0 for p in self._per_kind_prob.values())
@@ -169,6 +188,9 @@ class NoiseManager:
         self._events: Dict[str, Dict[str, Any]] = {}
         self._event_sequence: List[str] = []
         self._obs_cache: Dict[str, str] = {}
+        # chain noise state: {"remaining": int, "mode": str, "hint": bool}
+        self._chain_state: Optional[Dict[str, Any]] = None
+        self._difficulty: Optional[str] = None
 
     # ------------------------------------------------------------------ #
     # Public wiring
@@ -207,6 +229,9 @@ class NoiseManager:
         self._event_sequence.clear()
         self._obs_cache.clear()
         self._latest_step_key = None
+        self._chain_state = None
+        self._difficulty = self._sample_difficulty()
+        self._apply_difficulty_defaults()
         if plan_bundle:
             self.prepare_plan(plan_bundle.get("linear"), plan_bundle.get("resolved_entities"))
 
@@ -421,17 +446,57 @@ class NoiseManager:
             return None
         step_key = self._latest_step_key
         specs = self._specs_by_step.get(step_key) or []
+        chain_active = bool(self._chain_state and self._chain_state.get("remaining", 0) > 0)
         for spec in specs:
             if spec.triggered:
                 continue
             if not spec.accept(action):
                 continue
-            if not self._should_fire(spec):
+            force_chain = chain_active
+            if not (force_chain or self._should_fire(spec)):
                 continue
             spec.triggered = True
             spec.signature = signature
             self._active_specs[signature] = spec
             self._fired_count += 1
+            # chain handling
+            expose_flag = False
+            mode_now = self._expose_mode
+            hint_now = self._expose_hint
+            if force_chain:
+                self._chain_state["remaining"] = max(
+                    0, int(self._chain_state.get("remaining", 0) or 0) - 1
+                )
+                expose_flag = self._chain_state["remaining"] <= 0
+                mode_now = self._chain_state.get("mode", mode_now)
+                hint_now = self._chain_state.get("hint", hint_now)
+            elif self._chain_len > 0:
+                # start a new chain
+                remaining = max(0, self._chain_len - 1)
+                self._chain_state = {
+                    "remaining": remaining,
+                    "mode": self._expose_mode,
+                    "hint": self._expose_hint,
+                }
+                expose_flag = remaining <= 0
+                mode_now = self._expose_mode
+                hint_now = self._expose_hint
+            if expose_flag:
+                spec.meta["chain_expose"] = True
+                spec.meta["expose_mode"] = mode_now
+                spec.meta["expose_hint"] = hint_now
+                self._chain_state = None
+            else:
+                spec.meta["chain_expose"] = False
+                spec.meta["expose_mode"] = mode_now
+                spec.meta["expose_hint"] = hint_now
+
+            # skip_graph mixing
+            if self._skip_graph_prob > 0:
+                roll = self.random.random()
+                if roll < _clamp_prob(self._skip_graph_prob):
+                    spec.skip_graph = True
+
             self._register_event(spec, state=state, val_extra=val_extra)
             if spec.skip_graph:
                 obs = self.render_noise_observation(spec, real_obs=None)
@@ -450,6 +515,37 @@ class NoiseManager:
     ) -> str:
         if spec is None:
             return real_obs or ""
+        expose = bool(spec.meta.get("chain_expose"))
+        mode = str(spec.meta.get("expose_mode") or "soft").lower()
+        hint_flag = bool(spec.meta.get("expose_hint"))
+
+        def _with_hint(text: str) -> str:
+            if not hint_flag:
+                return text
+            suffix = "\n[noise-ended: consider alternate path]"
+            return (text or "") + suffix
+
+        if expose:
+            if mode == "real":
+                return _with_hint(real_obs or "")
+            if mode == "hard":
+                base = "ERROR: dead_end\nNo promising relations; try another path."
+                return _with_hint(base)
+            # soft: 空心/轻提示
+            if real_obs:
+                # 仅保留头几行，移除 samples/registry，提示无进展
+                lines = []
+                for ln in (real_obs.splitlines() if real_obs else []):
+                    if ln.strip().startswith(("Samples:", "Set Registry:", "Hop results", "Members")):
+                        continue
+                    lines.append(ln)
+                    if len(lines) >= 3:
+                        break
+                base = "\n".join(lines).strip() or "Observation: no promising results; try another path."
+            else:
+                base = "Observation: no promising results; try another path."
+            return _with_hint(base)
+
         if real_obs is None:
             return self._render_fake_observation(spec)
         return self._render_injected_observation(real_obs, spec, raw_obs=raw_obs)
@@ -552,6 +648,55 @@ class NoiseManager:
         if kind is None:
             return self._base_prob
         return self._per_kind_prob.get(_safe_lower(kind), self._base_prob)
+
+    def _sample_difficulty(self) -> Optional[str]:
+        if not self._difficulty_dist:
+            return None
+        items = list(self._difficulty_dist.items())
+        total = sum(max(float(v), 0.0) for _, v in items)
+        if total <= 0:
+            return None
+        r = self.random.random() * total
+        acc = 0.0
+        for name, val in items:
+            acc += max(float(val), 0.0)
+            if r <= acc:
+                return str(name)
+        return items[-1][0] if items else None
+
+    def _apply_difficulty_defaults(self) -> None:
+        if not self._difficulty:
+            return
+        preset = self._difficulty_presets.get(self._difficulty)
+        if not isinstance(preset, dict):
+            return
+        # chain_len as range
+        cl = preset.get("chain_len")
+        if isinstance(cl, (list, tuple)) and len(cl) == 2:
+            lo, hi = cl
+            try:
+                lo = int(lo)
+                hi = int(hi)
+                if hi < lo:
+                    lo, hi = hi, lo
+                self._chain_len = self.random.randint(lo, hi)
+            except Exception:
+                pass
+        elif isinstance(cl, (int, float)):
+            self._chain_len = int(cl)
+        # expose
+        em = preset.get("expose_mode")
+        if isinstance(em, str):
+            self._expose_mode = em.strip().lower() or self._expose_mode
+        eh = preset.get("expose_hint")
+        if eh is not None:
+            self._expose_hint = bool(eh)
+        # skip_graph probability
+        sgp = preset.get("skip_graph_prob")
+        try:
+            self._skip_graph_prob = float(sgp)
+        except Exception:
+            pass
 
     def _choose_bucket(self, kind: str, candidates: List[str]) -> str:
         kind_key = _safe_lower(kind)
@@ -955,6 +1100,9 @@ class NoiseManager:
                 "element": spec.element.to_preview() if spec.element else None,
                 "relation": spec.relation,
                 "feature": spec.feature,
+                "chain_expose": spec.meta.get("chain_expose"),
+                "expose_mode": spec.meta.get("expose_mode"),
+                "expose_hint": spec.meta.get("expose_hint"),
             },
             "pending": True,
         }

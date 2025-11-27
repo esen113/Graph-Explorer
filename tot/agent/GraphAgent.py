@@ -364,6 +364,36 @@ class GraphAgent:
         self._relation_filter_log_path: Optional[str] = None
         self._relation_filter_dropped: Dict[str, List[Dict[str, Any]]] = {}
         self.relation_filter_future_hops = int(os.getenv("TOT_REL_FILTER_FUTURE_HOPS", "6"))
+        # Expand/pin controls
+        self._obs_by_step: Dict[int, str] = {}
+        self._step_delta: Dict[int, str] = {}
+        self._pinned_steps: Dict[int, Optional[int]] = {}
+        self._pinned_order: List[int] = []
+        self._expanded_nodes: Dict[Tuple[int, str], Optional[int]] = {}
+        self._expanded_order: List[Tuple[int, str]] = []
+        self._dropped_relations: Dict[Tuple[int, str], List[Tuple[str, str]]] = {}
+        self.expand_ttl = int(os.getenv("TOT_EXPAND_TTL_STEPS", "0"))  # 0 = no expiry
+        self.expand_max_steps = int(os.getenv("TOT_EXPAND_MAX_STEPS", "5"))
+        self.expand_max_nodes = int(os.getenv("TOT_EXPAND_MAX_NODES", "5"))
+        self.expand_max_relations = int(os.getenv("TOT_EXPAND_MAX_RELS", "50"))
+        # Noise manager (optional)
+        noise_profile = getattr(args, "noise_profile", None) or {}
+        if noise_profile:
+            try:
+                from .noise_manager import NoiseManager
+
+                self.noise_mgr = NoiseManager(
+                    profile=noise_profile,
+                    gfunc=None,  # late bind after graph setup
+                    retriever=None,
+                    stage_detector=None,
+                    log_fn=self._log,
+                )
+            except Exception as exc:
+                logger.warning("NoiseManager init failed: %s", exc)
+                self.noise_mgr = None
+        else:
+            self.noise_mgr = None
         hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
         env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
         if env_hide is not None:
@@ -432,6 +462,13 @@ class GraphAgent:
             from .graph_funcs import graph_funcs
 
             self.gfunc = graph_funcs(self.graph)
+
+        # Bind noise manager handles after graph/retriever ready
+        if getattr(self, "noise_mgr", None):
+            try:
+                self.noise_mgr._refresh_handles(gfunc=self.gfunc, retriever=self.retriever, stage_detector=self.detector)
+            except Exception as exc:
+                logger.warning("NoiseManager refresh handles failed: %s", exc)
 
         instr_text = (self.prompt_instruction or "").strip()
         self.prompt_instruction_block = f"{instr_text}\n\n" if instr_text else ""
@@ -1715,7 +1752,7 @@ class GraphAgent:
                     "System: PLAN COMPLETE — output exactly ONE Finish JSON now.\n"
                     "No other actions. No 'Thought:' line. No extra text."
                 )
-            allowed = "RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
+            allowed = "RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Expand | Finish"
             return (
                 "System: Output exactly ONE Action JSON on a single line. Do not write any 'Thought:' line.\n"
                 "[CONTRACT–ACTION]\n"
@@ -1794,7 +1831,7 @@ class GraphAgent:
             return base + "\n\nThought: "
 
         if phase == "reflection_action":
-            allowed = "RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish"
+            allowed = "RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Expand | Finish"
             base = (
                 "System: Output exactly ONE corrected Action JSON on a single line.\n"
                 "[CONTRACT–REFLECTION–ACTION]\n"
@@ -1951,6 +1988,13 @@ class GraphAgent:
             "reflect_prev_thought": self._reflect_prev_thought,
         }
         info["meta"] = copy.deepcopy(getattr(self, "_last_action_meta", None))
+        if getattr(self, "noise_mgr", None):
+            try:
+                noise_info = self.noise_mgr.consume_step_info()
+                if noise_info:
+                    info["noise"] = noise_info
+            except Exception as exc:
+                self._log("noise", f"consume_step_info fail: {exc}")
 
         return StepOutcome(
             prompt=prompt or "",
@@ -2104,6 +2148,15 @@ class GraphAgent:
         self._reflect_base_node = None
         self._reflect_anchor_node = None
         self._stage_idx_before = self._cur_stage_idx()
+
+        if getattr(self, "noise_mgr", None):
+            try:
+                self.noise_mgr.start_episode(
+                    question=question,
+                    plan_bundle=plan_bundle,
+                )
+            except Exception as exc:
+                self._log("noise", f"noise_mgr.start_episode failed: {exc}")
 
         prompt = self.current_prompt()
         outcome = self._mk_out(
@@ -2443,6 +2496,9 @@ class GraphAgent:
                 lines.append(f"Action: {self._last_action_json}")
                 lines.append(f"Observation: {ob}")
                 delta_inc = "\n".join(lines)
+                if hasattr(self, "_step_no"):
+                    self._obs_by_step[self._step_no] = ob
+                    self._step_delta[self._step_no] = delta_inc
 
                 child = SearchNode(
                     base_state,
@@ -2450,6 +2506,7 @@ class GraphAgent:
                     attach_parent.depth + 1,
                     attach_parent,
                     backbone_log=stage_for_child.static_backbone + stage_for_child.dynamic_log,
+                    step_no=getattr(self, "_step_no", None),
                 )
                 child.last_action = aobj
                 child.finished = done
@@ -3057,6 +3114,8 @@ class GraphAgent:
                         }
                         self._log_relation_filter_event(event)
                         cur_step = getattr(self, "_step_no", None)
+                        key = (cur_step, node_id)
+                        self._dropped_relations[key] = dropped
                         for rel in dropped:
                             self._relation_filter_recent_drops.append(
                                 {"rel": rel, "node_id": node_id, "step": cur_step}
@@ -3087,6 +3146,179 @@ class GraphAgent:
             }
             self._log_relation_filter_event(event)
 
+    # ---------------- Expand helpers ----------------
+    def _expire_expansions(self, current_step: Optional[int]) -> None:
+        if not current_step or current_step <= 0:
+            return
+        if self.expand_ttl <= 0:
+            return
+        ttl = self.expand_ttl
+        # pinned steps
+        new_order = []
+        for step in self._pinned_order:
+            exp = self._pinned_steps.get(step)
+            if exp is not None and exp <= current_step - ttl:
+                self._pinned_steps.pop(step, None)
+                continue
+            new_order.append(step)
+        self._pinned_order = new_order
+        # expanded nodes
+        new_node_order: List[Tuple[int, str]] = []
+        for key in self._expanded_order:
+            exp = self._expanded_nodes.get(key)
+            if exp is not None and exp <= current_step - ttl:
+                self._expanded_nodes.pop(key, None)
+                continue
+            new_node_order.append(key)
+        self._expanded_order = new_node_order
+
+    def _enforce_expand_limits(self) -> None:
+        max_steps = max(self.expand_max_steps, 0)
+        if max_steps and len(self._pinned_steps) > max_steps:
+            while len(self._pinned_steps) > max_steps and self._pinned_order:
+                victim = self._pinned_order.pop(0)
+                self._pinned_steps.pop(victim, None)
+        max_nodes = max(self.expand_max_nodes, 0)
+        if max_nodes and len(self._expanded_nodes) > max_nodes:
+            while len(self._expanded_nodes) > max_nodes and self._expanded_order:
+                victim = self._expanded_order.pop(0)
+                self._expanded_nodes.pop(victim, None)
+
+    def _handle_expand_action(self, action: dict, st: dict) -> Tuple[str, bool, None, int, bool, list]:
+        args = action.get("args") or {}
+        raw_steps = args.get("step_ids") or []
+        raw_nodes = args.get("node_ids") or []
+        cur_step = getattr(self, "_step_no", None)
+        self._expire_expansions(cur_step)
+
+        pinned_added: List[int] = []
+        expanded_added: List[Tuple[int, str]] = []
+
+        step_ids: List[int] = []
+        for s in raw_steps:
+            try:
+                step_ids.append(int(s))
+            except Exception:
+                continue
+        for sid in step_ids:
+            if sid in self._obs_by_step:
+                if sid not in self._pinned_steps:
+                    self._pinned_order.append(sid)
+                    pinned_added.append(sid)
+                self._pinned_steps[sid] = cur_step if self.expand_ttl > 0 else None
+
+        node_ids: List[str] = [str(n) for n in raw_nodes if str(n)]
+        if node_ids:
+            for (step, nid), rels in self._dropped_relations.items():
+                if nid in node_ids and rels:
+                    key = (step, nid)
+                    if key not in self._expanded_nodes:
+                        self._expanded_order.append(key)
+                        expanded_added.append(key)
+                    self._expanded_nodes[key] = cur_step if self.expand_ttl > 0 else None
+
+        self._enforce_expand_limits()
+        st.pop("last_err_code", None)
+
+        parts = []
+        if pinned_added:
+            parts.append(f"pinned steps={sorted(pinned_added)}")
+        if expanded_added:
+            parts.append(
+                "expanded nodes="
+                + ", ".join(f"(step={s},node={n})" for s, n in expanded_added)
+            )
+        if not parts:
+            parts.append("no-op")
+        obs_text = "Expand applied: " + "; ".join(parts)
+        return (obs_text, False, None, 0, False, [])
+
+    def _render_history_with_expand(
+        self,
+        node: "SearchNode",
+        token_limit: Optional[int] = None,
+        fallback_ctx: Optional[str] = None,
+    ) -> Optional[str]:
+        if not node:
+            return fallback_ctx
+        # 如果没有任何 pin/展开，直接用原上下文
+        if not (self._pinned_steps or self._expanded_nodes):
+            return fallback_ctx
+
+        self._expire_expansions(getattr(self, "_step_no", None))
+
+        blocks: List[Tuple[Optional[int], str]] = []
+        cur = node
+        while cur:
+            if cur.delta:
+                step = getattr(cur, "step_no", None)
+                text = cur.delta
+                extras: List[str] = []
+                if step is not None:
+                    for (s, nid), rels in self._dropped_relations.items():
+                        if s == step and (s, nid) in self._expanded_nodes:
+                            rels_to_show = rels
+                            if self.expand_max_relations > 0:
+                                rels_to_show = rels[: self.expand_max_relations]
+                            rel_line = ", ".join(rel for rel, _ in rels_to_show)
+                            extras.append(f"[Expanded relations] node={nid}: {rel_line}")
+                if extras:
+                    text = text + "\n" + "\n".join(extras)
+                blocks.append((step, text))
+            cur = cur.parent
+        blocks.reverse()
+        if not blocks:
+            return fallback_ctx
+
+        enc = getattr(getattr(self, "llm", None), "enc", None)
+
+        def _measure(s: str) -> int:
+            try:
+                return len(enc.encode(s)) if enc else len(s)
+            except Exception:
+                return len(s)
+
+        cpt = float(getattr(getattr(self, "stage_mgr", None), "_avg_chars_per_tok", 3.5))
+        if token_limit and token_limit > 0:
+            char_budget = int(max(token_limit * cpt, token_limit))
+        else:
+            char_budget = MAX_BACKBONE_CHARS
+
+        pinned_set = set(self._pinned_steps.keys())
+        ordered = []
+        total = 0
+
+        for step, text in blocks:
+            if step in pinned_set:
+                ordered.append((step, text, True))
+                total += _measure(text)
+        for step, text in blocks:
+            if step in pinned_set:
+                continue
+            ordered.append((step, text, False))
+
+        selected: List[Tuple[Optional[int], str]] = []
+        running = 0
+        for step, text, is_pinned in ordered:
+            cost = _measure(text)
+            if is_pinned:
+                selected.append((step, text))
+                running += cost
+                continue
+            if char_budget > 0 and running + cost > char_budget and pinned_set:
+                continue
+            selected.append((step, text))
+            running += cost
+            if char_budget > 0 and running >= char_budget:
+                break
+
+        # 保持原顺序（按 blocks 的先后）
+        order_map: Dict[Optional[int], int] = {}
+        for idx, (step, _) in enumerate(blocks):
+            if step not in order_map:
+                order_map[step] = idx
+        selected.sort(key=lambda x: order_map.get(x[0], 0))
+        return "\n".join(text for _, text in selected)
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
         Candidates:
@@ -3830,6 +4062,7 @@ class GraphAgent:
                 "Union",
                 "Intersect",
                 "Diff",
+                "Expand",
                 "Finish",
             }
             if k in allowed and isinstance(v, dict):
@@ -4170,6 +4403,7 @@ class GraphAgent:
         if not hasattr(self, "_step_no"):
             self._step_no = 0
         self._step_no += 1
+        self._expire_expansions(self._step_no)
 
         action_orig_for_echo = copy.deepcopy(action)
         action = _canon_action(action)
@@ -4196,7 +4430,7 @@ class GraphAgent:
             args_local["reverse"] = bool(args_local.get("reverse", False))
 
         # -------- ① 生成规范化签名 --------
-        sig_for_dedupe = self._canon_action_signature(fn, args_local, st)
+        sig_for_dedupe = self._canon_action_signature(fn, args_local, st) if fn != "Expand" else None
         # 记录“显示用”的原样 JSON（与正常输出完全一致的键顺序与紧凑分隔）
         try:
             pretty_action = json.dumps(
@@ -4210,20 +4444,72 @@ class GraphAgent:
             self._sig2pretty[sig_for_dedupe] = pretty_action
 
         # --- ② 重复检测（仅拦截“曾经成功过”的动作） ---
-        if sig_for_dedupe in self.executed_actions:
+        if sig_for_dedupe and sig_for_dedupe in self.executed_actions:
             st["last_err_code"] = "duplicate_action"
             obs_text = self._error("duplicate_action")
             self._log("action", f"step={self._step_no} {fn} ERROR duplicate_action")
             return (obs_text, False, None, 0, False, [])
 
+        if fn == "Expand":
+            return self._handle_expand_action(action, st)
+
         # ------- 扩展图函数：非核心动作统一走动态分发 -------
         if fn not in {"RetrieveNode", "Hop", "NodeFeature", "Finish"}:
+            # Noise check before dynamic exec
+            if getattr(self, "noise_mgr", None):
+                try:
+                    spec = self.noise_mgr.match(
+                        action,
+                        phase=phase_name,
+                        signature=sig_for_dedupe or "",
+                        state=st,
+                        val_extra=val_extra,
+                        step_idx=getattr(self, "_step_no", None),
+                    )
+                except Exception as exc:
+                    spec = None
+                    self._log("noise", f"match fail: {exc}")
+            else:
+                spec = None
+
+            # Skip graph path
+            if spec and spec.skip_graph:
+                obs_text = self.noise_mgr.render_noise_observation(spec, real_obs=None)
+                st.pop("last_err_code", None)
+                return (obs_text, False, None, 0, True, [])
+
             dyn_res = self._exec_dynamic(fn, args_local, st, sig_for_dedupe, action)
             if dyn_res is not None:
+                # Inject noise if applicable
+                if spec:
+                    try:
+                        obs_text, dn, an, _, prog, _ = dyn_res
+                        obs_text = self.noise_mgr.inject(
+                            obs_text,
+                            spec,
+                            action=action,
+                            state=st,
+                            raw_obs=obs_text,
+                        )
+                        dyn_res = (obs_text, dn, an, _, prog, _)
+                    except Exception as exc:
+                        self._log("noise", f"inject fail: {exc}")
                 return dyn_res
 
         # -------- ③ 再做参数验证 --------
         ok, err, val_extra = self._validate(fn, args_local, st)
+        # Noise: ensure specs ready for this step
+        if getattr(self, "noise_mgr", None) and not err:
+            try:
+                step_ctx = self.detector.current_step() if (self.detector and self.detector.enabled) else None
+                self.noise_mgr.ensure_step_material(
+                    phase=phase_name,
+                    step_ctx=step_ctx,
+                    state=st,
+                    step_idx=getattr(self, "_step_no", None),
+                )
+            except Exception as exc:
+                self._log("noise", f"ensure_step_material fail: {exc}")
         if not ok:
             # --- 定制 no_such_neighbor 提示 -----------------
             if err == "no_such_neighbor":
@@ -4353,6 +4639,37 @@ class GraphAgent:
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
                     self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
             return (obs_text, False, None, len(pairs), progress, new_types)
+
+        # Noise: try match spec for core actions
+        noise_spec = None
+        if getattr(self, "noise_mgr", None):
+            try:
+                step_ctx = self.detector.current_step() if (self.detector and self.detector.enabled) else None
+                self.noise_mgr.ensure_step_material(
+                    phase=phase_name,
+                    step_ctx=step_ctx,
+                    state=st,
+                    step_idx=getattr(self, "_step_no", None),
+                )
+                noise_spec = self.noise_mgr.match(
+                    action,
+                    phase=phase_name,
+                    signature=sig_for_dedupe or "",
+                    state=st,
+                    val_extra=val_extra,
+                    step_idx=getattr(self, "_step_no", None),
+                )
+                if noise_spec:
+                    self._last_action_meta = {"noise_sig": noise_spec.signature, "skip_graph": noise_spec.skip_graph}
+            except Exception as exc:
+                self._log("noise", f"noise match fail: {exc}")
+                noise_spec = None
+
+        # Skip graph if spec requires
+        if noise_spec and noise_spec.skip_graph:
+            obs_text = self.noise_mgr.render_noise_observation(noise_spec, real_obs=None)
+            st.pop("last_err_code", None)
+            return (obs_text, False, None, 0, True, [])
 
         if fn == "Hop":
             rel = args_local.get("rel", "")
@@ -4652,16 +4969,10 @@ class GraphAgent:
                 ok_cnt += 1
             if ok_cnt == 0:
                 st["last_err_code"] = "value_missing"
-                return (
-                    "ERROR: value_missing\n" + "\n".join(lines),
-                    False,
-                    None,
-                    0,
-                    False,
-                    [],
-                )
-            raw_obs = "NodeFeature results:\n" + "\n".join(lines)
-            obs_text = self._wrap_observation(st, raw_obs)
+                obs_text = "ERROR: value_missing\n" + "\n".join(lines)
+            else:
+                raw_obs = "NodeFeature results:\n" + "\n".join(lines)
+                obs_text = self._wrap_observation(st, raw_obs)
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
@@ -4695,6 +5006,18 @@ class GraphAgent:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
                     self.stage_mgr.stack[-1].executed_actions.add(sig_for_dedupe)
+            # Inject noise if any
+            if noise_spec:
+                try:
+                    obs_text = self.noise_mgr.inject(
+                        obs_text,
+                        noise_spec,
+                        action=action,
+                        state=st,
+                        raw_obs=raw_obs if ok_cnt > 0 else obs_text,
+                    )
+                except Exception as exc:
+                    self._log("noise", f"inject fail: {exc}")
             return (obs_text, False, None, 0, False, [])
 
         if fn == "Finish":
@@ -4813,7 +5136,7 @@ class GraphAgent:
                 "Rules:",
                 "- Output exactly one JSON object on a single line (no code fences, no extra prose).",
                 '- Use double quotes only; "args" must be an object.',
-                "- Allowed names: RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Finish.",
+                "- Allowed names: RetrieveNode | ForwardHop | ReverseHop | NodeFeature | Filter | OrderBy | TopK | Union | Intersect | Diff | Expand | Finish.",
                 "- Make the smallest change needed; do not repeat a previous action signature.",
             ]
             return "\n".join(lines)
@@ -4945,12 +5268,17 @@ class GraphAgent:
                     reason_line = next((l for l in lines if l.lower().startswith("reason")), "")
                 delta_inc = f"[Reflection] {reason_line}\nAction: {action_json_line}\nObservation: {ob2}"
 
+            if hasattr(self, "_step_no"):
+                self._obs_by_step[self._step_no] = ob2
+                self._step_delta[self._step_no] = delta_inc
+
             child = SearchNode(
                 new_st,
                 delta_inc,
                 parent_for_reflection.depth + 1,
                 parent_for_reflection,
                 backbone_log=stage.static_backbone + stage.dynamic_log,
+                step_no=getattr(self, "_step_no", None),
             )
             child.last_action = new_a
             child.finished = dn2
