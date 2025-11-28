@@ -1232,10 +1232,20 @@ class NoiseManager:
                 lines[idx] = header + line.split(":", 1)[-1]
                 break
 
-        # Append a noisy candidate to make difference visible, but keep GT candidates intact
+        # Append/insert a noisy candidate to make difference visible, but keep GT candidates intact
         if elem is not None:
-            lines.append(self._format_candidate_line(elem))
-            lines.append(self._format_feature_line(elem))
+            insert_idx = None
+            cand_idxs = [i for i, ln in enumerate(lines) if ln.startswith("[") and "]" in ln]
+            if cand_idxs:
+                # choose position among candidates (including end)
+                pos = self.random.randint(0, len(cand_idxs))
+                insert_idx = cand_idxs[pos] if pos < len(cand_idxs) else cand_idxs[-1] + 1
+            if insert_idx is None or insert_idx > len(lines):
+                lines.append(self._format_candidate_line(elem))
+                lines.append(self._format_feature_line(elem))
+            else:
+                lines.insert(insert_idx, self._format_candidate_line(elem))
+                lines.insert(insert_idx + 1, self._format_feature_line(elem))
         return "\n".join(lines)
 
     def _inject_node_feature(self, obs: str, spec: NoiseActionSpec) -> str:

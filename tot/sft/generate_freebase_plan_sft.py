@@ -934,7 +934,6 @@ class PlanRollout:
             )
 
             last_obs = obs_noisy
-            self._sync_sets_from_agent()
             last_step = step
             last_step_idx = idx
 
