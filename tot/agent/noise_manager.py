@@ -24,6 +24,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import random
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -191,6 +192,8 @@ class NoiseManager:
         # chain noise state: {"remaining": int, "mode": str, "hint": bool}
         self._chain_state: Optional[Dict[str, Any]] = None
         self._difficulty: Optional[str] = None
+        self._rel_synonyms_path = self.profile.get("rel_synonyms_file") or "tot/ontology/fb_synonyms.jsonl"
+        self._rel_synonyms: Dict[str, List[str]] = self._load_rel_synonyms(self._rel_synonyms_path)
 
     # ------------------------------------------------------------------ #
     # Public wiring
@@ -402,6 +405,8 @@ class NoiseManager:
                 rel_candidates.extend(relations.get(key) or [])
             rel_candidates = sorted(set(rel_candidates))
             if rel_candidates:
+                relation = self._pick_synonym_rel(target_rel, rel_candidates)
+            if relation is None and rel_candidates:
                 relation = self._pick_similar_rel(target_rel, rel_candidates)
             # Avoid non-ambiguous/no-op noise
             if target_rel and (not relation or relation == target_rel):
@@ -850,6 +855,69 @@ class NoiseManager:
                 except Exception:
                     out[key] = state[key]
         return out
+
+    def _load_rel_synonyms(self, path: str) -> Dict[str, List[str]]:
+        table: Dict[str, List[str]] = {}
+        if not path:
+            return table
+        try:
+            candidates = []
+            if os.path.isabs(path):
+                candidates.append(path)
+            else:
+                candidates.append(os.path.join(os.getcwd(), path))
+                mod_dir = os.path.dirname(__file__)
+                candidates.append(os.path.join(mod_dir, "..", "..", path))
+            abspath = None
+            for p in candidates:
+                p_norm = os.path.abspath(p)
+                if os.path.isfile(p_norm):
+                    abspath = p_norm
+                    break
+            if abspath is None:
+                logger.debug("rel_synonyms file not found at %s", path)
+                return table
+            with open(abspath, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if obj.get("mode") != "relation":
+                        continue
+                    src = obj.get("source")
+                    alt = obj.get("alt")
+                    if not src or not alt:
+                        continue
+                    src_s = str(src).strip()
+                    alt_s = str(alt).strip()
+                    if not src_s or src_s == alt_s:
+                        continue
+                    table.setdefault(src_s, []).append(alt_s)
+            logger.info("loaded %d rel synonyms from %s", sum(len(v) for v in table.values()), abspath)
+        except Exception as e:
+            logger.warning("failed to load rel_synonyms from %s: %s", path, e)
+        return table
+
+    def _pick_synonym_rel(self, target: Optional[str], candidates: List[str]) -> Optional[str]:
+        if not target:
+            return None
+        tgt = str(target).strip()
+        alts = self._rel_synonyms.get(tgt, [])
+        if not alts:
+            return None
+        cand_set = set(candidates)
+        for alt in alts:
+            if not alt or alt == tgt:
+                continue
+            if alt not in cand_set:
+                # Allow using synonym even if not in initial candidates
+                cand_set.add(alt)
+            return alt
+        return None
 
     def _make_element_from_graph(self, node_id: str, label: str = "") -> Optional[NoiseElement]:
         graph_index = getattr(self.gfunc, "graph_index", None)
