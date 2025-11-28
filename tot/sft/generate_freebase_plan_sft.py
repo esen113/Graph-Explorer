@@ -1397,7 +1397,20 @@ class PlanRollout:
         return text
 
     def _wrap_thought(self, text: str, hint: Optional[str] = None) -> str:
+        # Guard: ensure textual thought even if caller passes non-string.
+        if isinstance(text, (dict, list)):
+            try:
+                text = json.dumps(text, ensure_ascii=False)
+            except Exception:
+                text = str(text)
         clean = (text or "").strip()
+        # Strip any existing 'Thought:' prefix to avoid double-wrapping.
+        low = clean.lower()
+        if low.startswith("thought:"):
+            clean = clean[len("thought:") :].lstrip(" :")
+        # If the content still looks like raw JSON/dict, fallback to a safe sentence.
+        if clean.startswith("{") or clean.startswith("["):
+            clean = "Execute the planned action to continue solving the question."
         if not clean:
             clean = "Execute the planned action to continue solving the question."
         if hint:
@@ -1814,7 +1827,7 @@ class PlanRollout:
         combined = " ".join(sentences).strip()
         summary = self._ensure_sentence(text or fallback)
         self._history_summaries.append(summary)
-        return self._wrap_thought(combined)
+        return combined
 
     def _build_ambiguous_thought(self, step: Dict[str, Any], action: Dict[str, Any], noise_meta: Dict[str, Any]) -> Optional[str]:
         """Build an ambiguous thought mentioning two plausible choices (current vs alternative)."""
