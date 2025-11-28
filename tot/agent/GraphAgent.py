@@ -5041,8 +5041,25 @@ class GraphAgent:
 
     def _reflection_thought_prompt(self, node: SearchNode, fail_action: dict, obs: str, attempt: int) -> str:
         """反思（上半步）：只要 Thought 一行。主体信息沿用旧版。"""
-        last_choices = node.state.get("last_valid_obs", "")
-        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
+        history = (node.scratchpad or "").strip()
+        if not history:
+            last_act_raw = node.state.get("last_action_echo") or node.state.get("last_action") or self._last_action_json or ""
+            last_obs_fallback = node.state.get("last_observation") or self._last_observation or ""
+            parts = []
+            if last_act_raw:
+                if isinstance(last_act_raw, dict):
+                    try:
+                        parts.append(f"Action: {json.dumps(last_act_raw, ensure_ascii=False)}")
+                    except Exception:
+                        parts.append(f"Action: {last_act_raw}")
+                else:
+                    parts.append(f"Action: {last_act_raw}")
+            if last_obs_fallback:
+                parts.append(f"Observation: {last_obs_fallback}")
+            history = "\n".join(parts)
+
+        last_choices = node.state.get("last_valid_obs", "") or node.state.get("last_observation", "")
+        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in history else ""
         last_rec = node.state.get("last_action_echo") or node.state.get("last_action", {})
         last_valid = json.dumps(last_rec, ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
@@ -5058,7 +5075,7 @@ class GraphAgent:
         )
 
         big_scratch = (
-            node.scratchpad
+            history
             + f"\nLatest-Observation:\n{obs}"
             + last_choices_block
             + "\n"
@@ -5076,8 +5093,25 @@ class GraphAgent:
         prev_reflection_thought: str,
     ) -> str:
         """反思（下半步）：只要 JSON，一行。把上一条反思 Thought 拼进上下文。"""
-        last_choices = node.state.get("last_valid_obs", "")
-        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
+        history = (node.scratchpad or "").strip()
+        if not history:
+            last_act_raw = node.state.get("last_action_echo") or node.state.get("last_action") or self._last_action_json or ""
+            last_obs_fallback = node.state.get("last_observation") or self._last_observation or ""
+            parts = []
+            if last_act_raw:
+                if isinstance(last_act_raw, dict):
+                    try:
+                        parts.append(f"Action: {json.dumps(last_act_raw, ensure_ascii=False)}")
+                    except Exception:
+                        parts.append(f"Action: {last_act_raw}")
+                else:
+                    parts.append(f"Action: {last_act_raw}")
+            if last_obs_fallback:
+                parts.append(f"Observation: {last_obs_fallback}")
+            history = "\n".join(parts)
+
+        last_choices = node.state.get("last_valid_obs", "") or node.state.get("last_observation", "")
+        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in history else ""
         last_rec = node.state.get("last_action_echo") or node.state.get("last_action", {})
         last_valid = json.dumps(last_rec, ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
@@ -5103,7 +5137,7 @@ class GraphAgent:
         )
 
         big_scratch = (
-            node.scratchpad
+            history
             + f"\nLatest-Observation:\n{obs}"
             + last_choices_block
             + "\n"
@@ -5141,8 +5175,25 @@ class GraphAgent:
             ]
             return "\n".join(lines)
 
-        last_choices = node.state.get("last_valid_obs", "")
-        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in node.scratchpad else ""
+        history = (node.scratchpad or "").strip()
+        if not history:
+            last_act_raw = node.state.get("last_action_echo") or node.state.get("last_action") or self._last_action_json or ""
+            last_obs_fallback = node.state.get("last_observation") or self._last_observation or ""
+            parts = []
+            if last_act_raw:
+                if isinstance(last_act_raw, dict):
+                    try:
+                        parts.append(f"Action: {json.dumps(last_act_raw, ensure_ascii=False)}")
+                    except Exception:
+                        parts.append(f"Action: {last_act_raw}")
+                else:
+                    parts.append(f"Action: {last_act_raw}")
+            if last_obs_fallback:
+                parts.append(f"Observation: {last_obs_fallback}")
+            history = "\n".join(parts)
+
+        last_choices = node.state.get("last_valid_obs", "") or node.state.get("last_observation", "")
+        last_choices_block = f"\nLatest-Valid-Choices:\n{last_choices}" if last_choices and last_choices not in history else ""
         last_rec = node.state.get("last_action_echo") or node.state.get("last_action", {})
         last_valid = json.dumps(last_rec, ensure_ascii=False)
         failed_act = json.dumps(fail_action, ensure_ascii=False)
@@ -5177,7 +5228,7 @@ class GraphAgent:
         prompt = header
 
         big_scratch = (
-            node.scratchpad
+            history
             + f"\nLatest-Observation:\n{obs}"
             + last_choices_block
             + "\n[Reflection]\n"

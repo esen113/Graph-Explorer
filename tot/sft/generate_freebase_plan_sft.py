@@ -780,6 +780,19 @@ class PlanRollout:
                 last_step_idx_local = idx
             return clean_obs_by_step, step_records, obs
 
+        def _strip_reflection(text: Optional[str]) -> Optional[str]:
+            """Drop reflection/validation blocks from a prompt-like text."""
+            if not isinstance(text, str):
+                return text
+            lower = text.lower()
+            marker_idx = lower.find("[reflection]")
+            if marker_idx != -1:
+                return text[:marker_idx].rstrip()
+            marker_idx = lower.find("\n[reflection]")
+            if marker_idx != -1:
+                return text[:marker_idx].rstrip()
+            return text
+
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
@@ -848,7 +861,7 @@ class PlanRollout:
             self._append_sft_record(
                 step_index=idx,
                 phase="thought",
-                state=last_obs,
+                state=_strip_reflection(last_obs),
                 action_text=thought,
                 step_kind=step.get("kind"),
             )
@@ -874,7 +887,7 @@ class PlanRollout:
             self._append_sft_record(
                 step_index=idx,
                 phase="action",
-                state=last_obs,
+                state=_strip_reflection(last_obs),
                 action_text=action_text,
                 step_kind=step.get("kind"),
                 action_json=action,
@@ -910,7 +923,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=idx + 1000,
                         phase="action",
-                        state=clean_ob or obs_noisy,
+                        state=_strip_reflection(clean_ob or obs_noisy),
                         action_text=json.dumps(expand_action, ensure_ascii=False),
                         step_kind="expand",
                         action_json=expand_action,
@@ -926,8 +939,8 @@ class PlanRollout:
                 step=step,
                 action=action,
                 thought=thought,
-                state_before=last_obs,
-                next_state=obs_noisy,
+                state_before=_strip_reflection(last_obs),
+                next_state=_strip_reflection(obs_noisy),
                 reward=rec.get("reward", 0.0),
                 done=rec.get("done", False),
                 info=noise_info or {},
