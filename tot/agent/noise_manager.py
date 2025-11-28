@@ -497,13 +497,18 @@ class NoiseManager:
             expose_flag = False
             mode_now = self._expose_mode
             hint_now = self._expose_hint
+            chain_pos = 0
+            chain_total = self._chain_len if self._chain_len > 0 else 1
             if force_chain:
+                chain_pos = int(self._chain_state.get("pos", 0)) + 1
                 self._chain_state["remaining"] = max(
                     0, int(self._chain_state.get("remaining", 0) or 0) - 1
                 )
                 expose_flag = self._chain_state["remaining"] <= 0
                 mode_now = self._chain_state.get("mode", mode_now)
                 hint_now = self._chain_state.get("hint", hint_now)
+                chain_total = int(self._chain_state.get("total", chain_total))
+                self._chain_state["pos"] = chain_pos
             elif self._chain_len > 0:
                 # start a new chain
                 remaining = max(0, self._chain_len - 1)
@@ -511,6 +516,8 @@ class NoiseManager:
                     "remaining": remaining,
                     "mode": self._expose_mode,
                     "hint": self._expose_hint,
+                    "pos": 0,
+                    "total": self._chain_len,
                 }
                 expose_flag = remaining <= 0
                 mode_now = self._expose_mode
@@ -519,17 +526,24 @@ class NoiseManager:
                 spec.meta["chain_expose"] = True
                 spec.meta["expose_mode"] = mode_now
                 spec.meta["expose_hint"] = hint_now
+                spec.meta["chain_pos"] = chain_pos
+                spec.meta["chain_total"] = chain_total
                 self._chain_state = None
             else:
                 spec.meta["chain_expose"] = False
                 spec.meta["expose_mode"] = mode_now
                 spec.meta["expose_hint"] = hint_now
+                spec.meta["chain_pos"] = chain_pos
+                spec.meta["chain_total"] = chain_total
 
             # skip_graph mixing
             if self._skip_graph_prob > 0:
                 roll = self.random.random()
                 if roll < _clamp_prob(self._skip_graph_prob):
                     spec.skip_graph = True
+            # For observation-only hop noise, keep real execution
+            if spec.action_name == "Hop":
+                spec.skip_graph = False
 
             self._register_event(spec, state=state, val_extra=val_extra)
             if spec.skip_graph:
@@ -1201,30 +1215,27 @@ class NoiseManager:
         return "\n".join(lines)
 
     def _inject_hop_union(self, obs: str, spec: NoiseActionSpec) -> str:
-        elem = spec.element
-        if elem is None:
-            return obs
+        """
+        Observation-only hop noise:
+        - chain_pos == 0: keep GT candidates, append one noisy candidate, header shows noisy rel.
+        - chain_pos > 0 and not expose: header shows noisy rel; keep GT candidates; optionally append noisy candidate.
+        - expose handled upstream.
+        """
         lines = obs.splitlines()
-        union_idx = None
-        for idx, line in enumerate(lines):
-            if line.strip().lower().startswith("union"):
-                union_idx = idx
-                break
-        if union_idx is None:
-            return obs
-        for idx in range(union_idx + 1, len(lines)):
-            if lines[idx].startswith("[") and "]" in lines[idx]:
-                lines[idx] = self._format_candidate_line(elem)
-                if idx + 1 < len(lines):
-                    indent = lines[idx + 1][: len(lines[idx + 1]) - len(lines[idx + 1].lstrip())]
-                    if lines[idx + 1].strip().startswith("features="):
-                        lines[idx + 1] = indent + self._format_feature_line(elem).strip()
-                break
+        chain_pos = int(spec.meta.get("chain_pos") or 0)
+        elem = spec.element
+
+        # Replace header rel for display
         header = f"Hop results via rel={spec.relation or '(noise)'}"
         for idx, line in enumerate(lines):
             if line.startswith("Hop results via rel="):
                 lines[idx] = header + line.split(":", 1)[-1]
                 break
+
+        # Append a noisy candidate to make difference visible, but keep GT candidates intact
+        if elem is not None:
+            lines.append(self._format_candidate_line(elem))
+            lines.append(self._format_feature_line(elem))
         return "\n".join(lines)
 
     def _inject_node_feature(self, obs: str, spec: NoiseActionSpec) -> str:

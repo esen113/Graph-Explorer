@@ -694,7 +694,7 @@ class PlanRollout:
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         # Helper: single rollout (no logging), optional noise toggle
-        def _rollout(plan_steps: List[Dict[str, Any]], *, enable_noise: bool, record: bool) -> Dict[int, str]:
+        def _rollout(plan_steps: List[Dict[str, Any]], *, enable_noise: bool, record: bool) -> Tuple[Dict[int, str], List[Dict[str, Any]], str]:
             if getattr(self.agent, "noise_mgr", None):
                 self.agent.noise_mgr.enabled = enable_noise
             obs, info, done, _ = self.env.reset(
@@ -706,6 +706,7 @@ class PlanRollout:
             clean_obs_by_step: Dict[int, str] = {}
             last_step_local: Optional[Dict[str, Any]] = None
             last_step_idx_local = -1
+            step_records: List[Dict[str, Any]] = []
             for idx, step in enumerate(plan_steps):
                 if done:
                     break
@@ -735,6 +736,20 @@ class PlanRollout:
                 step_no = getattr(self.agent, "_step_no", None)
                 if isinstance(step_no, int):
                     clean_obs_by_step[step_no] = next_obs
+                step_records.append(
+                    {
+                        "step_index": idx,
+                        "step_no": step_no,
+                        "step": step,
+                        "state_before": state_before_action,
+                        "action": action,
+                        "reward": reward,
+                        "done": done,
+                        "info": step_info,
+                        "obs_after": next_obs,
+                        "thought": thought,
+                    }
+                )
                 if record:
                     self._append_sft_record(
                         step_index=idx,
@@ -763,7 +778,7 @@ class PlanRollout:
                 self._sync_sets_from_agent()
                 last_step_local = step
                 last_step_idx_local = idx
-            return clean_obs_by_step
+            return clean_obs_by_step, step_records, obs
 
         obs = self.env.obs
         info = self.env.info
@@ -802,109 +817,123 @@ class PlanRollout:
                 self.uid_to_set.setdefault(uid_str.upper(), prod_str)
             self.uid_to_set.setdefault(f"ret:{uid_str}", prod_str)
 
-        # clean pass (no noise)
-        clean_obs_by_step = _rollout(plan_steps, enable_noise=False, record=False)
-        # noisy pass (recorded)
+        # clean pass (no noise), collect full traces
+        clean_obs_by_step, clean_steps, clean_final_obs = _rollout(plan_steps, enable_noise=False, record=False)
+
+        # noisy synthesis pass using clean traces; do not re-execute GT
         if getattr(self.agent, "noise_mgr", None):
             self.agent.noise_mgr.enabled = True
-        obs, info, done, _ = self.env.reset(
-            question=self.question,
-            answer=self.answer,
-            qid=self.qid,
-            sample="epoch",
-        )
+            # re-start episode to reset chain state
+            try:
+                self.agent.noise_mgr.start_episode(question=self.question, plan_bundle={"linear": plan_steps, "resolved_entities": None})
+            except Exception:
+                pass
+
+        self._history_summaries.clear()
+        last_obs = clean_steps[0]["state_before"] if clean_steps else clean_final_obs
         last_step: Optional[Dict[str, Any]] = None
         last_step_idx = -1
-        self._history_summaries.clear()
-        for idx, step in enumerate(plan_steps):
-            if done:
+        for rec in clean_steps:
+            idx = rec["step_index"]
+            step = rec["step"]
+            if rec.get("done"):
                 break
-            action = self._materialise_action(step)
-            if action is None:
-                logging.warning("skip step uid=%s kind=%s (unsupported)", step.get("uid"), step.get("kind"))
-                continue
+            action = rec["action"]
+            step_no = rec.get("step_no")
             thought_hint = None
             if getattr(self.agent, "noise_mgr", None) and getattr(self.agent.noise_mgr, "enabled", False):
-                thought_hint = "If stuck or observations look off, consider Expand(step_ids=...) to revisit earlier context."
+                thought_hint = "If I get stuck or observations look off, I'll consider an Expand step to revisit earlier context."
             thought = self._wrap_thought(self._generate_thought(step, action), hint=thought_hint)
-            needs_thought = not done and (info or {}).get("phase") == "thought"
-            thought_rec_idx: Optional[int] = None
-            if needs_thought:
-                thought_rec_idx = len(self.records)
-                self._append_sft_record(
-                    step_index=idx,
-                    phase="thought",
-                    state=obs,
-                    action_text=thought,
-                    step_kind=step.get("kind"),
-                )
-            if not done:
-                obs, info, done = ensure_action_phase(self.env, thought)
-            if done:
-                break
-            state_before_action = obs
+            # record thought
+            self._append_sft_record(
+                step_index=idx,
+                phase="thought",
+                state=last_obs,
+                action_text=thought,
+                step_kind=step.get("kind"),
+            )
+
+            # build noisy observation based on clean
+            obs_clean_after = rec["obs_after"]
+            obs_noisy = obs_clean_after
+            noise_info = None
+            nmgr = getattr(self.agent, "noise_mgr", None)
+            if nmgr and getattr(nmgr, "enabled", False):
+                try:
+                    # prepare material for this step
+                    nmgr.ensure_step_material("action", step, step_idx=step_no)
+                    sig = f"synth:{step_no if step_no is not None else idx}"
+                    spec = nmgr.match(action, phase="action", signature=sig, state=None, step_idx=step_no)
+                    if spec:
+                        obs_noisy = nmgr.render_noise_observation(spec, real_obs=obs_clean_after, raw_obs=obs_clean_after)
+                    noise_info = nmgr.consume_step_info()
+                except Exception as e:
+                    logging.debug("noise synth failed at step %s: %s", idx, e)
+
             action_text = json.dumps(action, ensure_ascii=False)
-            next_obs, reward, done, step_info = self.env.step(action)
             self._append_sft_record(
                 step_index=idx,
                 phase="action",
-                state=state_before_action,
+                state=last_obs,
                 action_text=action_text,
                 step_kind=step.get("kind"),
                 action_json=action,
-                reward=reward,
-                done=done,
-                err_code=step_info.get("err_code"),
-                meta=step_info.get("meta"),
+                reward=rec.get("reward", 0.0),
+                done=rec.get("done", False),
+                err_code=None,
+                meta=(noise_info or {}),
             )
-            obs, info = next_obs, step_info
-            # 检测噪声暴露，插入 Expand（使用 clean obs）
-            noise_info = (info or {}).get("noise") if isinstance(info, dict) else None
-            if noise_info and thought_rec_idx is not None and thought_rec_idx < len(self.records):
+
+            # insert Expand on chain_expose
+            if isinstance(noise_info, dict):
                 events = noise_info.get("events") or []
                 meta = (events[0] or {}).get("meta") if events else None
-                if isinstance(meta, dict):
+                if meta:
                     alt_thought = self._build_ambiguous_thought(step, action, meta)
                     if alt_thought:
                         try:
-                            self.records[thought_rec_idx]["action"] = alt_thought
+                            self.records[-1]["action"] = alt_thought
                         except Exception:
                             pass
-            if isinstance(noise_info, dict):
-                for ev in noise_info.get("events", []):
-                    try:
-                        meta = ev.get("meta") or {}
-                        if not meta.get("chain_expose"):
-                            continue
-                        sid = ev.get("step_idx")
-                        clean_ob = clean_obs_by_step.get(int(sid)) if sid is not None else None
-                        expand_action = {"name": "Expand", "args": {"step_ids": [sid] if sid is not None else []}}
-                        self._append_sft_record(
-                            step_index=idx + 1000,  # keep ordering after current action
-                            phase="action",
-                            state=clean_ob or next_obs,
-                            action_text=json.dumps(expand_action, ensure_ascii=False),
-                            step_kind="expand",
-                            action_json=expand_action,
-                            reward=0.0,
-                            done=False,
-                            err_code=None,
-                            meta={"noise": ev},
-                        )
-                    except Exception:
+                for ev in events:
+                    meta_ev = ev.get("meta") or {}
+                    if not meta_ev.get("chain_expose"):
                         continue
+                    sid = ev.get("step_idx")
+                    clean_ob = None
+                    try:
+                        if sid is not None:
+                            clean_ob = clean_obs_by_step.get(int(sid))
+                    except Exception:
+                        clean_ob = None
+                    expand_action = {"name": "Expand", "args": {"step_ids": [sid] if sid is not None else []}}
+                    self._append_sft_record(
+                        step_index=idx + 1000,
+                        phase="action",
+                        state=clean_ob or obs_noisy,
+                        action_text=json.dumps(expand_action, ensure_ascii=False),
+                        step_kind="expand",
+                        action_json=expand_action,
+                        reward=0.0,
+                        done=False,
+                        err_code=None,
+                        meta={"noise": ev},
+                    )
 
+            # logging
             self._write_step_log(
                 step_index=idx,
                 step=step,
                 action=action,
                 thought=thought,
-                state_before=state_before_action,
-                next_state=next_obs,
-                reward=reward,
-                done=done,
-                info=step_info,
+                state_before=last_obs,
+                next_state=obs_noisy,
+                reward=rec.get("reward", 0.0),
+                done=rec.get("done", False),
+                info=noise_info or {},
             )
+
+            last_obs = obs_noisy
             self._sync_sets_from_agent()
             last_step = step
             last_step_idx = idx
