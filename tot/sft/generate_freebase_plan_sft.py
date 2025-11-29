@@ -694,7 +694,7 @@ class PlanRollout:
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         # Helper: single rollout (no logging), optional noise toggle
-        def _rollout(plan_steps: List[Dict[str, Any]], *, enable_noise: bool, record: bool) -> Tuple[Dict[int, str], List[Dict[str, Any]], str]:
+        def _rollout(plan_steps: List[Dict[str, Any]], *, enable_noise: bool, record: bool) -> Tuple[str, Dict[int, str], List[Dict[str, Any]], str]:
             if getattr(self.agent, "noise_mgr", None):
                 self.agent.noise_mgr.enabled = enable_noise
             obs, info, done, _ = self.env.reset(
@@ -703,6 +703,7 @@ class PlanRollout:
                 qid=self.qid,
                 sample="epoch",
             )
+            init_obs = obs
             clean_obs_by_step: Dict[int, str] = {}
             last_step_local: Optional[Dict[str, Any]] = None
             last_step_idx_local = -1
@@ -778,7 +779,7 @@ class PlanRollout:
                 self._sync_sets_from_agent()
                 last_step_local = step
                 last_step_idx_local = idx
-            return clean_obs_by_step, step_records, obs
+            return init_obs, clean_obs_by_step, step_records, obs
 
         def _strip_reflection(text: Optional[str]) -> Optional[str]:
             """Drop reflection/validation blocks from a prompt-like text."""
@@ -831,7 +832,7 @@ class PlanRollout:
             self.uid_to_set.setdefault(f"ret:{uid_str}", prod_str)
 
         # clean pass (no noise), collect full traces
-        clean_obs_by_step, clean_steps, clean_final_obs = _rollout(plan_steps, enable_noise=False, record=False)
+        init_obs, clean_obs_by_step, clean_steps, clean_final_obs = _rollout(plan_steps, enable_noise=False, record=False)
 
         # noisy synthesis pass using clean traces; do not re-execute GT
         if getattr(self.agent, "noise_mgr", None):
@@ -843,7 +844,8 @@ class PlanRollout:
                 pass
 
         self._history_summaries.clear()
-        last_obs = clean_steps[0]["state_before"] if clean_steps else clean_final_obs
+        # step0 thought 用真正的 reset prompt；后续仍用上一轮的 obs_noisy
+        last_obs = init_obs if clean_steps else clean_final_obs
         last_step: Optional[Dict[str, Any]] = None
         last_step_idx = -1
         for rec in clean_steps:
@@ -887,7 +889,7 @@ class PlanRollout:
             self._append_sft_record(
                 step_index=idx,
                 phase="action",
-                state=_strip_reflection(last_obs),
+                state=_strip_reflection(rec.get("state_before")),
                 action_text=action_text,
                 step_kind=step.get("kind"),
                 action_json=action,
@@ -897,6 +899,7 @@ class PlanRollout:
                 meta=(noise_info or {}),
             )
 
+            expand_actions_for_log: List[Dict[str, Any]] = []
             # insert Expand on chain_expose
             if isinstance(noise_info, dict):
                 events = noise_info.get("events") or []
@@ -913,17 +916,11 @@ class PlanRollout:
                     if not meta_ev.get("chain_expose"):
                         continue
                     sid = ev.get("step_idx")
-                    clean_ob = None
-                    try:
-                        if sid is not None:
-                            clean_ob = clean_obs_by_step.get(int(sid))
-                    except Exception:
-                        clean_ob = None
                     expand_action = {"name": "Expand", "args": {"step_ids": [sid] if sid is not None else []}}
                     self._append_sft_record(
                         step_index=idx + 1000,
                         phase="action",
-                        state=_strip_reflection(clean_ob or obs_noisy),
+                        state=_strip_reflection(obs_noisy),
                         action_text=json.dumps(expand_action, ensure_ascii=False),
                         step_kind="expand",
                         action_json=expand_action,
@@ -932,18 +929,34 @@ class PlanRollout:
                         err_code=None,
                         meta={"noise": ev},
                     )
+                    expand_actions_for_log.append(expand_action)
 
             # logging
+            if noise_info or expand_actions_for_log:
+                next_state_for_log: Any = {
+                    "clean_next_state": _strip_reflection(obs_clean_after),
+                    "noisy_next_state": _strip_reflection(obs_noisy),
+                }
+                if expand_actions_for_log:
+                    next_state_for_log["expand_actions"] = expand_actions_for_log
+            else:
+                next_state_for_log = _strip_reflection(obs_clean_after)
+
+            log_info = noise_info or {}
+            if expand_actions_for_log:
+                log_info = dict(log_info or {})
+                log_info["expand_actions"] = expand_actions_for_log
+
             self._write_step_log(
                 step_index=idx,
                 step=step,
                 action=action,
                 thought=thought,
                 state_before=_strip_reflection(last_obs),
-                next_state=_strip_reflection(obs_noisy),
+                next_state=next_state_for_log,
                 reward=rec.get("reward", 0.0),
                 done=rec.get("done", False),
-                info=noise_info or {},
+                info=log_info,
             )
 
             last_obs = obs_noisy
