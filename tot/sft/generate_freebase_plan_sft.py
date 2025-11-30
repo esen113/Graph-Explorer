@@ -948,6 +948,7 @@ class PlanRollout:
 
         # ACTION
         info_after = rec.info_after if isinstance(rec.info_after, dict) else {}
+        action_idx = logical_idx
         self._append_sft_record(
             step_index=logical_idx,
             phase='action',
@@ -961,6 +962,18 @@ class PlanRollout:
             meta=info_after.get('meta'),
         )
         logical_idx += 1
+        # Log text file for this action using display obs (clean)
+        self._write_step_log(
+            step_index=action_idx,
+            step=rec.plan_step,
+            action=rec.action_gt_json,
+            thought=rec.thought_text,
+            state_before=rec.obs_action_prompt,
+            next_state=rec.obs_after,
+            reward=rec.reward,
+            done=rec.done,
+            info=info_after,
+        )
         return logical_idx
 
     def _emit_chain_start_step(
@@ -995,6 +1008,7 @@ class PlanRollout:
 
         # ACTION：仍然监督 GT action_json
         info_after = rec.info_after if isinstance(rec.info_after, dict) else {}
+        action_idx = logical_idx
         self._append_sft_record(
             step_index=logical_idx,
             phase='action',
@@ -1016,6 +1030,19 @@ class PlanRollout:
                 next_obs_display = noise_mgr.rewrite_obs_with_noise_start(rec=rec, spec=spec)
             except Exception:
                 next_obs_display = rec.obs_after
+
+        # Log text file for this action using noisy display obs
+        self._write_step_log(
+            step_index=action_idx,
+            step=rec.plan_step,
+            action=rec.action_gt_json,
+            thought=noisy_thought,
+            state_before=rec.obs_action_prompt,
+            next_state=next_obs_display,
+            reward=rec.reward,
+            done=rec.done,
+            info=info_after,
+        )
 
         return logical_idx, next_obs_display
 
@@ -1057,6 +1084,7 @@ class PlanRollout:
 
         # ACTION：仍然是 GT
         info_after = rec.info_after if isinstance(rec.info_after, dict) else {}
+        action_idx = logical_idx
         self._append_sft_record(
             step_index=logical_idx,
             phase='action',
@@ -1079,6 +1107,19 @@ class PlanRollout:
             except Exception:
                 next_obs_display = rec.obs_after
 
+        # Log text file for this action using noisy display obs
+        self._write_step_log(
+            step_index=action_idx,
+            step=rec.plan_step,
+            action=rec.action_gt_json,
+            thought=noisy_thought,
+            state_before=rec.obs_action_prompt,
+            next_state=next_obs_display,
+            reward=rec.reward,
+            done=rec.done,
+            info=info_after,
+        )
+
         return logical_idx, next_obs_display
 
     def _emit_chain_last_step(
@@ -1096,7 +1137,7 @@ class PlanRollout:
         chain_len = int(getattr(spec, 'length', 1))
 
         # 1) 先输出链尾本身（和 body 类似）
-        logical_idx, _ = self._emit_chain_body_step(
+        logical_idx, next_obs_display = self._emit_chain_body_step(
             logical_idx,
             rec_last,
             spec,
@@ -2402,11 +2443,12 @@ def main() -> None:
         noise_profile = {
             "enabled": True,
             "prob": p,
-            "per_kind": {"hop": p, "node_feature": p, "retrieve": p},
+            "per_kind": {"hop": p},  # 只对 hop 生效
             "chain_len": int(args.noise_chain_len),
             "expose_mode": args.noise_expose_mode,
             "expose_hint": bool(args.noise_expose_hint),
             "skip_graph_prob": 0.0,  # 仅注入，不伪造
+            "rel_synonyms_file": "tot/ontology/fb_synonyms.jsonl",
         }
     agent = build_agent(args.dataset_name, data_dir, hide_plan_hints=args.hide_plan_in_prompt, noise_profile=noise_profile)
     if args.plan_retrieve_use_mid:

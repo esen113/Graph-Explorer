@@ -395,86 +395,47 @@ class NoiseManager:
         if not action_name:
             return []
 
+        # episode 级别上限仍然保留
         if self._episode_cap and self._fired_count >= self._episode_cap:
             return []
 
-        nodes: Dict[str, List[NoiseElement]] = material.get("nodes", {})
-        available_buckets = [b for b, vals in nodes.items() if vals]
-        if not available_buckets:
-            return []
+        context = material.get("context", {}) or {}
 
-        # Prefer semantic bucket when we want GT-adjacent ambiguity.
-        bucket = "semantic" if "semantic" in available_buckets else self._choose_bucket(kind, available_buckets)
-        elements = nodes.get(bucket, [])
-        if not elements:
-            return []
-
-        relations = material.get("relations", {})
-        features = material.get("features", {})
-
-        relation = None
+        # Hop：只用同义词映射，找不到就不产噪声
         if action_name == "Hop":
-            target_rel = material.get("context", {}).get("target_relation")
-            rel_candidates: List[str] = []
-            for key in ("semantic", bucket, "structural", "random"):
-                rel_candidates.extend(relations.get(key) or [])
-            rel_candidates = sorted(set(rel_candidates))
-            if rel_candidates:
-                relation = self._pick_synonym_rel(target_rel, rel_candidates)
-            if relation is None and rel_candidates:
-                relation = self._pick_similar_rel(target_rel, rel_candidates)
-            # Avoid non-ambiguous/no-op noise
-            if target_rel and (not relation or relation == target_rel):
+            target_rel = context.get("target_relation")
+            relation = self._pick_synonym_rel(target_rel, [])
+            if not target_rel or not relation or relation == target_rel:
                 return []
+            bucket = "synonym"
+            skip_graph = False  # 展示噪声，不跳过真实执行
+            reveal_step = self._compute_reveal_step(step_idx)
 
-        feature = None
-        if action_name == "NodeFeature":
-            target_feat = (material.get("context", {}) or {}).get("target_attr") or (material.get("context", {}) or {}).get("target_feature")
-            feat_candidates: List[str] = []
-            for key in ("semantic", bucket, "structural", "random"):
-                feat_candidates.extend(features.get(key) or [])
-            feat_candidates = sorted(set(feat_candidates))
-            if feat_candidates:
-                feature = self._pick_similar_feat(target_feat, feat_candidates)
-            if target_feat and (not feature or feature == target_feat):
-                return []
+            spec = NoiseActionSpec(
+                action_name=action_name,
+                phase=phase,
+                step_idx=step_idx,
+                step_uid=context.get("step_uid"),
+                noise_type=bucket,
+                skip_graph=skip_graph,
+                reveal_step=reveal_step,
+                cover_fields=["relations"],
+                context=context,
+                element=None,
+                relation=relation,
+                feature=None,
+                meta={
+                    "kind": kind,
+                    "prob": self._prob_for_kind(kind),
+                    "anchor_id": context.get("anchor_id"),
+                    "target_relation": target_rel,
+                    "target_feature": context.get("target_attr"),
+                },
+            )
+            return [spec]
 
-        # Pick an element, preferring one that is actually reachable via the alt relation/feature.
-        element: Optional[NoiseElement] = None
-        anchor_id = material.get("context", {}).get("anchor_id")
-        if action_name == "Hop" and anchor_id and relation:
-            alt_nodes = self._neighbors_for_relation(anchor_id, relation)
-            if alt_nodes:
-                nid = self.random.choice(alt_nodes)
-                element = self._make_element_from_graph(str(nid), label=bucket)
-        if element is None:
-            element = self.random.choice(elements)
-
-        skip_graph = self._should_skip(kind, bucket)
-        reveal_step = self._compute_reveal_step(step_idx)
-
-        spec = NoiseActionSpec(
-            action_name=action_name,
-            phase=phase,
-            step_idx=step_idx,
-            step_uid=material.get("context", {}).get("step_uid"),
-            noise_type=bucket,
-            skip_graph=skip_graph,
-            reveal_step=reveal_step,
-            cover_fields=(["relations"] if action_name == "Hop" else ["features"] if action_name == "NodeFeature" else ["nodes"]),
-            context=material.get("context", {}),
-            element=element,
-            relation=relation,
-            feature=feature,
-            meta={
-                "kind": kind,
-                "prob": self._prob_for_kind(kind),
-                "anchor_id": material.get("context", {}).get("anchor_id"),
-                "target_relation": material.get("context", {}).get("target_relation"),
-                "target_feature": (material.get("context", {}) or {}).get("target_attr"),
-            },
-        )
-        return [spec]
+        # NodeFeature / 其它动作：当前不产噪声
+        return []
 
     # ------------------------------------------------------------------ #
     # Matching & rendering
