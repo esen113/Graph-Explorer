@@ -866,6 +866,11 @@ class PlanRollout:
                     logical_idx, rec, spec, clean_records, rec_by_step, last_display_obs
                 )
 
+        # 补充一份可读性更高的全量日志（含反思/Expand），方便对照 JSONL
+        self._write_full_transcript()
+        # 每条逻辑样本也输出单独的 text，覆盖反思/Expand 等合成步骤
+        self._write_record_logs()
+
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         """两阶段 rollout：
 
@@ -2170,6 +2175,91 @@ class PlanRollout:
             f"Phase after: {info.get('phase')}",
         ]
         fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
+
+    def _write_full_transcript(self) -> None:
+        """Dump a human-friendly transcript for the whole question (包含噪声链/Expand)."""
+        qdir = self._ensure_question_dir()
+        if qdir is None or not self.records:
+            return
+        path = qdir / "full_trace.txt"
+
+        def _safe_json(obj: Any) -> str:
+            try:
+                return json.dumps(obj, ensure_ascii=False)
+            except Exception:
+                return str(obj)
+
+        lines: List[str] = [f"QID: {self.qid}", f"Question: {self.question}", ""]
+        records = sorted(self.records, key=lambda r: (r.get("step_index", -1), str(r.get("phase"))))
+        for rec in records:
+            idx = rec.get("step_index")
+            phase = rec.get("phase")
+            kind = rec.get("step_kind")
+            lines.append(f"Step {idx} [{phase}] kind={kind}")
+            state = rec.get("state") or ""
+            if state:
+                lines.append("State:")
+                lines.append(str(state))
+            action = rec.get("action") or ""
+            if phase == "action" and isinstance(rec.get("action_json"), dict):
+                action = _safe_json(rec.get("action_json"))
+            label = "Thought" if phase == "thought" else "Action"
+            lines.append(f"{label}: {action}")
+            if phase == "action":
+                if "reward" in rec:
+                    lines.append(f"Reward: {rec.get('reward')}")
+                if "done" in rec:
+                    lines.append(f"Done: {rec.get('done')}")
+                if "err_code" in rec:
+                    lines.append(f"Err code: {rec.get('err_code')}")
+            lines.append("-" * 40)
+
+        path.write_text("\n".join(str(l) for l in lines).rstrip() + "\n", encoding="utf-8")
+
+    def _write_record_logs(self) -> None:
+        """为每条 record 生成单独的文本，方便逐步对照 JSONL。"""
+        qdir = self._ensure_question_dir()
+        if qdir is None or not self.records:
+            return
+
+        def _safe_json(obj: Any) -> str:
+            try:
+                return json.dumps(obj, ensure_ascii=False)
+            except Exception:
+                return str(obj)
+
+        for rec in self.records:
+            idx = int(rec.get("step_index", -1))
+            phase = str(rec.get("phase") or "unknown")
+            fname = qdir / f"step_{idx:03d}_{phase}.txt"
+            lines = [
+                f"Question: {self.question}",
+                f"Step index: {idx}",
+                f"Phase: {phase}",
+                f"Step kind: {rec.get('step_kind')}",
+            ]
+            if "plan_step_total" in rec:
+                lines.append(f"Plan step total: {rec.get('plan_step_total')}")
+            lines.append("")
+            lines.append("State:")
+            lines.append(str(rec.get("state") or ""))
+            lines.append("")
+            label = "Thought" if phase == "thought" else "Action"
+            action_line = rec.get("action")
+            if phase == "action" and isinstance(rec.get("action_json"), dict):
+                action_line = _safe_json(rec.get("action_json"))
+            lines.append(f"{label}: {action_line}")
+            if phase == "action":
+                if "reward" in rec:
+                    lines.append(f"Reward: {rec.get('reward')}")
+                if "done" in rec:
+                    lines.append(f"Done: {rec.get('done')}")
+                if "err_code" in rec:
+                    lines.append(f"Err code: {rec.get('err_code')}")
+            lines.append("")
+            if "meta" in rec:
+                lines.append(f"Meta: {_safe_json(rec.get('meta'))}")
+            fname.write_text("\n".join(str(l) for l in lines).rstrip() + "\n", encoding="utf-8")
 
 
 def main() -> None:
