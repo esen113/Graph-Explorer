@@ -99,6 +99,21 @@ class NoiseActionSpec:
         return _canon_action_name(action.get("name")) == self.action_name
 
 
+@dataclass
+class NoiseChainSpec:
+    """Light-weight description of a single noisy branch over the GT plan.
+
+    The chain is defined in terms of planner step indices (0-based).
+    """
+
+    start_step: int                 # index k in plan_linear
+    length: int                     # L >= 1, number of hops in the noisy branch (including tail)
+    expose_mode: str                # "hard" | "strip" | "real" | "soft"
+    expose_hint: bool               # whether to append an explicit hint when exposing
+    rel_noise_for_steps: Dict[int, str]  # logical step index -> noisy relation id
+    expose_error_block: Optional[str] = None  # optional pre-formatted error scaffold
+
+
 class NoiseManager:
     """Coordinator for noise injection."""
 
@@ -711,6 +726,323 @@ class NoiseManager:
             lines.append(ln)
         return "\n".join(lines).strip()
 
+    # ------------------------------------------------------------------ #
+    # SFT-oriented helpers: plan-level noise chains & text rewrites
+    # ------------------------------------------------------------------ #
+    def plan_noise_chains(self, clean_records: Iterable[Any]) -> List[NoiseChainSpec]:
+        """Plan at most one noisy branch over a clean GT trajectory.
+
+        Parameters
+        ----------
+        clean_records:
+            Iterable of per-step records produced by the SFT generator. Each
+            record is expected to expose at least:
+              - ``plan_step``: the original planner step (dict with ``"kind"``)
+              - ``step_no`` (optional): index in the planner; if absent we use
+                the enumerate index.
+
+        Returns
+        -------
+        List[NoiseChainSpec]
+            Either empty (no chain) or a single chain spec.
+        """
+        if not self.enabled:
+            return []
+
+        records = list(clean_records or [])
+        if not records:
+            return []
+
+        # Decide desired chain length (in hops). We treat a value <=1 as
+        # "depth-2" (one GT hop + one noisy hop) for robustness.
+        max_chain_len = int(self._chain_len or 0)
+        if max_chain_len <= 1:
+            max_chain_len = 2
+
+        n = len(records)
+
+        def _get_step(i: int) -> Tuple[int, Dict[str, Any], Any]:
+            rec = records[i]
+            step_no = getattr(rec, "step_no", i)
+            step_ctx = getattr(rec, "plan_step", None)
+            if step_ctx is None and isinstance(rec, dict):
+                step_ctx = rec.get("plan_step") or rec.get("step")
+            if not isinstance(step_ctx, dict):
+                step_ctx = {}
+            return int(step_no), step_ctx, rec
+
+        # Helper to check whether planner step at i is a Hop step.
+        def _is_hop(i: int) -> bool:
+            _, step_ctx, _ = _get_step(i)
+            kind = str(step_ctx.get("kind") or "").lower()
+            return kind == "hop"
+
+        # Helper to pick a noisy relation for a given Hop step.
+        def _pick_noise_rel(i: int) -> Optional[str]:
+            step_no, step_ctx, _ = _get_step(i)
+            try:
+                material = self.prepare_noise_material(step_ctx, state=None, step_idx=step_no)
+                if not material:
+                    return None
+                specs = self.build_noise_actions(material, phase="action", step_idx=step_no)
+            except Exception:
+                return None
+            if not specs:
+                return None
+            # Prefer the first spec that actually proposes an alternative relation.
+            for spec in specs:
+                rel = getattr(spec, "relation", None)
+                if rel:
+                    return str(rel)
+            return None
+
+        # 1) pick the earliest Hop step that has at least one more Hop after it
+        start_idx: Optional[int] = None
+        for i in range(n):
+            if not _is_hop(i):
+                continue
+            if i + 1 >= n:
+                continue
+            if not _is_hop(i + 1):
+                continue
+            start_idx = i
+            break
+
+        if start_idx is None:
+            return []
+
+        # 2) grow the chain forward from start_idx+1 while we can find alt rels.
+        body_max = min(max_chain_len - 1, n - start_idx - 1)
+        rel_noise_for_steps: Dict[int, str] = {}
+        body_indices: List[int] = []
+
+        for offset in range(1, body_max + 1):
+            j = start_idx + offset
+            if not _is_hop(j):
+                break
+            rel_noise = _pick_noise_rel(j)
+            if not rel_noise:
+                break
+            step_no, _, _ = _get_step(j)
+            rel_noise_for_steps[step_no] = rel_noise
+            body_indices.append(step_no)
+
+        # Require at least one noisy Hop beyond the GT entry hop.
+        if not body_indices:
+            return []
+
+        # Anchor our chain in planner step indices.
+        start_step_no, _, _ = _get_step(start_idx)
+        length = 1 + len(body_indices)
+
+        spec = NoiseChainSpec(
+            start_step=start_step_no,
+            length=length,
+            expose_mode=self._expose_mode or "hard",
+            expose_hint=bool(self._expose_hint),
+            rel_noise_for_steps=rel_noise_for_steps,
+        )
+        return [spec]
+
+    def rewrite_obs_with_noise_start(self, rec: Any, spec: NoiseChainSpec) -> str:
+        """Rewrite the observation after the GT entry hop (step k).
+
+        We keep the real observation content but append a lightweight hint that
+        foregrounds the first noisy relation in the chain.
+        """
+        obs_after = getattr(rec, "obs_after", "") or ""
+        step_no = getattr(rec, "step_no", None)
+        if step_no is None:
+            return obs_after
+
+        next_step_no = step_no + 1
+        noisy_rel = spec.rel_noise_for_steps.get(next_step_no)
+        if not noisy_rel:
+            return obs_after
+
+        # Try to recover the GT relation for more natural phrasing.
+        action = getattr(rec, "action_gt_json", None)
+        rel_gt = None
+        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
+            rel_gt = (action.get("args") or {}).get("rel")
+
+        hint = f"[branch] There are multiple plausible relations here; I will first follow `{noisy_rel}`"
+        if rel_gt and rel_gt != noisy_rel:
+            hint += f" instead of the original `{rel_gt}`"
+        hint += " and later Expand back if this path looks wrong."
+
+        parts = [obs_after.rstrip(), "", hint]
+        return "\n".join(p for p in parts if p).rstrip()
+
+    def rewrite_obs_with_noise_body(self, rec: Any, spec: NoiseChainSpec, offset: int) -> str:
+        """Rewrite observations along the noisy branch (steps k+1..k+L-1)."""
+        obs_after = getattr(rec, "obs_after", "") or ""
+        step_no = getattr(rec, "step_no", None)
+        if step_no is None:
+            return obs_after
+
+        noisy_rel = spec.rel_noise_for_steps.get(step_no)
+        if not noisy_rel:
+            return obs_after
+
+        action = getattr(rec, "action_gt_json", None)
+        rel_gt = None
+        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
+            rel_gt = (action.get("args") or {}).get("rel")
+
+        base = obs_after
+        # Lightly strip the GT relation mention so the text looks consistent
+        # with the noisy branch.
+        if rel_gt and rel_gt != noisy_rel:
+            try:
+                base = self._strip_tokens_from_obs(obs_after, [str(rel_gt)])
+            except Exception:
+                base = obs_after
+
+        line = (
+            f"[branch] Continue exploring relation `{noisy_rel}`; if this branch ends in an error or empty set, "
+            f"I should Expand and try another relation."
+        )
+        parts = [base.rstrip(), "", line]
+        return "\n".join(p for p in parts if p).rstrip()
+
+    def build_error_observation(self, rec_last: Any, spec: NoiseChainSpec) -> str:
+        """Construct a hard-error style exposure for the tail of the noisy chain."""
+        obs_after = getattr(rec_last, "obs_after", "") or ""
+        step_no = getattr(rec_last, "step_no", None)
+
+        noisy_rel = None
+        if step_no is not None:
+            noisy_rel = spec.rel_noise_for_steps.get(step_no)
+
+        action_gt = getattr(rec_last, "action_gt_json", None)
+        failed_action = None
+        if isinstance(action_gt, dict):
+            failed_action = json.loads(json.dumps(action_gt))
+            try:
+                args = dict(failed_action.get("args") or {})
+                if noisy_rel:
+                    args["rel"] = noisy_rel
+                failed_action["args"] = args
+            except Exception:
+                pass
+
+        last_json_text = ""
+        failed_json_text = ""
+        try:
+            if isinstance(action_gt, dict):
+                last_json_text = json.dumps(action_gt, ensure_ascii=False)
+        except Exception:
+            last_json_text = ""
+        try:
+            if isinstance(failed_action, dict):
+                failed_json_text = json.dumps(failed_action, ensure_ascii=False)
+        except Exception:
+            failed_json_text = ""
+
+        lines = [obs_after.rstrip(), ""]
+        lines.append("[noise-error] The branch I followed seems to lead to a dead end.")
+        if last_json_text:
+            lines.append(f"Last valid Action JSON (display only): {last_json_text}")
+        if failed_json_text:
+            lines.append(f"Failed Action JSON (display only): {failed_json_text}")
+        if noisy_rel:
+            lines.append(f"Error: got an empty or inconsistent result when following relation `{noisy_rel}`.")
+        else:
+            lines.append("Error: got an empty or inconsistent result when following this branch.")
+        if spec.expose_hint:
+            start_step = spec.start_step
+            lines.append(f"Hint: Expand back to step {start_step} and try the alternative GT relation.")
+        return "\n".join(l for l in lines if l).rstrip()
+
+    def build_strip_observation(self, rec_last: Any, spec: NoiseChainSpec) -> str:
+        """Strip noisy hints from the observation to make it look like a dead end."""
+        obs_after = getattr(rec_last, "obs_after", "") or ""
+        step_no = getattr(rec_last, "step_no", None)
+
+        tokens: List[str] = []
+        if step_no is not None:
+            noisy_rel = spec.rel_noise_for_steps.get(step_no)
+            if noisy_rel:
+                tokens.append(str(noisy_rel))
+
+        stripped = obs_after
+        try:
+            if tokens:
+                stripped = self._strip_tokens_from_obs(obs_after, tokens)
+        except Exception:
+            stripped = obs_after
+
+        if spec.expose_hint:
+            stripped = (
+                stripped.rstrip()
+                + "\n\n[hint] This branch looks uninformative; consider going back and exploring a different relation."
+            ).lstrip()
+        return stripped
+
+    def build_chain_start_thought(self, rec: Any, spec: NoiseChainSpec, base_thought: str) -> str:
+        """Wrap the clean thought at step k with a hint about the upcoming branch."""
+        text = (base_thought or "").strip()
+        noisy_rel = spec.rel_noise_for_steps.get(spec.start_step + 1, "")
+
+        if not noisy_rel:
+            return text
+
+        suffix = (
+            f" I can see multiple plausible relations here; I'll first follow `{noisy_rel}` and if that leads to a dead end, "
+            f"I will Expand back to this step and try an alternative."
+        )
+        return (text + " " + suffix).strip()
+
+    def build_chain_body_thought(self, rec: Any, spec: NoiseChainSpec, offset: int, base_thought: str) -> str:
+        """Describe continuing along the noisy branch."""
+        text = (base_thought or "").strip()
+        step_no = getattr(rec, "step_no", None)
+        noisy_rel = spec.rel_noise_for_steps.get(step_no, "") if step_no is not None else ""
+
+        if not noisy_rel:
+            return text
+
+        suffix = (
+            f" I am continuing along the branch that uses relation `{noisy_rel}` to see whether it reaches entities "
+            f"that help answer the question."
+        )
+        return (text + " " + suffix).strip()
+
+    def build_reflection_thought(self, rec_last: Any, spec: NoiseChainSpec) -> str:
+        """Explain why the noisy branch is being abandoned and an Expand is needed."""
+        step_no = getattr(rec_last, "step_no", spec.start_step)
+        chain_rels = [rel for _, rel in sorted(spec.rel_noise_for_steps.items())]
+        rel_desc = ", ".join(f"`{r}`" for r in chain_rels) if chain_rels else "this alternative relation"
+        return (
+            f"Thought: After following the noisy branch using {rel_desc}, the candidates at step {step_no} look empty "
+            f"or inconsistent. This suggests the branch is wrong; I should Expand back to step {spec.start_step} and "
+            f"try the original GT relation instead."
+        )
+
+    def build_expand_action(self, spec: NoiseChainSpec) -> Dict[str, Any]:
+        """Display-only Expand action JSON (no actual env step)."""
+        return {
+            "name": "Expand",
+            "args": {
+                "step_ids": [int(spec.start_step)],
+            },
+        }
+
+    def build_expand_action_prompt(self, o_err: str) -> str:
+        """Wrap ``o_err`` in an ACTION-style prompt for the SFT generator.
+
+        We deliberately keep this generic; it does not need to be parsed by the
+        live GraphAgent, only to serve as a realistic context for the SFT
+        model.
+        """
+        base = (o_err or "").rstrip()
+        trailer = (
+            "\n\n[ACTION] Based on the above error analysis, call an `Expand` action that goes back to the earlier "
+            "ambiguous step."
+        )
+        return (base + trailer).lstrip()
+
     def _should_fire(self, spec: NoiseActionSpec) -> bool:
         prob = spec.meta.get("prob")
         if prob is None:
@@ -752,6 +1084,17 @@ class NoiseManager:
             if pool:
                 return self.random.choice(pool)
         return self.random.choice(cand_list)
+
+    def _map_kind_to_action(self, kind: Optional[str]) -> Optional[str]:
+        """planner step.kind -> GraphAgent 动作名."""
+        k = _safe_lower(kind or "")
+        if k == "retrieve":
+            return "RetrieveNode"
+        if k == "hop":
+            return "Hop"
+        if k in {"node_feature", "node_feature_scan"}:
+            return "NodeFeature"
+        return None
 
     def _prob_for_kind(self, kind: Optional[str]) -> float:
         if kind is None:
@@ -1315,4 +1658,4 @@ class NoiseManager:
         ev["pending"] = True
 
 
-__all__ = ["NoiseManager", "NoiseActionSpec", "NoiseElement"]
+__all__ = ["NoiseManager", "NoiseActionSpec", "NoiseElement", "NoiseChainSpec"]

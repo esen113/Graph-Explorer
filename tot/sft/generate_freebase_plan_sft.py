@@ -32,7 +32,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, NamedTuple
 
 try:  # pragma: no cover - platform-specific
     import fcntl
@@ -654,6 +654,32 @@ def topk(ids: Sequence[str], k: int) -> List[str]:
     return list(ids[:k])
 
 
+class CleanStepRecord(NamedTuple):
+    """Snapshot of a single planner step under a clean GT rollout."""
+
+    step_no: int                 # index in plan_steps
+    plan_step: Dict[str, Any]    # planner raw step (from plan_linear)
+
+    # --- THOUGHT phase (before executing action) ---
+    obs_thought: str             # env.obs at thought phase
+    info_thought: Dict[str, Any]
+    thought_text: str            # wrapped thought (已经过 _wrap_thought)
+
+    # --- ACTION prompt phase (ACTION contract prompt) ---
+    obs_action_prompt: str       # ensure_action_phase(...) 返回的 ACTION prompt
+    info_action_prompt: Dict[str, Any]
+
+    # --- ACTION execution (GT) ---
+    action_gt_json: Dict[str, Any]
+    action_gt_text: str          # json.dumps(action_gt_json)
+
+    # --- NEXT THOUGHT observation after executing GT action ---
+    obs_after: str               # env.step(action_gt_text) 之后的下一条 THOUGHT prompt
+    info_after: Dict[str, Any]
+    reward: float
+    done: bool
+
+
 class PlanRollout:
     def __init__(
         self,
@@ -692,128 +718,183 @@ class PlanRollout:
         self.sets_meta_state: Optional[Dict[str, Any]] = None
         self._history_summaries: List[str] = []
 
-    def run(self, plan_steps: List[Dict[str, Any]]) -> None:
-        # Helper: single rollout (no logging), optional noise toggle
-        def _rollout(plan_steps: List[Dict[str, Any]], *, enable_noise: bool, record: bool) -> Tuple[str, Dict[int, str], List[Dict[str, Any]], str]:
-            if getattr(self.agent, "noise_mgr", None):
-                self.agent.noise_mgr.enabled = enable_noise
-            obs, info, done, _ = self.env.reset(
-                question=self.question,
-                answer=self.answer,
-                qid=self.qid,
-                sample="epoch",
-            )
-            init_obs = obs
-            clean_obs_by_step: Dict[int, str] = {}
-            last_step_local: Optional[Dict[str, Any]] = None
-            last_step_idx_local = -1
-            step_records: List[Dict[str, Any]] = []
+    def run_clean(self, plan_steps: List[Dict[str, Any]]) -> List[CleanStepRecord]:
+        """在 env 上执行一次纯 GT rollout，收集干净轨迹，不写 SFT 记录。"""
+        env = self.env
+        clean_records: List[CleanStepRecord] = []
+
+        # 暂时关闭 GraphAgent 的 noise_mgr（如果有的话）
+        noise_mgr = getattr(self.agent, "noise_mgr", None)
+        prev_noise_enabled = getattr(noise_mgr, "enabled", False) if noise_mgr is not None else False
+        if noise_mgr is not None:
+            noise_mgr.enabled = False
+
+        try:
+            # 不再 reset，直接复用外层 reset 后的状态
+            obs = env.obs
+            info = env.info
+            done = env.done
+
             for idx, step in enumerate(plan_steps):
                 if done:
                     break
-                action = self._materialise_action(step)
-                if action is None:
-                    logging.warning("skip step uid=%s kind=%s (unsupported)", step.get("uid"), step.get("kind"))
-                    continue
-                thought_hint = None
-                if getattr(self.agent, "noise_mgr", None) and getattr(self.agent.noise_mgr, "enabled", False):
-                    thought_hint = "If I get stuck or observations look off, I'll consider an Expand step to revisit earlier context."
-                thought = self._wrap_thought(self._generate_thought(step, action), hint=thought_hint)
-                if not done and (info or {}).get("phase") == "thought":
-                    if record:
-                        self._append_sft_record(
-                            step_index=idx,
-                            phase="thought",
-                            state=obs,
-                            action_text=thought,
-                            step_kind=step.get("kind"),
-                        )
-                    obs, info, done = ensure_action_phase(self.env, thought)
+
+                # ---- THOUGHT phase ----
+                obs_th = obs
+                info_th = info or {}
+
+                # 根据 planner step 实例化 GT action
+                action_gt = self._materialise_action(step)
+                if action_gt is None:
+                    # 不支持的 step，直接结束这个 question
+                    break
+
+                # _generate_thought 已经返回带 Thought 前缀的完整文本
+                thought = self._generate_thought(step, action_gt)
+
+                # ---- 进入 ACTION 合约 prompt ----
+                obs_action_prompt, info_action_prompt, done_th = ensure_action_phase(env, thought)
+                if done_th:
+                    break
+
+                # ---- 执行 GT action ----
+                action_text = json.dumps(action_gt, ensure_ascii=False)
+                next_obs, reward, done_act, info_after = env.step(action_gt)
+
+                clean_records.append(
+                    CleanStepRecord(
+                        step_no=idx,
+                        plan_step=step,
+                        obs_thought=obs_th,
+                        info_thought=dict(info_th or {}),
+                        thought_text=thought,
+                        obs_action_prompt=obs_action_prompt,
+                        info_action_prompt=dict(info_action_prompt or {}),
+                        action_gt_json=action_gt,
+                        action_gt_text=action_text,
+                        obs_after=next_obs,
+                        info_after=dict(info_after or {}),
+                        reward=float(reward),
+                        done=bool(done_act),
+                    )
+                )
+
+                obs, info, done = next_obs, info_after, done_act
+                self._sync_sets_from_agent()
                 if done:
                     break
-                state_before_action = obs
-                action_text = json.dumps(action, ensure_ascii=False)
-                next_obs, reward, done, step_info = self.env.step(action)
-                step_no = getattr(self.agent, "_step_no", None)
-                if isinstance(step_no, int):
-                    clean_obs_by_step[step_no] = next_obs
-                step_records.append(
-                    {
-                        "step_index": idx,
-                        "step_no": step_no,
-                        "step": step,
-                        "state_before": state_before_action,
-                        "action": action,
-                        "reward": reward,
-                        "done": done,
-                        "info": step_info,
-                        "obs_after": next_obs,
-                        "thought": thought,
-                    }
-                )
-                if record:
-                    self._append_sft_record(
-                        step_index=idx,
-                        phase="action",
-                        state=state_before_action,
-                        action_text=action_text,
-                        step_kind=step.get("kind"),
-                        action_json=action,
-                        reward=reward,
-                        done=done,
-                        err_code=step_info.get("err_code"),
-                        meta=step_info.get("meta"),
-                    )
-                    self._write_step_log(
-                        step_index=idx,
-                        step=step,
-                        action=action,
-                        thought=thought,
-                        state_before=state_before_action,
-                        next_state=next_obs,
-                        reward=reward,
-                        done=done,
-                        info=step_info,
-                    )
-                obs, info = next_obs, step_info
-                self._sync_sets_from_agent()
-                last_step_local = step
-                last_step_idx_local = idx
-            return init_obs, clean_obs_by_step, step_records, obs
 
-        def _strip_reflection(text: Optional[str]) -> Optional[str]:
-            """Drop reflection/validation blocks from a prompt-like text."""
-            if not isinstance(text, str):
-                return text
-            lower = text.lower()
-            marker_idx = lower.find("[reflection]")
-            if marker_idx != -1:
-                return text[:marker_idx].rstrip()
-            marker_idx = lower.find("\n[reflection]")
-            if marker_idx != -1:
-                return text[:marker_idx].rstrip()
-            return text
+        finally:
+            # 恢复 noise 标志
+            if noise_mgr is not None:
+                noise_mgr.enabled = prev_noise_enabled
 
-        obs = self.env.obs
-        info = self.env.info
-        done = self.env.done
+        return clean_records
+
+    def build_sft_records_from_clean(
+        self,
+        clean_records: List[CleanStepRecord],
+        plan_steps: List[Dict[str, Any]],
+    ) -> None:
+        """基于干净 GT 轨迹 + NoiseManager，离线合成最终 SFT 记录。"""
+
+        self.records.clear()
         self.warning_events.clear()
+
+        if not clean_records:
+            return
+
+        noise_mgr = getattr(self.agent, 'noise_mgr', None)
+        if noise_mgr is not None:
+            # 给 NoiseManager 一份 plan bundle，供内部 relation pool / difficulty 等逻辑使用
+            try:
+                noise_mgr.start_episode(
+                    question=self.question,
+                    plan_bundle={
+                        'linear': plan_steps,
+                        'resolved_entities': getattr(self.agent, 'resolved_entities', None),
+                    },
+                )
+            except Exception:
+                # 不让噪声规划失败拖垮整条轨迹
+                logging.debug('NoiseManager.start_episode failed for qid=%s', self.qid, exc_info=True)
+
+        # 规划噪声链（每个 question 至多一条）
+        noise_specs: List[Any] = []
+        if noise_mgr is not None and getattr(noise_mgr, 'enabled', False):
+            try:
+                noise_specs = noise_mgr.plan_noise_chains(clean_records) or []
+            except Exception:
+                logging.debug('NoiseManager.plan_noise_chains failed for qid=%s', self.qid, exc_info=True)
+                noise_specs = []
+
+        # 建 index: planner step_no -> (spec, offset_in_chain)
+        noise_for_step: Dict[int, Tuple[Any, int]] = {}
+        for spec in noise_specs:
+            start = int(getattr(spec, 'start_step', 0))
+            length = int(getattr(spec, 'length', 0))
+            for offset in range(length):
+                noise_for_step[start + offset] = (spec, offset)
+
+        logical_idx = 0
+        last_display_obs: Optional[str] = None
+        rec_by_step: Dict[int, CleanStepRecord] = {rec.step_no: rec for rec in clean_records}
+
+        for rec in clean_records:
+            info = noise_for_step.get(rec.step_no)
+
+            if info is None:
+                # 不在噪声链里 → 干净 GT 步
+                logical_idx = self._emit_clean_step(logical_idx, rec, last_display_obs)
+                last_display_obs = rec.obs_after
+                continue
+
+            spec, offset = info
+            chain_len = int(getattr(spec, 'length', 0))
+
+            if offset == 0:
+                logical_idx, last_display_obs = self._emit_chain_start_step(
+                    logical_idx, rec, spec, last_display_obs
+                )
+            elif offset < chain_len - 1:
+                logical_idx, last_display_obs = self._emit_chain_body_step(
+                    logical_idx, rec, spec, offset, last_display_obs
+                )
+            else:
+                # 链尾：包含暴露 + Expand + 回到 GT
+                logical_idx, last_display_obs = self._emit_chain_last_step(
+                    logical_idx, rec, spec, clean_records, rec_by_step, last_display_obs
+                )
+
+    def run(self, plan_steps: List[Dict[str, Any]]) -> None:
+        """两阶段 rollout：
+
+        1) run_clean: 在 env 上执行一次纯 GT 计划，收集 CleanStepRecord；
+        2) build_sft_records_from_clean: 基于 clean + NoiseManager 合成 noisy 逻辑轨迹。
+        """
+
+        # 记录总的 planner step 数，写进每条 SFT record
         self._plan_step_total = len(plan_steps or [])
 
+        # 和原实现一致：写一份 plan.json，便于 debug
         qdir = self._ensure_question_dir()
         if qdir is not None:
-            plan_path = qdir / "plan.json"
+            plan_path = qdir / 'plan.json'
             try:
-                plan_path.write_text(json.dumps(plan_steps, ensure_ascii=False, indent=2), encoding="utf-8")
+                plan_path.write_text(
+                    json.dumps(plan_steps, ensure_ascii=False, indent=2),
+                    encoding='utf-8',
+                )
             except Exception:
-                logging.debug("failed to write plan metadata for %s", self.qid)
+                logging.debug('failed to write plan metadata for %s', self.qid)
 
+        # 同步一次 sets meta / uid_to_set / plan_goals，保持行为和老版本一致
         self._sync_sets_from_agent()
         self.uid_to_set.clear()
         self.plan_goals.clear()
         for step in plan_steps or []:
-            uid = step.get("uid")
-            produces = step.get("produces")
+            uid = step.get('uid')
+            produces = step.get('produces')
             if not uid or produces is None:
                 continue
             uid_str = str(uid)
@@ -824,238 +905,281 @@ class PlanRollout:
             goal = self._infer_plan_goal(step)
             if goal:
                 self.plan_goals[prod_str] = goal
-            if uid_str.startswith(("s", "S")) and uid_str[1:].isdigit():
-                canonical = "S" + uid_str[1:]
+            if uid_str.startswith(('s', 'S')) and uid_str[1:].isdigit():
+                canonical = 'S' + uid_str[1:]
                 self.uid_to_set.setdefault(canonical, prod_str)
                 self.uid_to_set.setdefault(uid_str.lower(), prod_str)
                 self.uid_to_set.setdefault(uid_str.upper(), prod_str)
-            self.uid_to_set.setdefault(f"ret:{uid_str}", prod_str)
+            self.uid_to_set.setdefault(f'ret:{uid_str}', prod_str)
 
-        # clean pass (no noise), collect full traces
-        init_obs, clean_obs_by_step, clean_steps, clean_final_obs = _rollout(plan_steps, enable_noise=False, record=False)
+        # 清空历史摘要，用新的轨迹重新积累
+        self._history_summaries.clear()
 
-        # noisy synthesis pass using clean traces; do not re-execute GT
-        if getattr(self.agent, "noise_mgr", None):
-            self.agent.noise_mgr.enabled = True
-            # re-start episode to reset chain state
+        # 1) clean pass：真正 step env，只收集 CleanStepRecord
+        clean_records = self.run_clean(plan_steps)
+
+        # 2) noisy synthesis：完全离线构造 SFT 记录（包括噪声链、反思、Expand、GT 回放）
+        self.build_sft_records_from_clean(clean_records, plan_steps)
+
+    def _merge_history(self, last_display_obs: Optional[str], current_obs: str) -> str:
+        """给 thought 用的 state 构造器。
+
+        目前简单返回当前 obs；如果你想把前史串进去，可以在这里接入
+        self._build_history_prefix 之类的逻辑。
+        """
+        return current_obs
+
+    def _emit_clean_step(
+        self,
+        logical_idx: int,
+        rec: CleanStepRecord,
+        last_display_obs: Optional[str],
+    ) -> int:
+        """输出一对干净的 (thought, action) 样本。"""
+        # THOUGHT
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='thought',
+            state=self._merge_history(last_display_obs, rec.obs_thought),
+            action_text=rec.thought_text,
+            step_kind=rec.plan_step.get('kind'),
+        )
+        logical_idx += 1
+
+        # ACTION
+        info_after = rec.info_after if isinstance(rec.info_after, dict) else {}
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='action',
+            state=rec.obs_action_prompt,
+            action_text=rec.action_gt_text,
+            step_kind=rec.plan_step.get('kind'),
+            action_json=rec.action_gt_json,
+            reward=rec.reward,
+            done=rec.done,
+            err_code=info_after.get('err_code'),
+            meta=info_after.get('meta'),
+        )
+        logical_idx += 1
+        return logical_idx
+
+    def _emit_chain_start_step(
+        self,
+        logical_idx: int,
+        rec: CleanStepRecord,
+        spec: Any,
+        last_display_obs: Optional[str],
+    ) -> Tuple[int, str]:
+        """链起点 k：执行 GT hop，但 thought + 下一步 obs 里埋下噪声线索。"""
+
+        noise_mgr = getattr(self.agent, 'noise_mgr', None)
+        base_thought = rec.thought_text
+
+        if noise_mgr is not None and hasattr(noise_mgr, 'build_chain_start_thought'):
             try:
-                self.agent.noise_mgr.start_episode(question=self.question, plan_bundle={"linear": plan_steps, "resolved_entities": None})
+                noisy_thought = noise_mgr.build_chain_start_thought(rec=rec, spec=spec, base_thought=base_thought)
+            except Exception:
+                noisy_thought = base_thought
+        else:
+            noisy_thought = base_thought
+
+        # THOUGHT（带有“即将尝试歧义分支”的 hint）
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='thought',
+            state=self._merge_history(last_display_obs, rec.obs_thought),
+            action_text=noisy_thought,
+            step_kind=rec.plan_step.get('kind'),
+        )
+        logical_idx += 1
+
+        # ACTION：仍然监督 GT action_json
+        info_after = rec.info_after if isinstance(rec.info_after, dict) else {}
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='action',
+            state=rec.obs_action_prompt,
+            action_text=rec.action_gt_text,
+            step_kind=rec.plan_step.get('kind'),
+            action_json=rec.action_gt_json,
+            reward=rec.reward,
+            done=rec.done,
+            err_code=info_after.get('err_code'),
+            meta=info_after.get('meta'),
+        )
+        logical_idx += 1
+
+        # 下一步展示给模型的 obs：在 clean obs_after 上加“下一跳 noisy rel”的线索
+        next_obs_display = rec.obs_after
+        if noise_mgr is not None and hasattr(noise_mgr, 'rewrite_obs_with_noise_start'):
+            try:
+                next_obs_display = noise_mgr.rewrite_obs_with_noise_start(rec=rec, spec=spec)
+            except Exception:
+                next_obs_display = rec.obs_after
+
+        return logical_idx, next_obs_display
+
+    def _emit_chain_body_step(
+        self,
+        logical_idx: int,
+        rec: CleanStepRecord,
+        spec: Any,
+        offset: int,
+        last_display_obs: Optional[str],
+    ) -> Tuple[int, str]:
+        """链中间 k+1..k+L-1：逻辑上沿 noisy rel 走，但 env 执行的是 GT。"""
+
+        noise_mgr = getattr(self.agent, 'noise_mgr', None)
+        base_thought = rec.thought_text
+
+        if noise_mgr is not None and hasattr(noise_mgr, 'build_chain_body_thought'):
+            try:
+                noisy_thought = noise_mgr.build_chain_body_thought(
+                    rec=rec,
+                    spec=spec,
+                    offset=offset,
+                    base_thought=base_thought,
+                )
+            except Exception:
+                noisy_thought = base_thought
+        else:
+            noisy_thought = base_thought
+
+        # THOUGHT：描述“继续沿某 noisy rel 尝试”
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='thought',
+            state=self._merge_history(last_display_obs, rec.obs_thought),
+            action_text=noisy_thought,
+            step_kind=rec.plan_step.get('kind'),
+        )
+        logical_idx += 1
+
+        # ACTION：仍然是 GT
+        info_after = rec.info_after if isinstance(rec.info_after, dict) else {}
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='action',
+            state=rec.obs_action_prompt,
+            action_text=rec.action_gt_text,
+            step_kind=rec.plan_step.get('kind'),
+            action_json=rec.action_gt_json,
+            reward=rec.reward,
+            done=rec.done,
+            err_code=info_after.get('err_code'),
+            meta=info_after.get('meta'),
+        )
+        logical_idx += 1
+
+        # 下一步展示的 obs：把当前 / 下一步的 rel 文本改写成 noisy 版本
+        next_obs_display = rec.obs_after
+        if noise_mgr is not None and hasattr(noise_mgr, 'rewrite_obs_with_noise_body'):
+            try:
+                next_obs_display = noise_mgr.rewrite_obs_with_noise_body(rec=rec, spec=spec, offset=offset)
+            except Exception:
+                next_obs_display = rec.obs_after
+
+        return logical_idx, next_obs_display
+
+    def _emit_chain_last_step(
+        self,
+        logical_idx: int,
+        rec_last: CleanStepRecord,
+        spec: Any,
+        clean_records: List[CleanStepRecord],
+        rec_by_step: Dict[int, CleanStepRecord],
+        last_display_obs: Optional[str],
+    ) -> Tuple[int, str]:
+        """链尾：最后一跳 noisy + 暴露 + Expand + 回放 GT hops。"""
+
+        noise_mgr = getattr(self.agent, 'noise_mgr', None)
+        chain_len = int(getattr(spec, 'length', 1))
+
+        # 1) 先输出链尾本身（和 body 类似）
+        logical_idx, _ = self._emit_chain_body_step(
+            logical_idx,
+            rec_last,
+            spec,
+            offset=chain_len - 1,
+            last_display_obs=last_display_obs,
+        )
+
+        # 2) 构造暴露用的 obs（hard / strip）
+        o_err = rec_last.obs_after
+        if noise_mgr is not None:
+            expose_mode = str(getattr(spec, 'expose_mode', '') or '').lower()
+            try:
+                if expose_mode == 'strip' and hasattr(noise_mgr, 'build_strip_observation'):
+                    o_err = noise_mgr.build_strip_observation(rec_last, spec)
+                elif hasattr(noise_mgr, 'build_error_observation'):
+                    o_err = noise_mgr.build_error_observation(rec_last, spec)
+            except Exception:
+                o_err = rec_last.obs_after
+
+        # 3) 反思 thought
+        reflect_text = (
+            'Thought: This branch appears to be a dead end; I should Expand back to the earlier ambiguous hop.'
+        )
+        if noise_mgr is not None and hasattr(noise_mgr, 'build_reflection_thought'):
+            try:
+                reflect_text = noise_mgr.build_reflection_thought(rec_last, spec)
             except Exception:
                 pass
 
-        self._history_summaries.clear()
-        # step0 thought 用真正的 reset prompt；后续仍用上一轮的 obs_noisy
-        last_obs = init_obs if clean_steps else clean_final_obs
-        last_step: Optional[Dict[str, Any]] = None
-        last_step_idx = -1
-        for rec in clean_steps:
-            idx = rec["step_index"]
-            step = rec["step"]
-            if rec.get("done"):
-                break
-            action = rec["action"]
-            step_no = rec.get("step_no")
-            thought_hint = None
-            if getattr(self.agent, "noise_mgr", None) and getattr(self.agent.noise_mgr, "enabled", False):
-                thought_hint = "If I get stuck or observations look off, I'll consider an Expand step to revisit earlier context."
-            thought = self._wrap_thought(self._generate_thought(step, action), hint=thought_hint)
-            # record thought
-            self._append_sft_record(
-                step_index=idx,
-                phase="thought",
-                state=_strip_reflection(last_obs),
-                action_text=thought,
-                step_kind=step.get("kind"),
-            )
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='thought',
+            state=o_err,
+            action_text=reflect_text,
+            step_kind='reflect',
+        )
+        logical_idx += 1
 
-            # build noisy observation based on clean
-            obs_clean_after = rec["obs_after"]
-            obs_noisy = obs_clean_after
-            noise_info = None
-            nmgr = getattr(self.agent, "noise_mgr", None)
-            if nmgr and getattr(nmgr, "enabled", False):
-                try:
-                    # prepare material for this step
-                    nmgr.ensure_step_material("action", step, step_idx=step_no)
-                    sig = f"synth:{step_no if step_no is not None else idx}"
-                    spec = nmgr.match(action, phase="action", signature=sig, state=None, step_idx=step_no)
-                    if spec:
-                        obs_noisy = nmgr.render_noise_observation(spec, real_obs=obs_clean_after, raw_obs=obs_clean_after)
-                    noise_info = nmgr.consume_step_info()
-                except Exception as e:
-                    logging.debug("noise synth failed at step %s: %s", idx, e)
+        # 4) 展示用 Expand action（不 step env）
+        expand_action: Dict[str, Any] = {
+            'name': 'Expand',
+            'args': {'step_ids': [int(getattr(spec, 'start_step', rec_last.step_no))]},
+        }
+        if noise_mgr is not None and hasattr(noise_mgr, 'build_expand_action'):
+            try:
+                expand_action = noise_mgr.build_expand_action(spec)
+            except Exception:
+                pass
 
-            action_text = json.dumps(action, ensure_ascii=False)
-            self._append_sft_record(
-                step_index=idx,
-                phase="action",
-                state=_strip_reflection(rec.get("state_before")),
-                action_text=action_text,
-                step_kind=step.get("kind"),
-                action_json=action,
-                reward=rec.get("reward", 0.0),
-                done=rec.get("done", False),
-                err_code=None,
-                meta=(noise_info or {}),
-            )
+        expand_prompt = o_err
+        if noise_mgr is not None and hasattr(noise_mgr, 'build_expand_action_prompt'):
+            try:
+                expand_prompt = noise_mgr.build_expand_action_prompt(o_err)
+            except Exception:
+                pass
 
-            expand_actions_for_log: List[Dict[str, Any]] = []
-            # insert Expand on chain_expose
-            if isinstance(noise_info, dict):
-                events = noise_info.get("events") or []
-                meta = (events[0] or {}).get("meta") if events else None
-                if meta:
-                    alt_thought = self._build_ambiguous_thought(step, action, meta)
-                    if alt_thought:
-                        try:
-                            self.records[-1]["action"] = alt_thought
-                        except Exception:
-                            pass
-                for ev in events:
-                    meta_ev = ev.get("meta") or {}
-                    if not meta_ev.get("chain_expose"):
-                        continue
-                    sid = ev.get("step_idx")
-                    expand_action = {"name": "Expand", "args": {"step_ids": [sid] if sid is not None else []}}
-                    self._append_sft_record(
-                        step_index=idx + 1000,
-                        phase="action",
-                        state=_strip_reflection(obs_noisy),
-                        action_text=json.dumps(expand_action, ensure_ascii=False),
-                        step_kind="expand",
-                        action_json=expand_action,
-                        reward=0.0,
-                        done=False,
-                        err_code=None,
-                        meta={"noise": ev},
-                    )
-                    expand_actions_for_log.append(expand_action)
+        self._append_sft_record(
+            step_index=logical_idx,
+            phase='action',
+            state=expand_prompt,
+            action_text=json.dumps(expand_action, ensure_ascii=False),
+            step_kind='expand',
+            action_json=expand_action,
+            reward=0.0,
+            done=False,
+            err_code=None,
+            meta=None,
+        )
+        logical_idx += 1
 
-            # logging
-            if noise_info or expand_actions_for_log:
-                next_state_for_log: Any = {
-                    "clean_next_state": _strip_reflection(obs_clean_after),
-                    "noisy_next_state": _strip_reflection(obs_noisy),
-                }
-                if expand_actions_for_log:
-                    next_state_for_log["expand_actions"] = expand_actions_for_log
-            else:
-                next_state_for_log = _strip_reflection(obs_clean_after)
+        # 5) 回到 GT：重放 start_step+1 .. start_step+length-1 对应的 clean hops
+        start_step = int(getattr(spec, 'start_step', rec_last.step_no))
+        length = int(getattr(spec, 'length', 1))
+        last_gt_obs = rec_last.obs_after
 
-            log_info = noise_info or {}
-            if expand_actions_for_log:
-                log_info = dict(log_info or {})
-                log_info["expand_actions"] = expand_actions_for_log
+        for step_no in range(start_step + 1, start_step + length):
+            rec = rec_by_step.get(step_no)
+            if rec is None:
+                continue
+            logical_idx = self._emit_clean_step(logical_idx, rec, last_display_obs=None)
+            last_gt_obs = rec.obs_after
 
-            self._write_step_log(
-                step_index=idx,
-                step=step,
-                action=action,
-                thought=thought,
-                state_before=_strip_reflection(last_obs),
-                next_state=next_state_for_log,
-                reward=rec.get("reward", 0.0),
-                done=rec.get("done", False),
-                info=log_info,
-            )
-
-            last_obs = obs_noisy
-            last_step = step
-            last_step_idx = idx
-
-        if not done:
-            produces = (last_step or {}).get("produces")
-            final_nodes = list(self.sets.get(produces, [])) if produces else []
-            final_attr: Optional[str] = None
-            final_values: List[str] = []
-
-            if last_step:
-                kind = last_step.get("kind")
-                if kind == "node_feature":
-                    nf_cfg = last_step.get("node_feature") or {}
-                    final_attr = nf_cfg.get("attr")
-                    if not final_nodes:
-                        ref = nf_cfg.get("id")
-                        if not ref:
-                            requires = last_step.get("requires") or []
-                            ref = requires[-1] if requires else None
-                        final_nodes = list(self._members_for_ref(ref))
-                    final_values = self._node_feature_values(final_nodes, final_attr)
-                else:
-                    if not final_nodes:
-                        requires = last_step.get("requires") or []
-                        ref = requires[-1] if requires else None
-                        final_nodes = list(self._members_for_ref(ref))
-                    final_values = self._format_general_values(final_nodes)
-
-            cleaned_values = [
-                val.strip() for val in final_values if isinstance(val, str) and val.strip()
-            ]
-            if cleaned_values:
-                ordered_unique = list(dict.fromkeys(cleaned_values))
-                final_answer = ", ".join(ordered_unique)
-            else:
-                final_answer = ""
-
-            answer_hint = final_answer or "the derived answer"
-            finish_thought = self._wrap_thought(f"Confirm {answer_hint} and finish the task.")
-            finish_step_idx = last_step_idx + 1 if last_step_idx >= 0 else 0
-            finish_step = {"kind": "finish", "uid": "finish"}
-
-            thought_logged = False
-            needs_thought = (info or {}).get("phase") == "thought"
-            if needs_thought:
-                self._append_sft_record(
-                    step_index=finish_step_idx,
-                    phase="thought",
-                    state=obs,
-                    action_text=finish_thought,
-                    step_kind="finish",
-                )
-                thought_logged = True
-                obs, info, done = ensure_action_phase(self.env, finish_thought)
-            else:
-                self._append_sft_record(
-                    step_index=finish_step_idx,
-                    phase="thought",
-                    state=obs,
-                    action_text=finish_thought,
-                    step_kind="finish",
-                )
-                thought_logged = True
-
-            if not done:
-                finish_action = {
-                    "name": "Finish",
-                    "args": {"final answer": final_answer},
-                }
-                action_text = json.dumps(finish_action, ensure_ascii=False)
-                state_before_action = obs
-                next_obs, reward, done, step_info = self.env.step(finish_action)
-                self._append_sft_record(
-                    step_index=finish_step_idx,
-                    phase="action",
-                    state=state_before_action,
-                    action_text=action_text,
-                    step_kind="finish",
-                    action_json=finish_action,
-                    reward=reward,
-                    done=done,
-                    err_code=step_info.get("err_code"),
-                )
-                self._write_step_log(
-                    step_index=finish_step_idx,
-                    step=finish_step,
-                    action=finish_action,
-                    thought=finish_thought if thought_logged else "",
-                    state_before=state_before_action,
-                    next_state=next_obs,
-                    reward=reward,
-                    done=done,
-                    info=step_info,
-                )
-                obs, info = next_obs, step_info
-                self._sync_sets_from_agent()
+        return logical_idx, last_gt_obs
 
     # --- helpers ---------------------------------------------------------
     def _node_label(self, node_id: str) -> str:
@@ -1906,12 +2030,6 @@ class PlanRollout:
             return "Ground the query with anchor entities to start the path."
         return None
 
-    def _build_fallback(self, name: Optional[str], action: Dict[str, Any]) -> Optional[str]:
-        if not name:
-            return None
-        if name in {"Hop", "Filter", "OrderBy", "TopK"}:
-            return "If this step is empty or looks off, I will Expand back to the previous step to try another path."
-        return None
     def _build_fallback(self, name: Optional[str], action: Dict[str, Any]) -> Optional[str]:
         if not name:
             return None
