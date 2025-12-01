@@ -504,6 +504,7 @@ class NoiseManager:
                 spec.meta["expose_hint"] = hint_now
                 spec.meta["chain_pos"] = chain_pos
                 spec.meta["chain_total"] = chain_total
+                spec.meta["needs_reflection"] = bool(str(mode_now).lower() != "strip")
                 self._chain_state = None
             else:
                 spec.meta["chain_expose"] = False
@@ -511,6 +512,7 @@ class NoiseManager:
                 spec.meta["expose_hint"] = hint_now
                 spec.meta["chain_pos"] = chain_pos
                 spec.meta["chain_total"] = chain_total
+                spec.meta["needs_reflection"] = bool(str(mode_now).lower() != "strip")
 
             # skip_graph mixing
             if self._skip_graph_prob > 0:

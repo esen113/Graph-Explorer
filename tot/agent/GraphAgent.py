@@ -3,6 +3,7 @@
 import os, re, json, copy, logging, random, datetime, uuid, string, time, collections, shutil
 import importlib.util
 from typing import List, Dict, Any, Set, Optional, Tuple, Iterable, Sequence
+from types import SimpleNamespace
 from gpt4_eval import gpt4_score
 from dataclasses import dataclass, field
 from tot.agent.stage_detector import StageDetectorSteps, attest_meta
@@ -394,6 +395,12 @@ class GraphAgent:
                 self.noise_mgr = None
         else:
             self.noise_mgr = None
+        # Noise chain bookkeeping (initialized per episode)
+        self._noise_chains: List[Any] = []
+        self._noise_chain_by_step: Dict[int, Any] = {}
+        self._noise_offset_by_step: Dict[int, int] = {}
+        self._plan_step_to_exec_step: Dict[int, int] = {}
+        self._plan_step_idx_runtime: Optional[int] = None
         hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
         env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
         if env_hide is not None:
@@ -2044,6 +2051,8 @@ class GraphAgent:
 
         self._hard_reset()
         self.score = 0.0
+        self._plan_step_to_exec_step = {}
+        self._plan_step_idx_runtime = None
         try:
             self._fixed_head_cache.clear()
         except Exception:
@@ -2065,6 +2074,11 @@ class GraphAgent:
             resolved = plan_bundle.get("resolved_entities", {}) or {}
             if resolved:
                 self.entity_hint = resolved
+        else:
+            self.plan_linear = getattr(self, "plan_linear", [])
+
+        # Initialize noisy branches for this plan (if enabled)
+        self._init_noise_branches()
 
         pl = list(getattr(self, "plan_linear", []))
         uids = [s.get("uid") for s in pl]
@@ -2178,6 +2192,8 @@ class GraphAgent:
             raise RuntimeError("GraphAgent is already stepping; concurrent step is not allowed.")
 
         self._in_step = True
+        # reset per-step noise bookkeeping
+        self._plan_step_idx_runtime = None
         try:
             if self._phase == "done":
                 outcome = self._mk_out(
@@ -2251,6 +2267,60 @@ class GraphAgent:
                         pass
                     return outcome
 
+                # align noise bookkeeping to current planner step
+                plan_idx = None
+                plan_step_ctx = None
+                det = getattr(self, "detector", None)
+                if det and getattr(det, "enabled", False):
+                    try:
+                        cand_idx = getattr(det, "idx", -1) + 1
+                    except Exception:
+                        cand_idx = None
+                    steps = getattr(self, "plan_linear", []) or []
+                    if cand_idx is not None and 0 <= cand_idx < len(steps):
+                        plan_idx = cand_idx
+                        plan_step_ctx = steps[cand_idx]
+                self._plan_step_idx_runtime = plan_idx
+
+                if plan_idx is not None and plan_step_ctx and getattr(self, "noise_mgr", None):
+                    if (plan_step_ctx.get("kind") or "").lower() == "hop":
+                        hop_spec = (plan_step_ctx.get("hop") or {}) if isinstance(plan_step_ctx, dict) else {}
+                        src_val = hop_spec.get("bind_from") or hop_spec.get("from") or []
+                        if not isinstance(src_val, (list, tuple)):
+                            src_list = [src_val] if src_val else []
+                        else:
+                            src_list = list(src_val)
+                        action_gt = {
+                            "name": "Hop",
+                            "args": {
+                                "src": [str(x) for x in src_list],
+                                "rel": hop_spec.get("rel", ""),
+                                "reverse": bool(hop_spec.get("reverse", False)),
+                                "k": int(hop_spec.get("k", 1) or 1),
+                            },
+                        }
+                        chain, offset, _, _, _ = self._noise_for_step(plan_idx)
+                        if chain is not None:
+                            rec_like = SimpleNamespace(
+                                step_no=plan_idx,
+                                plan_step=plan_step_ctx,
+                                action_gt_json=action_gt,
+                                obs_after=None,
+                            )
+                            if offset == 0:
+                                text = self.noise_mgr.build_chain_start_thought(
+                                    rec_like,
+                                    chain,
+                                    base_thought=text,
+                                )
+                            elif offset is not None and offset < int(chain.length) - 1:
+                                text = self.noise_mgr.build_chain_body_thought(
+                                    rec_like,
+                                    chain,
+                                    offset=offset,
+                                    base_thought=text,
+                                )
+
                 self.executed_thoughts.add(norm_t)
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:
                     self.stage_mgr.stack[-1].executed_thoughts.add(norm_t)
@@ -2302,6 +2372,17 @@ class GraphAgent:
 
             # ---- Action & Reflection Action ----
             if phase_name in {"action", "reflection_action"}:
+                if self._plan_step_idx_runtime is None:
+                    det = getattr(self, "detector", None)
+                    steps = getattr(self, "plan_linear", []) or []
+                    if det and getattr(det, "enabled", False):
+                        try:
+                            cand_idx = getattr(det, "idx", -1) + 1
+                        except Exception:
+                            cand_idx = None
+                        if cand_idx is not None and 0 <= cand_idx < len(steps):
+                            self._plan_step_idx_runtime = cand_idx
+
                 prompt = self.current_prompt()
                 stage_before = (
                     self.analytics.current_stage_info() if getattr(self, "analytics", None) else None
@@ -2471,6 +2552,7 @@ class GraphAgent:
 
                 # ---- Execute action ----
                 base_state = copy.deepcopy(parent_node.state)
+                plan_idx_for_noise = self._plan_step_idx_runtime
                 exec_start = time.perf_counter()
                 ob, done, an, _, progress, _ = self._exec_single(aobj, base_state)
                 exec_elapsed_ms = int((time.perf_counter() - exec_start) * 1000)
@@ -2482,7 +2564,15 @@ class GraphAgent:
                 )
                 self._log("observation", ob)
                 self._last_observation = ob
-                self._last_action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
+                action_for_prompt = (
+                    self._display_action_for_noise(plan_idx_for_noise, aobj)
+                    if isinstance(aobj, dict)
+                    else aobj
+                )
+                try:
+                    self._last_action_json = json.dumps(action_for_prompt, ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    self._last_action_json = json.dumps(aobj, ensure_ascii=False, separators=(",", ":"))
                 self._last_action_meta = copy.deepcopy(getattr(self, "_pending_action_meta", None))
                 stage_for_child = self.stage_mgr.stack[-1]
 
@@ -2495,9 +2585,25 @@ class GraphAgent:
                     lines.append(thought_line)
                 lines.append(f"Action: {self._last_action_json}")
                 lines.append(f"Observation: {ob}")
-                delta_inc = "\n".join(lines)
                 if hasattr(self, "_step_no"):
                     self._obs_by_step[self._step_no] = ob
+                tail_extra = None
+                if phase_name == "action":
+                    tail_extra = self._on_noise_chain_tail(plan_idx_for_noise, ob, aobj if isinstance(aobj, dict) else {})
+                if tail_extra:
+                    if tail_extra.get("reflection"):
+                        lines.append(tail_extra["reflection"])
+                    if tail_extra.get("expand_action"):
+                        try:
+                            expand_json = json.dumps(tail_extra["expand_action"], ensure_ascii=False, separators=(",", ":"))
+                        except Exception:
+                            expand_json = str(tail_extra["expand_action"])
+                        lines.append(f"Action: {expand_json}")
+                        expand_obs = tail_extra.get("expand_prompt")
+                        if expand_obs:
+                            lines.append(f"Observation: {expand_obs}")
+                delta_inc = "\n".join(lines)
+                if hasattr(self, "_step_no"):
                     self._step_delta[self._step_no] = delta_inc
 
                 child = SearchNode(
@@ -3319,6 +3425,168 @@ class GraphAgent:
                 order_map[step] = idx
         selected.sort(key=lambda x: order_map.get(x[0], 0))
         return "\n".join(text for _, text in selected)
+
+    # ---------------- Noise branch helpers ----------------
+    def _init_noise_branches(self) -> None:
+        """Compute noisy branches over plan_linear for online execution."""
+        self._noise_chains = []
+        self._noise_chain_by_step = {}
+        self._noise_offset_by_step = {}
+        self._plan_step_to_exec_step = {}
+        if not (getattr(self, "noise_mgr", None) and getattr(self.noise_mgr, "enabled", False)):
+            return
+        if not getattr(self, "plan_linear", None):
+            return
+
+        fake_records = [
+            SimpleNamespace(step_no=i, plan_step=step)
+            for i, step in enumerate(self.plan_linear)
+        ]
+        try:
+            chains = self.noise_mgr.plan_noise_chains(fake_records) or []
+        except Exception:
+            chains = []
+        self._noise_chains = chains
+
+        for chain in chains:
+            start = int(chain.start_step)
+            length = int(chain.length)
+            for offset in range(length):
+                step_idx = start + offset
+                self._noise_chain_by_step[step_idx] = chain
+                self._noise_offset_by_step[step_idx] = offset
+
+    def _noise_for_step(self, planner_step_idx: Optional[int]):
+        """
+        Return (chain_spec, offset, is_tail, expose_mode, needs_reflection).
+        If the step is not in a noisy chain, returns (None, None, False, None, None).
+        """
+        if planner_step_idx is None:
+            return None, None, False, None, None
+        chain = self._noise_chain_by_step.get(planner_step_idx)
+        if chain is None:
+            return None, None, False, None, None
+        offset = int(self._noise_offset_by_step.get(planner_step_idx, 0))
+        is_tail = offset == int(chain.length) - 1
+        mode = str(getattr(chain, "expose_mode", "") or "").lower()
+        needs_reflection = mode != "strip"
+        return chain, offset, is_tail, mode, needs_reflection
+
+    def _display_action_for_noise(self, planner_step_idx: Optional[int], action_gt: dict) -> dict:
+        chain, _, _, _, _ = self._noise_for_step(planner_step_idx)
+        if chain is None or not isinstance(action_gt, dict):
+            return action_gt
+        name = (action_gt.get("name") or "").strip()
+        if name != "Hop":
+            return action_gt
+        rel_noise = getattr(chain, "rel_noise_for_steps", {}).get(planner_step_idx)
+        if not rel_noise:
+            return action_gt
+        noisy = copy.deepcopy(action_gt)
+        noisy.setdefault("args", {})["rel"] = rel_noise
+        return noisy
+
+    def _display_obs_for_noise(
+        self,
+        planner_step_idx: Optional[int],
+        obs_real: str,
+        action_gt: dict,
+    ) -> str:
+        chain, offset, is_tail, mode, _ = self._noise_for_step(planner_step_idx)
+        if chain is None or not getattr(self, "noise_mgr", None):
+            return obs_real
+
+        plan_step_ctx = None
+        steps = getattr(self, "plan_linear", []) or []
+        if planner_step_idx is not None and 0 <= planner_step_idx < len(steps):
+            plan_step_ctx = steps[planner_step_idx]
+
+        rec = SimpleNamespace(
+            step_no=planner_step_idx,
+            plan_step=plan_step_ctx,
+            action_gt_json=action_gt,
+            obs_after=obs_real,
+        )
+
+        if offset == 0:
+            return self.noise_mgr.rewrite_obs_with_noise_start(rec, chain)
+        if offset is not None and offset < int(chain.length) - 1:
+            return self.noise_mgr.rewrite_obs_with_noise_body(rec, chain, offset=offset)
+        if mode == "strip":
+            return self.noise_mgr.build_strip_observation(rec, chain)
+        return self.noise_mgr.build_error_observation(rec, chain)
+
+    def _on_noise_chain_tail(
+        self,
+        planner_step_idx: Optional[int],
+        obs_display: str,
+        action_gt: dict,
+    ) -> Optional[Dict[str, Any]]:
+        chain, _, is_tail, mode, needs_reflection = self._noise_for_step(planner_step_idx)
+        if chain is None or not is_tail or not getattr(self, "noise_mgr", None):
+            return None
+
+        plan_step_ctx = None
+        steps = getattr(self, "plan_linear", []) or []
+        if planner_step_idx is not None and 0 <= planner_step_idx < len(steps):
+            plan_step_ctx = steps[planner_step_idx]
+
+        rec_last = SimpleNamespace(
+            step_no=planner_step_idx,
+            plan_step=plan_step_ctx,
+            action_gt_json=action_gt,
+            obs_after=obs_display,
+        )
+
+        reflection_text = None
+        if mode != "strip" and needs_reflection:
+            reflection_text = self.noise_mgr.build_reflection_thought(rec_last, chain)
+
+        expand_action = self.noise_mgr.build_expand_action(chain)
+        expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
+        self._apply_expand_display_only(chain, expand_action, expand_prompt)
+
+        return {
+            "reflection": reflection_text,
+            "expand_action": expand_action,
+            "expand_prompt": expand_prompt,
+        }
+
+    def _apply_expand_display_only(
+        self,
+        chain_spec: Any,
+        expand_action: Optional[dict] = None,
+        expand_prompt: Optional[str] = None,
+    ) -> None:
+        """
+        Display-only expand for noisy branches:
+        - Pin observations belonging to the noisy chain.
+        - Do not mutate graph/sets.
+        """
+        if chain_spec is None:
+            return
+        try:
+            start_step = int(getattr(chain_spec, "start_step", 0))
+            length = int(getattr(chain_spec, "length", 0) or 0)
+        except Exception:
+            return
+        if length <= 0:
+            return
+
+        ttl = getattr(self, "expand_ttl", 0)
+        current_round = getattr(self, "_step_no", 0)
+        for offset in range(length):
+            plan_idx = start_step + offset
+            exec_step = self._plan_step_to_exec_step.get(plan_idx)
+            if exec_step is None:
+                continue
+            if exec_step not in self._obs_by_step:
+                continue
+            if exec_step not in self._pinned_steps:
+                self._pinned_order.append(exec_step)
+            self._pinned_steps[exec_step] = current_round if ttl > 0 else None
+        self._enforce_expand_limits()
+
     def _format_candidates(self, nodes, max_show: int = 6) -> str:
         """
         Candidates:
@@ -4405,12 +4673,47 @@ class GraphAgent:
         self._step_no += 1
         self._expire_expansions(self._step_no)
 
+        phase_name = getattr(self, "_phase", "action")
+        val_extra: Dict[str, Any] = {}
+
+        plan_idx_for_noise = getattr(self, "_plan_step_idx_runtime", None)
+        plan_step_ctx = None
+        plan_steps = getattr(self, "plan_linear", []) or []
+        if plan_idx_for_noise is not None and 0 <= plan_idx_for_noise < len(plan_steps):
+            plan_step_ctx = plan_steps[plan_idx_for_noise]
+        else:
+            plan_idx_for_noise = None
+        if plan_idx_for_noise is None:
+            det = getattr(self, "detector", None)
+            if det and getattr(det, "enabled", False):
+                try:
+                    cand_idx = getattr(det, "idx", -1) + 1
+                except Exception:
+                    cand_idx = None
+                if cand_idx is not None and 0 <= cand_idx < len(plan_steps):
+                    plan_idx_for_noise = cand_idx
+                    plan_step_ctx = plan_steps[cand_idx]
+        if plan_idx_for_noise is not None:
+            self._plan_step_idx_runtime = plan_idx_for_noise
+            self._plan_step_to_exec_step[plan_idx_for_noise] = self._step_no
+
         action_orig_for_echo = copy.deepcopy(action)
         action = _canon_action(action)
         action = self._apply_rel_alias_map(action)
         fn = action.get("name", "")
         # 先对 args 做 deepcopy，避免在 _validate 中改动到原 action
         args_local = copy.deepcopy(action.get("args", {}))
+
+        def _obs_with_noise(obs_text: str) -> str:
+            if fn == "Hop":
+                try:
+                    return self._display_obs_for_noise(plan_idx_for_noise, obs_text, action)
+                except Exception as exc:
+                    try:
+                        self._log("noise", f"display_obs_fail: {exc}")
+                    except Exception:
+                        pass
+            return obs_text
         if fn == "NodeFeature":
             ids_raw = args_local.get("ids", args_local.get("id", []))
             if not isinstance(ids_raw, (list, tuple)):
@@ -4807,6 +5110,7 @@ class GraphAgent:
                     st["last_err_code"] = reason
                 else:
                     st["last_err_code"] = "all_src_failed"
+                obs_text = _obs_with_noise(obs_text)
                 return (obs_text, False, None, 0, False, [])
             # ---------- NEW END ----------
 
@@ -4940,6 +5244,7 @@ class GraphAgent:
                             self.rel_usage_count[rel] += 1
                     except Exception:
                         pass
+            obs_text = _obs_with_noise(obs_text)
             return (obs_text, False, None, len(union_results), progress, new_types)
 
         if fn == "NodeFeature":
