@@ -400,6 +400,7 @@ class GraphAgent:
         self._noise_chain_by_step: Dict[int, Any] = {}
         self._noise_offset_by_step: Dict[int, int] = {}
         self._plan_step_to_exec_step: Dict[int, int] = {}
+        self._noise_chain_gt_trace: Dict[int, Dict[str, Any]] = {}
         self._plan_step_idx_runtime: Optional[int] = None
         hide_plan_flag = bool(getattr(args, "hide_plan_hints", False))
         env_hide = os.getenv("TOT_HIDE_PLAN_HINTS")
@@ -1911,6 +1912,7 @@ class GraphAgent:
         self._last_thought = ""
         self._last_observation = ""
         self._last_action_json = ""
+        self._last_tail_extra = None
         self._cached_reflection_thought_prompt = ""
         self._cached_reflection_action_prompt = ""
         self._reflect_attempt = 0
@@ -1994,6 +1996,11 @@ class GraphAgent:
             "reflect_attempt": self._reflect_attempt if str(self._phase).startswith("reflection") else 0,
             "reflect_prev_thought": self._reflect_prev_thought,
         }
+        if getattr(self, "_last_tail_extra", None):
+            try:
+                info["tail_extra"] = copy.deepcopy(self._last_tail_extra)
+            except Exception:
+                info["tail_extra"] = self._last_tail_extra
         info["meta"] = copy.deepcopy(getattr(self, "_last_action_meta", None))
         if getattr(self, "noise_mgr", None):
             try:
@@ -2153,6 +2160,7 @@ class GraphAgent:
         self._last_thought = ""
         self._last_observation = ""
         self._last_action_json = ""
+        self._last_tail_extra = None
         self._cached_reflection_thought_prompt = ""
         self._cached_reflection_action_prompt = ""
         self._reflect_attempt = 0
@@ -2602,6 +2610,17 @@ class GraphAgent:
                         expand_obs = tail_extra.get("expand_prompt")
                         if expand_obs:
                             lines.append(f"Observation: {expand_obs}")
+                    # 3) replay 展示（GT 回放）
+                    for replay in tail_extra.get("replay", []):
+                        act_text = replay.get("action_text") or ""
+                        obs_text = replay.get("observation") or ""
+                        if act_text:
+                            lines.append(f"[Replay] Action: {act_text}")
+                        if obs_text:
+                            lines.append(f"[Replay] Observation: {obs_text}")
+                self._last_tail_extra = tail_extra
+                if not tail_extra:
+                    self._last_tail_extra = None
                 delta_inc = "\n".join(lines)
                 if hasattr(self, "_step_no"):
                     self._step_delta[self._step_no] = delta_inc
@@ -3432,6 +3451,7 @@ class GraphAgent:
         self._noise_chains = []
         self._noise_chain_by_step = {}
         self._noise_offset_by_step = {}
+        self._noise_chain_gt_trace = {}
         self._plan_step_to_exec_step = {}
         if not (getattr(self, "noise_mgr", None) and getattr(self.noise_mgr, "enabled", False)):
             return
@@ -3496,6 +3516,15 @@ class GraphAgent:
         if chain is None or not getattr(self, "noise_mgr", None):
             return obs_real
 
+        try:
+            # 记录 GT 轨迹，供链尾 replay 使用
+            self._noise_chain_gt_trace[planner_step_idx] = {
+                "action_gt": copy.deepcopy(action_gt),
+                "obs_real": obs_real,
+            }
+        except Exception:
+            pass
+
         plan_step_ctx = None
         steps = getattr(self, "plan_linear", []) or []
         if planner_step_idx is not None and 0 <= planner_step_idx < len(steps):
@@ -3546,10 +3575,40 @@ class GraphAgent:
         expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
         self._apply_expand_display_only(chain, expand_action, expand_prompt)
 
+        # 展示用 GT 回放（不改图，只为上下文完整）
+        replay_nodes: List[Dict[str, Any]] = []
+        try:
+            start_step = int(getattr(chain, "start_step", planner_step_idx or 0))
+            length = int(getattr(chain, "length", 0) or 0)
+            for offset in range(length):
+                step_no = start_step + offset
+                trace = getattr(self, "_noise_chain_gt_trace", {}).get(step_no)
+                if not trace:
+                    continue
+                act_gt = copy.deepcopy(trace.get("action_gt"))
+                obs_real = trace.get("obs_real")
+                if act_gt is None or obs_real is None:
+                    continue
+                try:
+                    act_text = json.dumps(act_gt, ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    act_text = str(act_gt)
+                replay_nodes.append(
+                    {
+                        "action_json": act_gt,
+                        "action_text": act_text,
+                        "observation": str(obs_real),
+                        "step_no": step_no,
+                    }
+                )
+        except Exception:
+            replay_nodes = []
+
         return {
             "reflection": reflection_text,
             "expand_action": expand_action,
             "expand_prompt": expand_prompt,
+            "replay": replay_nodes,
         }
 
     def _apply_expand_display_only(

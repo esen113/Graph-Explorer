@@ -783,6 +783,7 @@ class PlanRollout:
 
             meta = dict(info_after.get('meta') or {})
             meta.setdefault('action_gt_text', json.dumps(action_gt, ensure_ascii=False))
+            tail_extra = info_after.get('tail_extra') if isinstance(info_after, dict) else None
 
             self._append_sft_record(
                 step_index=logical_idx,
@@ -799,6 +800,41 @@ class PlanRollout:
             )
             action_idx = logical_idx
             logical_idx += 1
+
+            # 序列化尾部插入的反思/Expand（来自 GraphAgent _on_noise_chain_tail）
+            if isinstance(tail_extra, dict):
+                reflect_text = tail_extra.get('reflection')
+                if reflect_text:
+                    self._append_sft_record(
+                        step_index=logical_idx,
+                        phase='thought',
+                        state=obs_display,
+                        action_text=reflect_text,
+                        step_kind='reflect',
+                    )
+                    logical_idx += 1
+
+                expand_action = tail_extra.get('expand_action')
+                if expand_action:
+                    try:
+                        expand_text = json.dumps(expand_action, ensure_ascii=False)
+                    except Exception:
+                        expand_text = str(expand_action)
+                    expand_obs = tail_extra.get('expand_prompt') or obs_display
+                    self._append_sft_record(
+                        step_index=logical_idx,
+                        phase='action',
+                        state=expand_obs,
+                        action_text=expand_text,
+                        step_kind='expand',
+                        action_json=expand_action if isinstance(expand_action, dict) else None,
+                        reward=0.0,
+                        done=done_act,
+                        err_code=None,
+                        meta=None,
+                        observation=expand_obs,
+                    )
+                    logical_idx += 1
 
             self._write_step_log(
                 step_index=action_idx,
