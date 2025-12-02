@@ -2601,6 +2601,8 @@ class GraphAgent:
                 if tail_extra:
                     if tail_extra.get("reflection"):
                         lines.append(tail_extra["reflection"])
+                    if tail_extra.get("expand_thought"):
+                        lines.append(tail_extra["expand_thought"])
                     if tail_extra.get("expand_action"):
                         try:
                             expand_json = json.dumps(tail_extra["expand_action"], ensure_ascii=False, separators=(",", ":"))
@@ -3573,6 +3575,14 @@ class GraphAgent:
 
         expand_action = self.noise_mgr.build_expand_action(chain)
         expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
+        expand_thought = (
+            "Thought: This branch appears uninformative; Expand back to the ambiguous hop and try the GT relation."
+        )
+        if mode != "strip" and reflection_text:
+            # 已有反思，可以用简短 Expand 说明
+            expand_thought = "Thought: Expand back to the earlier ambiguous hop and continue with the GT relation."
+        if mode == "strip":
+            expand_thought = "Thought: Expand back to the earlier step to continue with the GT relation."
         self._apply_expand_display_only(chain, expand_action, expand_prompt)
 
         # 展示用 GT 回放（不改图，只为上下文完整）
@@ -3608,6 +3618,7 @@ class GraphAgent:
             "reflection": reflection_text,
             "expand_action": expand_action,
             "expand_prompt": expand_prompt,
+            "expand_thought": expand_thought,
             "replay": replay_nodes,
         }
 

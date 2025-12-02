@@ -740,12 +740,31 @@ class PlanRollout:
         # 清空历史摘要，用新的轨迹重新积累
         self._history_summaries.clear()
 
+        # 预先规划噪声链，供 thought 噪声文案使用
+        noise_mgr = getattr(self.agent, "noise_mgr", None)
+        noise_for_step: Dict[int, Tuple[Any, int]] = {}
+        if noise_mgr is not None and getattr(noise_mgr, "enabled", False):
+            try:
+                fake_records = [
+                    SimpleNamespace(step_no=i, plan_step=step)
+                    for i, step in enumerate(plan_steps)
+                ]
+                specs = noise_mgr.plan_noise_chains(fake_records) or []
+                for spec in specs:
+                    start = int(getattr(spec, "start_step", 0))
+                    length = int(getattr(spec, "length", 0))
+                    for offset in range(length):
+                        noise_for_step[start + offset] = (spec, offset)
+            except Exception:
+                noise_for_step = {}
+
         # 单轨：直接驱动带噪声的 GraphAgent，实时记录 THOUGHT/ACTION/OBS（显示层）。
         obs = self.env.obs
         info = self.env.info
         done = self.env.done
         logical_idx = 0
         last_display_obs: Optional[str] = obs
+        last_prompt: Optional[str] = obs  # 保留完整上下文（含历史）用于 state
 
         for idx, step in enumerate(plan_steps):
             if done:
@@ -756,12 +775,33 @@ class PlanRollout:
             if action_gt is None:
                 break
 
-            # 思考文案（会在 GraphAgent 内部被噪声链 helper 进一步包裹）
+            # 思考文案：先用脚本生成，再根据噪声链修饰（保持 strip 语义）
             thought = self._generate_thought(step, action_gt)
+            info_noise = noise_for_step.get(idx)
+            if info_noise and step.get("kind") == "hop" and noise_mgr is not None:
+                spec, offset = info_noise
+                base_thought = thought
+                try:
+                    if offset == 0 and hasattr(noise_mgr, "build_chain_start_thought"):
+                        thought = noise_mgr.build_chain_start_thought(
+                            rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                            spec=spec,
+                            base_thought=base_thought,
+                        )
+                    elif offset < int(getattr(spec, "length", 1)) - 1 and hasattr(noise_mgr, "build_chain_body_thought"):
+                        thought = noise_mgr.build_chain_body_thought(
+                            rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                            spec=spec,
+                            offset=offset,
+                            base_thought=base_thought,
+                        )
+                except Exception:
+                    thought = base_thought
+
             self._append_sft_record(
                 step_index=logical_idx,
                 phase='thought',
-                state=self._merge_history(last_display_obs, obs),
+                state=last_prompt or obs,  # 使用完整上下文
                 action_text=thought,
                 step_kind=step.get('kind'),
             )
@@ -788,7 +828,7 @@ class PlanRollout:
             self._append_sft_record(
                 step_index=logical_idx,
                 phase='action',
-                state=state_before_action,
+                state=last_prompt or state_before_action,  # 用完整上下文
                 action_text=action_display,
                 step_kind=step.get('kind'),
                 action_json=action_gt,
@@ -808,7 +848,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=obs_display,
+                        state=next_obs,  # 保留完整上下文
                         action_text=reflect_text,
                         step_kind='reflect',
                     )
@@ -821,10 +861,20 @@ class PlanRollout:
                     except Exception:
                         expand_text = str(expand_action)
                     expand_obs = tail_extra.get('expand_prompt') or obs_display
+                    expand_thought = tail_extra.get('expand_thought')
+                    if expand_thought:
+                        self._append_sft_record(
+                            step_index=logical_idx,
+                            phase='thought',
+                            state=next_obs,  # 保留完整上下文
+                            action_text=expand_thought,
+                            step_kind='expand_thought',
+                        )
+                        logical_idx += 1
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
-                        state=expand_obs,
+                        state=next_obs,  # 保留完整上下文
                         action_text=expand_text,
                         step_kind='expand',
                         action_json=expand_action if isinstance(expand_action, dict) else None,
@@ -849,6 +899,7 @@ class PlanRollout:
             )
 
             obs, info, done = next_obs, info_after, done_act
+            last_prompt = next_obs  # 更新完整上下文
             last_display_obs = obs_display
             self._sync_sets_from_agent()
             if done:
