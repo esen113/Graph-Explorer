@@ -782,7 +782,8 @@ class PlanRollout:
                 spec, offset = info_noise
                 base_thought = thought
                 try:
-                    if offset == 0 and hasattr(noise_mgr, "build_chain_start_thought"):
+                    head_obs_only = getattr(spec, "head_obs_only", False)
+                    if offset == 0 and not head_obs_only and hasattr(noise_mgr, "build_chain_start_thought"):
                         thought = noise_mgr.build_chain_start_thought(
                             rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
                             spec=spec,
@@ -883,6 +884,25 @@ class PlanRollout:
                         err_code=None,
                         meta=None,
                         observation=expand_obs,
+                    )
+                    logical_idx += 1
+                # Replay GT 轨迹（展示层）
+                for replay in tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []:
+                    replay_action = replay.get('action_json')
+                    replay_text = replay.get('action_text') or (json.dumps(replay_action, ensure_ascii=False) if replay_action else "")
+                    replay_obs = replay.get('observation') or obs_display
+                    self._append_sft_record(
+                        step_index=logical_idx,
+                        phase='action',
+                        state=next_obs,  # 保留完整上下文
+                        action_text=replay_text,
+                        step_kind='replay',
+                        action_json=replay_action if isinstance(replay_action, dict) else None,
+                        reward=0.0,
+                        done=done_act,
+                        err_code=None,
+                        meta=None,
+                        observation=replay_obs,
                     )
                     logical_idx += 1
 

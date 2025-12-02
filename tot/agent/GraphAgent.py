@@ -2315,7 +2315,8 @@ class GraphAgent:
                                 action_gt_json=action_gt,
                                 obs_after=None,
                             )
-                            if offset == 0:
+                            head_obs_only = getattr(chain, "head_obs_only", False)
+                            if offset == 0 and not head_obs_only:
                                 text = self.noise_mgr.build_chain_start_thought(
                                     rec_like,
                                     chain,
@@ -3500,6 +3501,10 @@ class GraphAgent:
             return action_gt
         name = (action_gt.get("name") or "").strip()
         if name != "Hop":
+            return action_gt
+        # 链头只做 obs 包裹，不改 action
+        offset = int(self._noise_offset_by_step.get(planner_step_idx, 0))
+        if offset == 0 and getattr(chain, "head_obs_only", False):
             return action_gt
         rel_noise = getattr(chain, "rel_noise_for_steps", {}).get(planner_step_idx)
         if not rel_noise:

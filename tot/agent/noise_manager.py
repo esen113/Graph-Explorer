@@ -112,6 +112,7 @@ class NoiseChainSpec:
     expose_hint: bool               # whether to append an explicit hint when exposing
     rel_noise_for_steps: Dict[int, str]  # logical step index -> noisy relation id
     expose_error_block: Optional[str] = None  # optional pre-formatted error scaffold
+    head_obs_only: bool = False     # whether the entry hop only decorates obs/thought (no noisy action)
 
 
 class NoiseManager:
@@ -805,6 +806,8 @@ class NoiseManager:
             expose_hint=bool(self._expose_hint),
             rel_noise_for_steps=rel_noise_for_steps,
         )
+        # 链头只改 obs（不改第一跳 action），由 GraphAgent 据此跳过入口 noisy action 包装。
+        spec.head_obs_only = True
         return [spec]
 
     def rewrite_obs_with_noise_start(self, rec: Any, spec: NoiseChainSpec) -> str:
