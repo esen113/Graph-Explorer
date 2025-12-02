@@ -2316,13 +2316,22 @@ class GraphAgent:
                                 obs_after=None,
                             )
                             head_obs_only = getattr(chain, "head_obs_only", False)
+                            # 链头仅改 obs，则跳过 start_thought 包装
                             if offset == 0 and not head_obs_only:
                                 text = self.noise_mgr.build_chain_start_thought(
                                     rec_like,
                                     chain,
                                     base_thought=text,
                                 )
+                            # 尾步 strip 模式也套用 body_thought，使 thought 与展示 noisy rel 对齐
                             elif offset is not None and offset < int(chain.length) - 1:
+                                text = self.noise_mgr.build_chain_body_thought(
+                                    rec_like,
+                                    chain,
+                                    offset=offset,
+                                    base_thought=text,
+                                )
+                            elif offset is not None and offset == int(chain.length) - 1:
                                 text = self.noise_mgr.build_chain_body_thought(
                                     rec_like,
                                     chain,
@@ -3580,14 +3589,25 @@ class GraphAgent:
 
         expand_action = self.noise_mgr.build_expand_action(chain)
         expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
+        rel_noisy = None
+        rel_gt = None
+        try:
+            rel_gt = (action_gt.get("args") or {}).get("rel")
+        except Exception:
+            rel_gt = None
+        try:
+            rel_noisy = getattr(chain, "rel_noise_for_steps", {}).get(planner_step_idx)
+        except Exception:
+            rel_noisy = None
+        alt_rel_text = f"`{rel_gt}`" if rel_gt else "a different relation"
+        noisy_text = f"`{rel_noisy}`" if rel_noisy else "this relation"
         expand_thought = (
-            "Thought: This branch appears uninformative; Expand back to the ambiguous hop and try the GT relation."
+            f"Thought: The path via {noisy_text} looks uninformative; Expand back and try {alt_rel_text} instead."
         )
         if mode != "strip" and reflection_text:
-            # 已有反思，可以用简短 Expand 说明
-            expand_thought = "Thought: Expand back to the earlier ambiguous hop and continue with the GT relation."
+            expand_thought = f"Thought: Expand back to the earlier hop and continue with {alt_rel_text}."
         if mode == "strip":
-            expand_thought = "Thought: Expand back to the earlier step to continue with the GT relation."
+            expand_thought = f"Thought: Expand back to the earlier step and switch to {alt_rel_text}."
         self._apply_expand_display_only(chain, expand_action, expand_prompt)
 
         # 展示用 GT 回放（不改图，只为上下文完整）
@@ -3595,8 +3615,12 @@ class GraphAgent:
         try:
             start_step = int(getattr(chain, "start_step", planner_step_idx or 0))
             length = int(getattr(chain, "length", 0) or 0)
+            head_obs_only = bool(getattr(chain, "head_obs_only", False))
             for offset in range(length):
                 step_no = start_step + offset
+                # 链头仅改 obs 的入口步，不需要回放
+                if offset == 0 and head_obs_only:
+                    continue
                 trace = getattr(self, "_noise_chain_gt_trace", {}).get(step_no)
                 if not trace:
                     continue

@@ -950,14 +950,21 @@ class NoiseManager:
         """Wrap the clean thought at step k with a hint about the upcoming branch."""
         text = (base_thought or "").strip()
         noisy_rel = spec.rel_noise_for_steps.get(spec.start_step + 1, "")
+        rel_gt = None
+        action = getattr(rec, "action_gt_json", None)
+        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
+            rel_gt = (action.get("args") or {}).get("rel")
 
         if not noisy_rel:
             return text
 
         suffix = (
-            f" I can see multiple plausible relations here; I'll first follow `{noisy_rel}` and if that leads to a dead end, "
-            f"I will Expand back to this step and try an alternative."
+            f" I can see multiple plausible relations here; I'll first follow `{noisy_rel}`."
         )
+        if rel_gt:
+            suffix += f" If this path looks wrong, I will switch to the alternative `{rel_gt}`."
+        else:
+            suffix += " If this path looks wrong, I will switch to a different relation."
         return (text + " " + suffix).strip()
 
     def build_chain_body_thought(self, rec: Any, spec: NoiseChainSpec, offset: int, base_thought: str) -> str:
@@ -980,10 +987,16 @@ class NoiseManager:
         step_no = getattr(rec_last, "step_no", spec.start_step)
         chain_rels = [rel for _, rel in sorted(spec.rel_noise_for_steps.items())]
         rel_desc = ", ".join(f"`{r}`" for r in chain_rels) if chain_rels else "this alternative relation"
+        rel_gt = None
+        action = getattr(rec_last, "action_gt_json", None)
+        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
+            rel_gt = (action.get("args") or {}).get("rel")
+        fallback = "a different relation"
+        if rel_gt:
+            fallback = f"`{rel_gt}`"
         return (
-            f"Thought: After following the noisy branch using {rel_desc}, the candidates at step {step_no} look empty "
-            f"or inconsistent. This suggests the branch is wrong; I should Expand back to step {spec.start_step} and "
-            f"try the original GT relation instead."
+            f"Thought: After following the branch via {rel_desc}, the candidates at step {step_no} look empty or inconsistent. "
+            f"I should Expand back and try {fallback} instead."
         )
 
     def build_expand_action(self, spec: NoiseChainSpec) -> Dict[str, Any]:

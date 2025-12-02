@@ -886,11 +886,26 @@ class PlanRollout:
                         observation=expand_obs,
                     )
                     logical_idx += 1
-                # Replay GT 轨迹（展示层）
-                for replay in tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []:
+                # Replay GT 轨迹（展示层）：首条加一行 Thought 串场
+                replay_list = tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []
+                first_replay = True
+                for replay in replay_list:
                     replay_action = replay.get('action_json')
                     replay_text = replay.get('action_text') or (json.dumps(replay_action, ensure_ascii=False) if replay_action else "")
                     replay_obs = replay.get('observation') or obs_display
+                    if first_replay:
+                        thought_text = "Thought: The previous branch looked wrong; replaying the alternative path to recover context."
+                        first_replay = False
+                    else:
+                        thought_text = "Thought: Continue replaying the alternative path to stay aligned with the plan."
+                    self._append_sft_record(
+                        step_index=logical_idx,
+                        phase='thought',
+                        state=next_obs,
+                        action_text=thought_text,
+                        step_kind='replay_thought',
+                    )
+                    logical_idx += 1
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
