@@ -776,22 +776,25 @@ class PlanRollout:
                     return fallback
             return fallback
 
-        def _merge_summary_decision(base_text: str, decision_text: str) -> str:
+        def _assemble_thought(decision_sentence: str, action: Dict[str, Any], next_step: Optional[Dict[str, Any]] = None) -> str:
             """
-            保留原 thought 的第一句（总结），用 special 决策/预期替换后续。
+            用统一的框架拼接 thought：recap + 特殊决策 + 预期 + fallback。
             """
-            base = (base_text or "").strip()
-            decision = (decision_text or "").strip()
-            if not base:
-                return decision
-            # 粗略取第一句作为总结
-            parts = re.split(r'(?<=[.!?])\\s+', base, maxsplit=1)
-            summary = parts[0].strip()
-            if summary and summary[-1] not in ".!?":
-                summary += "."
-            if decision:
-                return f"{summary} {decision}".strip()
-            return summary
+            name = action.get("name")
+            context_hint = self._describe_step_context()
+            recap_sentence = context_hint or self._build_history_prefix()
+            expect_sentence = self._build_expectation(name, action, next_step)
+            fallback_sentence = self._build_fallback(name, action)
+            sentences: List[str] = []
+            if recap_sentence:
+                sentences.append(self._ensure_sentence(recap_sentence))
+            if decision_sentence:
+                sentences.append(self._ensure_sentence(decision_sentence))
+            if expect_sentence:
+                sentences.append(self._ensure_sentence(expect_sentence))
+            if fallback_sentence:
+                sentences.append(self._ensure_sentence(fallback_sentence))
+            return " ".join(sentences).strip()
 
         for idx, step in enumerate(plan_steps):
             if done:
@@ -804,21 +807,27 @@ class PlanRollout:
 
             # 思考文案：先用脚本生成，再根据噪声链修饰（保持 strip 语义）
             thought = self._generate_thought(step, action_gt)
+            action_for_expect = action_gt
             info_noise = noise_for_step.get(idx)
             if info_noise and step.get("kind") == "hop" and noise_mgr is not None:
                 spec, offset = info_noise
-                base_thought = thought
                 try:
                     head_obs_only = getattr(spec, "head_obs_only", False)
+                    # 如果有噪声关系，用于预期/后备的 action 也切换到展示层 noisy 版本
+                    if not head_obs_only:
+                        rel_noise = getattr(spec, "rel_noise_for_steps", {}).get(idx + (1 if offset == 0 else 0))
+                        if rel_noise:
+                            action_for_expect = copy.deepcopy(action_gt)
+                            action_for_expect.setdefault("args", {})["rel"] = rel_noise
                     if offset == 0:
                         # 链头思考：head_obs_only 保持 GT；否则给出“先试 noisy，再换另一条”
                         if not head_obs_only and hasattr(noise_mgr, "build_chain_start_thought"):
                             special = noise_mgr.build_chain_start_thought(
                                 rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
                                 spec=spec,
-                                base_thought=base_thought,
+                                base_thought=thought,
                             )
-                            thought = _merge_summary_decision(base_thought, special)
+                            thought = _assemble_thought(special, action_for_expect, None)
                     else:
                         # 链内（含尾步）统一套 body_thought，保持与噪声 action 对齐
                         if hasattr(noise_mgr, "build_chain_body_thought"):
@@ -826,11 +835,11 @@ class PlanRollout:
                                 rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
                                 spec=spec,
                                 offset=offset,
-                                base_thought=base_thought,
+                                base_thought=thought,
                             )
-                            thought = _merge_summary_decision(base_thought, special)
+                            thought = _assemble_thought(special, action_for_expect, None)
                 except Exception:
-                    thought = base_thought
+                    pass
 
             self._append_sft_record(
                 step_index=logical_idx,
@@ -880,6 +889,7 @@ class PlanRollout:
                 reflect_text = tail_extra.get('reflection')
                 if reflect_text:
                     state_reflect = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
+                    reflect_text = _assemble_thought(reflect_text, action_gt, None)
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
@@ -899,6 +909,7 @@ class PlanRollout:
                     expand_thought = tail_extra.get('expand_thought')
                     state_expand = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
                     if expand_thought:
+                        expand_thought = _assemble_thought(expand_thought, action_gt, None)
                         self._append_sft_record(
                             step_index=logical_idx,
                             phase='thought',
@@ -930,10 +941,18 @@ class PlanRollout:
                     replay_obs = replay.get('observation') or obs_display
                     state_replay = replay.get('state_snapshot') or (tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None)
                     if first_replay:
-                        thought_text = "Thought: Replaying from the earlier ambiguous observation; try the alternative relation which seems more plausible and expect only loosely related evidence."
+                        thought_text = _assemble_thought(
+                            "Thought: Replaying from the earlier ambiguous observation; try the alternative relation which seems more plausible and expect only loosely related evidence.",
+                            action_gt,
+                            None,
+                        )
                         first_replay = False
                     else:
-                        thought_text = "Thought: Continue replaying the alternative path to stay aligned with the plan."
+                        thought_text = _assemble_thought(
+                            "Thought: Continue replaying the alternative path to stay aligned with the plan.",
+                            action_gt,
+                            None,
+                        )
                     # 将 replay 思想也存入 tail_extra replay 中，便于 text log 写入
                     replay["thought"] = thought_text
                     self._append_sft_record(

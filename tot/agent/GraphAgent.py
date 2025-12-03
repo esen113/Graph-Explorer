@@ -373,7 +373,7 @@ class GraphAgent:
         self._expanded_nodes: Dict[Tuple[int, str], Optional[int]] = {}
         self._expanded_order: List[Tuple[int, str]] = []
         self._dropped_relations: Dict[Tuple[int, str], List[Tuple[str, str]]] = {}
-        self.expand_ttl = int(os.getenv("TOT_EXPAND_TTL_STEPS", "0"))  # 0 = no expiry
+        self.expand_ttl = int(os.getenv("TOT_EXPAND_TTL_STEPS", "3"))  # default keep pinned for 3 steps
         self.expand_max_steps = int(os.getenv("TOT_EXPAND_MAX_STEPS", "5"))
         self.expand_max_nodes = int(os.getenv("TOT_EXPAND_MAX_NODES", "5"))
         self.expand_max_relations = int(os.getenv("TOT_EXPAND_MAX_RELS", "50"))
@@ -2035,17 +2035,26 @@ class GraphAgent:
 
     def current_prompt(self) -> str:
         if self._phase == "thought" and self._current is not None:
-            return self._prompt(self._current.scratchpad, "thought", self._current.state)
+            text = self._prompt(self._current.scratchpad, "thought", self._current.state)
         if self._phase == "action" and self._current is not None:
             scratch = self._current.scratchpad
             if self._last_thought:
                 scratch = scratch + "\nThought: " + self._last_thought
-            return self._prompt(scratch, "action", self._current.state)
+            text = self._prompt(scratch, "action", self._current.state)
         if self._phase == "reflection_thought":
-            return self._cached_reflection_thought_prompt
+            text = self._cached_reflection_thought_prompt
         if self._phase == "reflection_action":
-            return self._cached_reflection_action_prompt
-        return ""
+            text = self._cached_reflection_action_prompt
+        if text is None:
+            text = ""
+        # 压缩长上下文：超过 trigger 时保留最近 context_compress_window 个 Observation 块
+        try:
+            if self.context_compress_window > 0 and self.context_compress_trigger > 0:
+                if len(text) >= self.context_compress_trigger:
+                    text = self._compress_context_window(text, self.context_compress_window)
+        except Exception:
+            pass
+        return text
 
     def reset_episode(
         self,
