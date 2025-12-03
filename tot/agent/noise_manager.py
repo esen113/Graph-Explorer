@@ -950,21 +950,15 @@ class NoiseManager:
         """Wrap the clean thought at step k with a hint about the upcoming branch."""
         text = (base_thought or "").strip()
         noisy_rel = spec.rel_noise_for_steps.get(spec.start_step + 1, "")
-        rel_gt = None
-        action = getattr(rec, "action_gt_json", None)
-        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
-            rel_gt = (action.get("args") or {}).get("rel")
 
         if not noisy_rel:
             return text
 
+        domain = self._relation_domain_hint(noisy_rel)
         suffix = (
-            f" I can see multiple plausible relations here; I'll first follow `{noisy_rel}`."
+            f" Multiple plausible relations are available; I'll try `{noisy_rel}` first and switch if it looks wrong. "
+            f"Expect to surface some {domain} nodes in observation."
         )
-        if rel_gt:
-            suffix += f" If this path looks wrong, I will switch to the alternative `{rel_gt}`."
-        else:
-            suffix += " If this path looks wrong, I will switch to a different relation."
         return (text + " " + suffix).strip()
 
     def build_chain_body_thought(self, rec: Any, spec: NoiseChainSpec, offset: int, base_thought: str) -> str:
@@ -976,9 +970,10 @@ class NoiseManager:
         if not noisy_rel:
             return text
 
+        domain = self._relation_domain_hint(noisy_rel)
         suffix = (
-            f" I am continuing along the branch that uses relation `{noisy_rel}` to see whether it reaches entities "
-            f"that help answer the question."
+            f" I am continuing along the branch that uses `{noisy_rel}`; expecting to surface more {domain} evidence, "
+            f"and will pivot if it still looks weak."
         )
         return (text + " " + suffix).strip()
 
@@ -987,17 +982,27 @@ class NoiseManager:
         step_no = getattr(rec_last, "step_no", spec.start_step)
         chain_rels = [rel for _, rel in sorted(spec.rel_noise_for_steps.items())]
         rel_desc = ", ".join(f"`{r}`" for r in chain_rels) if chain_rels else "this alternative relation"
-        rel_gt = None
-        action = getattr(rec_last, "action_gt_json", None)
-        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
-            rel_gt = (action.get("args") or {}).get("rel")
-        fallback = "a different relation"
-        if rel_gt:
-            fallback = f"`{rel_gt}`"
         return (
             f"Thought: After following the branch via {rel_desc}, the candidates at step {step_no} look empty or inconsistent. "
-            f"I should Expand back and try {fallback} instead."
+            f"Observation doesn’t match expectations; I should go back to the ambiguous step and try a different relation instead."
         )
+
+    def _relation_domain_hint(self, rel: Optional[str]) -> str:
+        """Heuristic domain hint for relation-based expectations."""
+        if not rel:
+            return "relevant"
+        rel = str(rel)
+        prefix = rel.split(".")[0] if "." in rel else rel
+        mapping = {
+            "location": "location-related",
+            "film": "film-related",
+            "sports": "sports-related",
+            "people": "person-related",
+            "organization": "organization-related",
+            "education": "education-related",
+            "music": "music-related",
+        }
+        return mapping.get(prefix, "relevant")
 
     def build_expand_action(self, spec: NoiseChainSpec) -> Dict[str, Any]:
         """Display-only Expand action JSON (no actual env step)."""

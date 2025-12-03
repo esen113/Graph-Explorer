@@ -3602,12 +3602,16 @@ class GraphAgent:
         alt_rel_text = f"`{rel_gt}`" if rel_gt else "a different relation"
         noisy_text = f"`{rel_noisy}`" if rel_noisy else "this relation"
         expand_thought = (
-            f"Thought: The path via {noisy_text} looks uninformative; Expand back and try {alt_rel_text} instead."
+            f"Thought: Observation doesn’t match expectations along {noisy_text}; go back to the ambiguous step and try {alt_rel_text} instead."
         )
         if mode != "strip" and reflection_text:
-            expand_thought = f"Thought: Expand back to the earlier hop and continue with {alt_rel_text}."
+            expand_thought = (
+                f"Thought: Observation doesn’t match expectations; Expand back and continue with {alt_rel_text}."
+            )
         if mode == "strip":
-            expand_thought = f"Thought: Expand back to the earlier step and switch to {alt_rel_text}."
+            expand_thought = (
+                f"Thought: Observation doesn’t match expectations; Expand back to the earlier step and try {alt_rel_text}."
+            )
         self._apply_expand_display_only(chain, expand_action, expand_prompt)
 
         # 展示用 GT 回放（不改图，只为上下文完整）

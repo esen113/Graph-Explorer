@@ -776,6 +776,23 @@ class PlanRollout:
                     return fallback
             return fallback
 
+        def _merge_summary_decision(base_text: str, decision_text: str) -> str:
+            """
+            保留原 thought 的第一句（总结），用 special 决策/预期替换后续。
+            """
+            base = (base_text or "").strip()
+            decision = (decision_text or "").strip()
+            if not base:
+                return decision
+            # 粗略取第一句作为总结
+            parts = re.split(r'(?<=[.!?])\\s+', base, maxsplit=1)
+            summary = parts[0].strip()
+            if summary and summary[-1] not in ".!?":
+                summary += "."
+            if decision:
+                return f"{summary} {decision}".strip()
+            return summary
+
         for idx, step in enumerate(plan_steps):
             if done:
                 break
@@ -796,20 +813,22 @@ class PlanRollout:
                     if offset == 0:
                         # 链头思考：head_obs_only 保持 GT；否则给出“先试 noisy，再换另一条”
                         if not head_obs_only and hasattr(noise_mgr, "build_chain_start_thought"):
-                            thought = noise_mgr.build_chain_start_thought(
+                            special = noise_mgr.build_chain_start_thought(
                                 rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
                                 spec=spec,
                                 base_thought=base_thought,
                             )
+                            thought = _merge_summary_decision(base_thought, special)
                     else:
                         # 链内（含尾步）统一套 body_thought，保持与噪声 action 对齐
                         if hasattr(noise_mgr, "build_chain_body_thought"):
-                            thought = noise_mgr.build_chain_body_thought(
+                            special = noise_mgr.build_chain_body_thought(
                                 rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
                                 spec=spec,
                                 offset=offset,
                                 base_thought=base_thought,
                             )
+                            thought = _merge_summary_decision(base_thought, special)
                 except Exception:
                     thought = base_thought
 
@@ -911,7 +930,7 @@ class PlanRollout:
                     replay_obs = replay.get('observation') or obs_display
                     state_replay = replay.get('state_snapshot') or (tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None)
                     if first_replay:
-                        thought_text = "Thought: The previous branch looked wrong; replaying the alternative path to recover context."
+                        thought_text = "Thought: Replaying from the earlier ambiguous observation; try the alternative relation which seems more plausible and expect only loosely related evidence."
                         first_replay = False
                     else:
                         thought_text = "Thought: Continue replaying the alternative path to stay aligned with the plan."
@@ -1327,6 +1346,32 @@ class PlanRollout:
             reason = f" because the question mentions {rel_keyword}"
         return f"Follow {hint} from {src_preview} to reach {target_text}{reason}."
 
+    def _attribute_domain_hint(self, attr: Optional[str]) -> str:
+        if not attr:
+            return "relevant"
+        a = str(attr).lower()
+        if a.startswith("location") or "country" in a or "state" in a or "city" in a:
+            return "location-related"
+        if a.startswith("film") or "movie" in a:
+            return "film-related"
+        if a.startswith("sports") or "team" in a or "league" in a:
+            return "sports-related"
+        if a.startswith("people") or "person" in a:
+            return "person-related"
+        if a.startswith("organization") or "org" in a:
+            return "organization-related"
+        if a.startswith("education") or "school" in a or "university" in a:
+            return "education-related"
+        if a.startswith("music") or "song" in a:
+            return "music-related"
+        if a.startswith("date") or "year" in a or "time" in a:
+            return "time-related"
+        if a in {"name"}:
+            return "factual"
+        if a in {"id", "mid", "node_id"}:
+            return "identifier-related"
+        return "relevant"
+
     def _describe_filter(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
         from_set = args.get("from_set")
@@ -1343,13 +1388,15 @@ class PlanRollout:
                 )
             return f"Keep nodes in {from_text} whose identifier {op} {mid}."
         formatted_value = self._format_value(attr, value)
+        domain = self._attribute_domain_hint(attr)
         goal = ""
         if planner_step:
             produces = planner_step.get("produces")
             if produces:
                 target = self._target_label_for_produces(produces, None)
                 goal = f" to refine {target}"
-        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}{goal}."
+        expect = f" Expect the candidates to become more focused based on {domain} attributes."
+        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}{goal}.{expect}"
 
     def _describe_order(self, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
@@ -1360,7 +1407,9 @@ class PlanRollout:
         reason = ""
         if attr and attr.lower() in (self._question_hint or "").lower():
             reason = " so the attribute mentioned in the question surfaces early"
-        return f"Sort {from_text} by {attr} in {direction} order{reason}."
+        domain = self._attribute_domain_hint(attr)
+        expect = f" Expect the candidates to become more focused based on {domain} attributes."
+        return f"Sort {from_text} by {attr} in {direction} order{reason}.{expect}"
 
     def _describe_topk(self, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
@@ -1398,7 +1447,9 @@ class PlanRollout:
         reason = ""
         if attr_hint and self._question_mentions(attr_hint):
             reason = f" because the question asks about {attr_hint}"
-        return f"Read {attr_text} from {labels} to surface concrete facts{reason}."
+        domain = self._attribute_domain_hint(attr)
+        expect = f" Expect to surface some {domain} attributes from the target nodes."
+        return f"Read {attr_text} from {labels} to surface concrete facts{reason}.{expect}"
 
     def _lowercase_leading_word(self, text: str) -> str:
         for idx, ch in enumerate(text):
