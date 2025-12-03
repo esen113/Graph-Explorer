@@ -3638,6 +3638,7 @@ class GraphAgent:
                         "action_text": act_text,
                         "observation": str(obs_real),
                         "step_no": step_no,
+                        "thought": None,
                     }
                 )
         except Exception:

@@ -898,6 +898,8 @@ class PlanRollout:
                         first_replay = False
                     else:
                         thought_text = "Thought: Continue replaying the alternative path to stay aligned with the plan."
+                    # 将 replay 思想也存入 tail_extra replay 中，便于 text log 写入
+                    replay["thought"] = thought_text
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
@@ -931,6 +933,9 @@ class PlanRollout:
                 reward=reward,
                 done=done_act,
                 info=info_after,
+                action_display=action_display,
+                observation_display=obs_display,
+                tail_extra=tail_extra if isinstance(tail_extra, dict) else None,
             )
 
             obs, info, done = next_obs, info_after, done_act
@@ -1956,6 +1961,9 @@ class PlanRollout:
         reward: float,
         done: bool,
         info: Dict[str, Any],
+        action_display: Optional[str] = None,
+        observation_display: Optional[str] = None,
+        tail_extra: Optional[Dict[str, Any]] = None,
     ) -> None:
         qdir = self._ensure_question_dir()
         if qdir is None:
@@ -1968,6 +1976,10 @@ class PlanRollout:
             nice_thought = f"Thought: {nice_thought}"
         else:
             nice_thought = "Thought: "
+        act_for_log = action_display if action_display is not None else action
+        if isinstance(act_for_log, dict):
+            act_for_log = json.dumps(act_for_log, ensure_ascii=False)
+        obs_for_log = observation_display if observation_display is not None else next_state
         lines = [
             f"Question: {self.question}",
             f"Step index: {step_index}",
@@ -1975,19 +1987,57 @@ class PlanRollout:
             f"Step kind: {step.get('kind')}",
             "",
             nice_thought,
-            f"Action: {json.dumps(action, ensure_ascii=False)}",
+            f"Action: {act_for_log}",
             "",
             "State before:",
             state_before if isinstance(state_before, str) else json.dumps(state_before, ensure_ascii=False, indent=2),
             "",
             "Next state:",
-            next_state if isinstance(next_state, str) else json.dumps(next_state, ensure_ascii=False, indent=2),
+            obs_for_log if isinstance(obs_for_log, str) else json.dumps(obs_for_log, ensure_ascii=False, indent=2),
             "",
             f"Reward: {reward}",
             f"Done: {done}",
             f"Err code: {info.get('err_code')}",
             f"Phase after: {info.get('phase')}",
         ]
+        # Tail extras (reflection / expand / replay) to mirror JSONL
+        if isinstance(tail_extra, dict):
+            refl = tail_extra.get("reflection")
+            if refl:
+                lines.extend(["", "Reflection:", refl])
+            expand_thought = tail_extra.get("expand_thought")
+            expand_action = tail_extra.get("expand_action")
+            expand_obs = tail_extra.get("expand_prompt")
+            if expand_thought or expand_action:
+                lines.append("")
+            if expand_thought:
+                lines.append(f"Expand thought: {expand_thought}")
+            if expand_action:
+                try:
+                    expand_act_text = json.dumps(expand_action, ensure_ascii=False)
+                except Exception:
+                    expand_act_text = str(expand_action)
+                lines.append(f"Expand action: {expand_act_text}")
+            if expand_obs:
+                lines.append(f"Expand observation: {expand_obs}")
+            replay_list = tail_extra.get("replay") or []
+            if replay_list:
+                lines.append("")
+            for replay in replay_list:
+                r_thought = replay.get("thought")
+                if r_thought:
+                    lines.append(f"[Replay] Thought: {r_thought}")
+                r_act = replay.get("action_json") or replay.get("action_text")
+                if r_act:
+                    if isinstance(r_act, dict):
+                        try:
+                            r_act = json.dumps(r_act, ensure_ascii=False)
+                        except Exception:
+                            r_act = str(r_act)
+                    lines.append(f"[Replay] Action: {r_act}")
+                r_obs = replay.get("observation")
+                if r_obs:
+                    lines.append(f"[Replay] Observation: {r_obs}")
         fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
 
     def _write_full_transcript(self) -> None:
