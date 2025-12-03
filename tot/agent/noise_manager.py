@@ -948,34 +948,24 @@ class NoiseManager:
 
     def build_chain_start_thought(self, rec: Any, spec: NoiseChainSpec, base_thought: str) -> str:
         """Wrap the clean thought at step k with a hint about the upcoming branch."""
-        text = (base_thought or "").strip()
         noisy_rel = spec.rel_noise_for_steps.get(spec.start_step + 1, "")
 
         if not noisy_rel:
-            return text
+            return ""
 
-        domain = self._relation_domain_hint(noisy_rel)
-        suffix = (
-            f" Multiple plausible relations are available; I'll try `{noisy_rel}` first and switch if it looks wrong. "
-            f"Expect to surface some {domain} nodes in observation."
+        return (
+            f"Multiple plausible relations are available; I'll try `{noisy_rel}` first and switch if it looks wrong."
         )
-        return (text + " " + suffix).strip()
 
     def build_chain_body_thought(self, rec: Any, spec: NoiseChainSpec, offset: int, base_thought: str) -> str:
         """Describe continuing along the noisy branch."""
-        text = (base_thought or "").strip()
         step_no = getattr(rec, "step_no", None)
         noisy_rel = spec.rel_noise_for_steps.get(step_no, "") if step_no is not None else ""
 
         if not noisy_rel:
-            return text
+            return ""
 
-        domain = self._relation_domain_hint(noisy_rel)
-        suffix = (
-            f" I am continuing along the branch that uses `{noisy_rel}`; expecting to surface more {domain} evidence, "
-            f"and will pivot if it still looks weak."
-        )
-        return (text + " " + suffix).strip()
+        return f"Continue along `{noisy_rel}`; pivot if it stays weak."
 
     def build_reflection_thought(self, rec_last: Any, spec: NoiseChainSpec) -> str:
         """Explain why the noisy branch is being abandoned and an Expand is needed."""

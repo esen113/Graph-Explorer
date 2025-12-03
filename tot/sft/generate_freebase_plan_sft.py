@@ -776,15 +776,25 @@ class PlanRollout:
                     return fallback
             return fallback
 
-        def _assemble_thought(decision_sentence: str, action: Dict[str, Any], next_step: Optional[Dict[str, Any]] = None) -> str:
+        def _assemble_thought(
+            decision_sentence: str,
+            action: Dict[str, Any],
+            next_step: Optional[Dict[str, Any]] = None,
+            *,
+            use_history_prefix: bool = True,
+            include_expect: bool = True,
+            include_fallback: bool = True,
+        ) -> str:
             """
             用统一的框架拼接 thought：recap + 特殊决策 + 预期 + fallback。
             """
             name = action.get("name")
             context_hint = self._describe_step_context()
-            recap_sentence = context_hint or self._build_history_prefix()
-            expect_sentence = self._build_expectation(name, action, next_step)
-            fallback_sentence = self._build_fallback(name, action)
+            recap_sentence = context_hint
+            if use_history_prefix and not recap_sentence:
+                recap_sentence = self._build_history_prefix()
+            expect_sentence = self._build_expectation(name, action, next_step) if include_expect else ""
+            fallback_sentence = self._build_fallback(name, action) if include_fallback else ""
             sentences: List[str] = []
             if recap_sentence:
                 sentences.append(self._ensure_sentence(recap_sentence))
@@ -827,7 +837,20 @@ class PlanRollout:
                                 spec=spec,
                                 base_thought=thought,
                             )
-                            thought = _assemble_thought(special, action_for_expect, None)
+                            thought = _assemble_thought(
+                                special, action_for_expect, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                            )
+                    elif offset == 1 and head_obs_only:
+                        # 链头只改 obs 的情况下，第一条噪声 action 也使用 start_thought
+                        if hasattr(noise_mgr, "build_chain_start_thought"):
+                            special = noise_mgr.build_chain_start_thought(
+                                rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                                spec=spec,
+                                base_thought=thought,
+                            )
+                            thought = _assemble_thought(
+                                special, action_for_expect, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                            )
                     else:
                         # 链内（含尾步）统一套 body_thought，保持与噪声 action 对齐
                         if hasattr(noise_mgr, "build_chain_body_thought"):
@@ -837,7 +860,9 @@ class PlanRollout:
                                 offset=offset,
                                 base_thought=thought,
                             )
-                            thought = _assemble_thought(special, action_for_expect, None)
+                            thought = _assemble_thought(
+                                special, action_for_expect, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                            )
                 except Exception:
                     pass
 
@@ -909,7 +934,9 @@ class PlanRollout:
                     expand_thought = tail_extra.get('expand_thought')
                     state_expand = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
                     if expand_thought:
-                        expand_thought = _assemble_thought(expand_thought, action_gt, None)
+                        expand_thought = _assemble_thought(
+                            expand_thought, action_gt, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                        )
                         self._append_sft_record(
                             step_index=logical_idx,
                             phase='thought',
@@ -942,17 +969,17 @@ class PlanRollout:
                     state_replay = replay.get('state_snapshot') or (tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None)
                     if first_replay:
                         thought_text = _assemble_thought(
-                            "Thought: Replaying from the earlier ambiguous observation; try the alternative relation which seems more plausible and expect only loosely related evidence.",
+                            "Replaying from the earlier ambiguous observation; try the alternative relation that seems more plausible.",
                             action_gt,
                             None,
+                            use_history_prefix=False,
+                            include_expect=True,
+                            include_fallback=True,
                         )
                         first_replay = False
                     else:
-                        thought_text = _assemble_thought(
-                            "Thought: Continue replaying the alternative path to stay aligned with the plan.",
-                            action_gt,
-                            None,
-                        )
+                        # 后续 replay 用基础模板（基于当前 action/预期），避免重复文案
+                        thought_text = _assemble_thought("", action_gt, None, use_history_prefix=True, include_expect=True, include_fallback=True)
                     # 将 replay 思想也存入 tail_extra replay 中，便于 text log 写入
                     replay["thought"] = thought_text
                     self._append_sft_record(
@@ -1950,11 +1977,9 @@ class PlanRollout:
         args = action.get("args", {}) or {}
         if name == "Hop":
             rel = args.get("rel") or ""
-            direction = self._relation_direction_hint(rel)
+            direction = self._relation_direction_hint(rel) or "relevant"
             next_attr = self._next_attr_hint(next_step)
-            core = f"Expect to expand via {rel}"
-            if direction:
-                core += f" into {direction} neighbors"
+            core = f"Expect to expand into {direction} neighbors"
             if next_attr:
                 core += f" and surface context for later checks on {next_attr}"
             else:

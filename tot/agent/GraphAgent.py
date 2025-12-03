@@ -3598,29 +3598,10 @@ class GraphAgent:
 
         expand_action = self.noise_mgr.build_expand_action(chain)
         expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
-        rel_noisy = None
-        rel_gt = None
-        try:
-            rel_gt = (action_gt.get("args") or {}).get("rel")
-        except Exception:
-            rel_gt = None
-        try:
-            rel_noisy = getattr(chain, "rel_noise_for_steps", {}).get(planner_step_idx)
-        except Exception:
-            rel_noisy = None
-        alt_rel_text = f"`{rel_gt}`" if rel_gt else "a different relation"
-        noisy_text = f"`{rel_noisy}`" if rel_noisy else "this relation"
-        expand_thought = (
-            f"Thought: Observation doesn’t match expectations along {noisy_text}; go back to the ambiguous step and try {alt_rel_text} instead."
-        )
+        # 展示层 Expand 思考：保持模糊，不泄露具体关系
+        expand_thought = "Thought: Observation doesn’t match expectations; Expand back to the earlier step."
         if mode != "strip" and reflection_text:
-            expand_thought = (
-                f"Thought: Observation doesn’t match expectations; Expand back and continue with {alt_rel_text}."
-            )
-        if mode == "strip":
-            expand_thought = (
-                f"Thought: Observation doesn’t match expectations; Expand back to the earlier step and try {alt_rel_text}."
-            )
+            expand_thought = "Thought: Observation doesn’t match expectations; Expand back and continue along an alternative path."
         self._apply_expand_display_only(chain, expand_action, expand_prompt)
 
         # 展示用 GT 回放（不改图，只为上下文完整）
