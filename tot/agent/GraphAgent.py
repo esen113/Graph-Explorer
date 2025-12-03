@@ -3612,6 +3612,13 @@ class GraphAgent:
 
         # 展示用 GT 回放（不改图，只为上下文完整）
         replay_nodes: List[Dict[str, Any]] = []
+        # 基于当前展示 prompt 构造逐条累积的 state 快照
+        state_snapshot_base = None
+        try:
+            state_snapshot_base = self.current_prompt()
+        except Exception:
+            state_snapshot_base = None
+        snapshot_acc = state_snapshot_base or ""
         try:
             start_step = int(getattr(chain, "start_step", planner_step_idx or 0))
             length = int(getattr(chain, "length", 0) or 0)
@@ -3632,13 +3639,27 @@ class GraphAgent:
                     act_text = json.dumps(act_gt, ensure_ascii=False, separators=(",", ":"))
                 except Exception:
                     act_text = str(act_gt)
+                # 构造逐条 replay 的 state_snapshot：在累积文本后追加 replay thought/action/obs
+                replay_thought = None
+                lines = []
+                if replay_thought:
+                    lines.append(str(replay_thought))
+                lines.append(f"Action: {act_text}")
+                lines.append(f"Observation: {obs_real}")
+                snapshot_now = snapshot_acc
+                try:
+                    snapshot_now = (snapshot_acc + "\n" + "\n".join(lines)).strip()
+                except Exception:
+                    snapshot_now = snapshot_acc or ""
+                snapshot_acc = snapshot_now
                 replay_nodes.append(
                     {
                         "action_json": act_gt,
                         "action_text": act_text,
                         "observation": str(obs_real),
                         "step_no": step_no,
-                        "thought": None,
+                        "thought": replay_thought,
+                        "state_snapshot": snapshot_now,
                     }
                 )
         except Exception:
@@ -3650,6 +3671,7 @@ class GraphAgent:
             "expand_prompt": expand_prompt,
             "expand_thought": expand_thought,
             "replay": replay_nodes,
+            "state_snapshot": state_snapshot_base,
         }
 
     def _apply_expand_display_only(

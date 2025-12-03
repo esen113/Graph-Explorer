@@ -766,6 +766,16 @@ class PlanRollout:
         last_display_obs: Optional[str] = obs
         last_prompt: Optional[str] = obs  # 保留完整上下文（含历史）用于 state
 
+        def _render_state(fallback: Any) -> Any:
+            """优先用 Agent 的展示层 prompt（含压缩/噪声），否则退回传入值。"""
+            agent = getattr(self, "agent", None)
+            if agent and hasattr(agent, "current_prompt"):
+                try:
+                    return agent.current_prompt()
+                except Exception:
+                    return fallback
+            return fallback
+
         for idx, step in enumerate(plan_steps):
             if done:
                 break
@@ -783,26 +793,30 @@ class PlanRollout:
                 base_thought = thought
                 try:
                     head_obs_only = getattr(spec, "head_obs_only", False)
-                    if offset == 0 and not head_obs_only and hasattr(noise_mgr, "build_chain_start_thought"):
-                        thought = noise_mgr.build_chain_start_thought(
-                            rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
-                            spec=spec,
-                            base_thought=base_thought,
-                        )
-                    elif offset < int(getattr(spec, "length", 1)) - 1 and hasattr(noise_mgr, "build_chain_body_thought"):
-                        thought = noise_mgr.build_chain_body_thought(
-                            rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
-                            spec=spec,
-                            offset=offset,
-                            base_thought=base_thought,
-                        )
+                    if offset == 0:
+                        # 链头思考：head_obs_only 保持 GT；否则给出“先试 noisy，再换另一条”
+                        if not head_obs_only and hasattr(noise_mgr, "build_chain_start_thought"):
+                            thought = noise_mgr.build_chain_start_thought(
+                                rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                                spec=spec,
+                                base_thought=base_thought,
+                            )
+                    else:
+                        # 链内（含尾步）统一套 body_thought，保持与噪声 action 对齐
+                        if hasattr(noise_mgr, "build_chain_body_thought"):
+                            thought = noise_mgr.build_chain_body_thought(
+                                rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                                spec=spec,
+                                offset=offset,
+                                base_thought=base_thought,
+                            )
                 except Exception:
                     thought = base_thought
 
             self._append_sft_record(
                 step_index=logical_idx,
                 phase='thought',
-                state=last_prompt or obs,  # 使用完整上下文
+                state=_render_state(last_prompt or obs),  # 使用 Agent 展示层上下文
                 action_text=thought,
                 step_kind=step.get('kind'),
             )
@@ -829,7 +843,7 @@ class PlanRollout:
             self._append_sft_record(
                 step_index=logical_idx,
                 phase='action',
-                state=last_prompt or state_before_action,  # 用完整上下文
+                state=_render_state(last_prompt or state_before_action),  # 用 Agent 展示层上下文
                 action_text=action_display,
                 step_kind=step.get('kind'),
                 action_json=action_gt,
@@ -846,10 +860,11 @@ class PlanRollout:
             if isinstance(tail_extra, dict):
                 reflect_text = tail_extra.get('reflection')
                 if reflect_text:
+                    state_reflect = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=next_obs,  # 保留完整上下文
+                        state=state_reflect or _render_state(next_obs),  # 保留 Agent 展示层上下文
                         action_text=reflect_text,
                         step_kind='reflect',
                     )
@@ -863,11 +878,12 @@ class PlanRollout:
                         expand_text = str(expand_action)
                     expand_obs = tail_extra.get('expand_prompt') or obs_display
                     expand_thought = tail_extra.get('expand_thought')
+                    state_expand = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
                     if expand_thought:
                         self._append_sft_record(
                             step_index=logical_idx,
                             phase='thought',
-                            state=next_obs,  # 保留完整上下文
+                            state=state_expand or _render_state(next_obs),  # 保留 Agent 展示层上下文
                             action_text=expand_thought,
                             step_kind='expand_thought',
                         )
@@ -875,7 +891,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
-                        state=next_obs,  # 保留完整上下文
+                        state=state_expand or _render_state(next_obs),  # 保留 Agent 展示层上下文
                         action_text=expand_text,
                         step_kind='expand',
                         action_json=expand_action if isinstance(expand_action, dict) else None,
@@ -893,6 +909,7 @@ class PlanRollout:
                     replay_action = replay.get('action_json')
                     replay_text = replay.get('action_text') or (json.dumps(replay_action, ensure_ascii=False) if replay_action else "")
                     replay_obs = replay.get('observation') or obs_display
+                    state_replay = replay.get('state_snapshot') or (tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None)
                     if first_replay:
                         thought_text = "Thought: The previous branch looked wrong; replaying the alternative path to recover context."
                         first_replay = False
@@ -903,7 +920,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=next_obs,
+                        state=state_replay or _render_state(next_obs),
                         action_text=thought_text,
                         step_kind='replay_thought',
                     )
@@ -911,7 +928,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
-                        state=next_obs,  # 保留完整上下文
+                        state=state_replay or _render_state(next_obs),  # 保留 Agent 展示层上下文
                         action_text=replay_text,
                         step_kind='replay',
                         action_json=replay_action if isinstance(replay_action, dict) else None,
