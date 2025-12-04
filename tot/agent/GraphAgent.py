@@ -367,6 +367,8 @@ class GraphAgent:
         self.relation_filter_future_hops = int(os.getenv("TOT_REL_FILTER_FUTURE_HOPS", "6"))
         # Expand/pin controls
         self._obs_by_step: Dict[int, str] = {}
+        # 结构化 Observation 条目（按执行顺序记录）
+        self._obs_entries: List[Dict[str, Any]] = []
         self._step_delta: Dict[int, str] = {}
         self._pinned_steps: Dict[int, Optional[int]] = {}
         self._pinned_order: List[int] = []
@@ -1885,6 +1887,8 @@ class GraphAgent:
         self._sig2pretty: Dict[str, str] = {}
         self._last_action_meta: Optional[Dict[str, Any]] = None
         self._pending_action_meta: Optional[Dict[str, Any]] = None
+        # 结构化存储 Observation，便于后续压缩/渲染
+        self._obs_entries: List[Dict[str, Any]] = []
         self.finished = False
         self.answer = ""
         self.score = 0.0
@@ -2047,11 +2051,12 @@ class GraphAgent:
             text = self._cached_reflection_action_prompt
         if text is None:
             text = ""
-        # 压缩长上下文：超过 trigger 时保留最近 context_compress_window 个 Observation 块
+        # 触发结构化压缩（基于 obs_entries），再重写 Observation 段
         try:
             if self.context_compress_window > 0 and self.context_compress_trigger > 0:
                 if len(text) >= self.context_compress_trigger:
-                    text = self._compress_context_window(text, self.context_compress_window)
+                    self._compress_obs_entries(self.context_compress_window)
+            text = self._rewrite_observations(text)
         except Exception:
             pass
         return text
@@ -2612,11 +2617,20 @@ class GraphAgent:
                     lines.append(thought_line)
                 lines.append(f"Action: {self._last_action_json}")
                 lines.append(f"Observation: {ob}")
-                if hasattr(self, "_step_no"):
-                    self._obs_by_step[self._step_no] = ob
-                tail_extra = None
-                if phase_name == "action":
-                    tail_extra = self._on_noise_chain_tail(plan_idx_for_noise, ob, aobj if isinstance(aobj, dict) else {})
+            if hasattr(self, "_step_no"):
+                self._obs_by_step[self._step_no] = ob
+                self._obs_entries.append(
+                    {
+                        "step_idx": self._step_no,
+                        "text": ob,
+                        "compressed": False,
+                        "compressed_id": None,
+                        "raw": None,
+                    }
+                )
+            tail_extra = None
+            if phase_name == "action":
+                tail_extra = self._on_noise_chain_tail(plan_idx_for_noise, ob, aobj if isinstance(aobj, dict) else {})
                 if tail_extra:
                     if tail_extra.get("reflection"):
                         lines.append(tail_extra["reflection"])
@@ -3346,6 +3360,9 @@ class GraphAgent:
                 step_ids.append(int(s))
             except Exception:
                 continue
+        # 恢复被压缩的观察
+        if step_ids:
+            self._decompress_steps(step_ids)
         for sid in step_ids:
             if sid in self._obs_by_step:
                 if sid not in self._pinned_steps:
@@ -3980,31 +3997,82 @@ class GraphAgent:
         m = re.search(r'"name"\s*:\s*"([^"]+)"', line)
         return m.group(1) if m else None
 
-    def _compress_context_window(self, text: str, window: int) -> str:
-        if window <= 0 or not text:
+    def _rewrite_observations(self, text: str) -> str:
+        """
+        用结构化 obs_entries 重写 Observation 块，保持顺序一致。
+        支持 compressed 标记，便于后续可逆压缩/展开。
+        """
+        if not self._obs_entries:
             return text
         matches = list(_OBS_BLOCK_PATTERN.finditer(text))
-        if len(matches) <= window:
+        if not matches:
             return text
-        keep_from = len(matches) - window
+        # 按出现顺序对齐 obs_entries，数量不一致时取最小值，避免崩溃
+        limit = min(len(matches), len(self._obs_entries))
         parts: List[str] = []
         last_end = 0
         for idx, match in enumerate(matches):
-            start, end = match.span()
-            parts.append(text[last_end:start])
-            block_text = match.group(1)
-            leading_newline = block_text.startswith("\n")
-            block = block_text[1:] if leading_newline else block_text
-            action_name = self._extract_prev_action_name(text, start)
-            if idx < keep_from and action_name != "RetrieveNode":
-                compressed = self._compress_observation_block(block)
-                replacement = ("\n" if leading_newline else "") + compressed
-                parts.append(replacement)
+            parts.append(text[last_end : match.start()])
+            if idx >= limit:
+                parts.append(match.group(1))
+                last_end = match.end()
+                continue
+            entry = self._obs_entries[idx]
+            obs_text = entry.get("text") or ""
+            compressed = bool(entry.get("compressed"))
+            cid = entry.get("compressed_id")
+            if compressed and cid:
+                body = f"[Observation compressed id={cid}]"
             else:
-                parts.append(block_text)
-            last_end = end
+                body = obs_text
+            prefix = "\n" if match.group(1).startswith("\n") else ""
+            replacement = f"{prefix}Observation: {body}"
+            parts.append(replacement)
+            last_end = match.end()
         parts.append(text[last_end:])
         return "".join(parts)
+
+    def _compress_obs_entries(self, window: int) -> None:
+        """
+        将超出窗口的旧 Observation 标记为压缩，并存储原文。
+        使用执行顺序（obs_entries 顺序）判定“旧”。
+        """
+        if window <= 0:
+            return
+        total = len(self._obs_entries)
+        if total <= window:
+            return
+        keep_from = total - window
+        for idx, entry in enumerate(self._obs_entries):
+            if idx >= keep_from:
+                continue
+            if entry.get("compressed"):
+                continue
+            raw = entry.get("text") or ""
+            cid = entry.get("compressed_id") or f"c{entry.get('step_idx')}"
+            entry["raw"] = raw
+            entry["compressed"] = True
+            entry["compressed_id"] = cid
+            entry["text"] = f"[Observation compressed id={cid}]"
+
+    def _decompress_steps(self, step_ids: List[int]) -> None:
+        """
+        按 step_ids 恢复对应条目的原文（若已压缩）。
+        """
+        if not step_ids:
+            return
+        restore_set = {int(s) for s in step_ids}
+        for entry in self._obs_entries:
+            if int(entry.get("step_idx", -1)) not in restore_set:
+                continue
+            if not entry.get("compressed"):
+                continue
+            raw = entry.get("raw")
+            if raw is None:
+                continue
+            entry["text"] = raw
+            entry["compressed"] = False
+            entry["compressed_id"] = None
 
     def _compress_observation_block(self, block: str) -> str:
         lines = block.splitlines()
@@ -5742,6 +5810,15 @@ class GraphAgent:
 
             if hasattr(self, "_step_no"):
                 self._obs_by_step[self._step_no] = ob2
+                self._obs_entries.append(
+                    {
+                        "step_idx": self._step_no,
+                        "text": ob2,
+                        "compressed": False,
+                        "compressed_id": None,
+                        "raw": None,
+                    }
+                )
                 self._step_delta[self._step_no] = delta_inc
 
             child = SearchNode(
