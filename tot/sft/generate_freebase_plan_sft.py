@@ -918,7 +918,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=state_reflect or _render_state(next_obs),  # 保留 Agent 展示层上下文
+                        state=self.agent.current_prompt() if hasattr(self.agent, "current_prompt") else (state_reflect or _render_state(next_obs)),  # 保留 Agent 展示层上下文
                         action_text=reflect_text,
                         step_kind='reflect',
                     )
@@ -941,6 +941,8 @@ class PlanRollout:
                             state_expand = self.agent.current_prompt()
                     except Exception:
                         pass
+                    # Expand 记录一律使用解压后的 state_expand（如果有）
+                    state_for_expand = state_expand or _render_state(next_obs)
                     if expand_thought:
                         expand_thought = _assemble_thought(
                             expand_thought, action_gt, None, use_history_prefix=False, include_expect=True, include_fallback=True
@@ -948,7 +950,7 @@ class PlanRollout:
                         self._append_sft_record(
                             step_index=logical_idx,
                             phase='thought',
-                            state=state_expand or _render_state(next_obs),  # 保留 Agent 展示层上下文
+                            state=state_for_expand,
                             action_text=expand_thought,
                             step_kind='expand_thought',
                         )
@@ -956,7 +958,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
-                        state=state_expand or _render_state(next_obs),  # 保留 Agent 展示层上下文
+                        state=state_for_expand,
                         action_text=expand_text,
                         step_kind='expand',
                         action_json=expand_action if isinstance(expand_action, dict) else None,
@@ -974,7 +976,11 @@ class PlanRollout:
                     replay_action = replay.get('action_json')
                     replay_text = replay.get('action_text') or (json.dumps(replay_action, ensure_ascii=False) if replay_action else "")
                     replay_obs = replay.get('observation') or obs_display
-                    state_replay = replay.get('state_snapshot') or (tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None)
+                    # 直接使用当前 Agent 展示状态，保证包含已解压的上下文
+                    try:
+                        state_replay = self.agent.current_prompt()
+                    except Exception:
+                        state_replay = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else _render_state(next_obs)
                     if first_replay:
                         thought_text = _assemble_thought(
                             "Replaying from the earlier ambiguous observation; try the alternative relation that seems more plausible.",

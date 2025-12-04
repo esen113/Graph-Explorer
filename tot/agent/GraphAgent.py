@@ -369,6 +369,8 @@ class GraphAgent:
         self._obs_by_step: Dict[int, str] = {}
         # 结构化 Observation 条目（按执行顺序记录）
         self._obs_entries: List[Dict[str, Any]] = []
+        # 展示层 ID 伪装映射
+        self._id_display_map: Dict[str, str] = {}
         self._step_delta: Dict[int, str] = {}
         self._pinned_steps: Dict[int, Optional[int]] = {}
         self._pinned_order: List[int] = []
@@ -1889,6 +1891,8 @@ class GraphAgent:
         self._pending_action_meta: Optional[Dict[str, Any]] = None
         # 结构化存储 Observation，便于后续压缩/渲染
         self._obs_entries: List[Dict[str, Any]] = []
+        # 展示层 ID 伪装映射
+        self._id_display_map: Dict[str, str] = {}
         self.finished = False
         self.answer = ""
         self.score = 0.0
@@ -3582,10 +3586,13 @@ class GraphAgent:
         if offset == 0:
             return self.noise_mgr.rewrite_obs_with_noise_start(rec, chain)
         if offset is not None and offset < int(chain.length) - 1:
-            return self.noise_mgr.rewrite_obs_with_noise_body(rec, chain, offset=offset)
+            obs_out = self.noise_mgr.rewrite_obs_with_noise_body(rec, chain, offset=offset)
+            return self._mask_display_obs(obs_out)
         if mode == "strip":
-            return self.noise_mgr.build_strip_observation(rec, chain)
-        return self.noise_mgr.build_error_observation(rec, chain)
+            obs_out = self.noise_mgr.build_strip_observation(rec, chain)
+            return self._mask_display_obs(obs_out)
+        obs_out = self.noise_mgr.build_error_observation(rec, chain)
+        return self._mask_display_obs(obs_out)
 
     def _on_noise_chain_tail(
         self,
@@ -4085,6 +4092,49 @@ class GraphAgent:
             entry["text"] = raw
             entry["compressed"] = False
             entry["compressed_id"] = None
+
+    def _mask_display_obs(self, obs_text: str) -> str:
+        """
+        展示层：将 Observation 中的 relation/ID 伪装成噪声/同义词版本。
+        """
+        if not obs_text:
+            return obs_text
+        masked = obs_text
+        # relation 映射：用同义词表替换出现的 GT rel
+        try:
+            syns = getattr(self.noise_mgr, "_rel_synonyms", {}) if getattr(self, "noise_mgr", None) else {}
+            if syns:
+                for gt_rel, alts in syns.items():
+                    alt = alts[0] if alts else None
+                    if not alt or alt == gt_rel:
+                        continue
+                    if gt_rel in masked:
+                        masked = masked.replace(gt_rel, alt)
+        except Exception:
+            pass
+        # 节点 ID 伪装：展示层替换 m.xxxx
+        try:
+            def _mask_id(match):
+                rid = match.group(0)
+                if rid in self._id_display_map:
+                    return self._id_display_map[rid]
+                pseudo = self._pseudo_id(rid)
+                self._id_display_map[rid] = pseudo
+                return pseudo
+            masked = re.sub(r"m\\.[0-9A-Za-z]+", _mask_id, masked)
+        except Exception:
+            pass
+        return masked
+
+    def _pseudo_id(self, rid: str) -> str:
+        """
+        简单的展示层伪装：保持长度，改动数字字符。
+        """
+        base = list(rid)
+        for i, ch in enumerate(base):
+            if ch.isdigit():
+                base[i] = str((int(ch) + 3) % 10)
+        return "".join(base)
 
     def _compress_observation_block(self, block: str) -> str:
         lines = block.splitlines()
