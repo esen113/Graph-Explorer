@@ -3614,6 +3614,18 @@ class GraphAgent:
             reflection_text = self.noise_mgr.build_reflection_thought(rec_last, chain)
 
         expand_action = self.noise_mgr.build_expand_action(chain)
+        # 若入口步已被压缩，附带压缩块 ID，便于展示/还原
+        try:
+            cid = None
+            start_step = int(getattr(chain, "start_step", planner_step_idx or 0))
+            for entry in self._obs_entries:
+                if int(entry.get("step_idx", -1)) == start_step and entry.get("compressed_id"):
+                    cid = entry.get("compressed_id")
+                    break
+            if cid:
+                expand_action.setdefault("args", {})["compressed_id"] = cid
+        except Exception:
+            pass
         expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
         # 展示层 Expand 思考：保持模糊，不泄露具体关系
         expand_thought = "Thought: Observation doesn’t match expectations; Expand back to the earlier step."

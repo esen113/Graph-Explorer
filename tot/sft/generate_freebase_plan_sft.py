@@ -933,6 +933,14 @@ class PlanRollout:
                     expand_obs = tail_extra.get('expand_prompt') or obs_display
                     expand_thought = tail_extra.get('expand_thought')
                     state_expand = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
+                    # 执行展示层的 Expand（解压对应 obs），刷新 state
+                    try:
+                        step_ids = (expand_action.get("args") or {}).get("step_ids") if isinstance(expand_action, dict) else []
+                        if step_ids and hasattr(self.agent, "_decompress_steps"):
+                            self.agent._decompress_steps(step_ids)
+                            state_expand = self.agent.current_prompt()
+                    except Exception:
+                        pass
                     if expand_thought:
                         expand_thought = _assemble_thought(
                             expand_thought, action_gt, None, use_history_prefix=False, include_expect=True, include_fallback=True
