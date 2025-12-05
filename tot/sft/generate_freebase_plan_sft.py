@@ -1019,21 +1019,6 @@ class PlanRollout:
                     )
                     logical_idx += 1
 
-            self._write_step_log(
-                step_index=action_idx,
-                step=step,
-                action=action_gt,
-                thought=thought,
-                state_before=state_before_action,
-                next_state=obs_display,
-                reward=reward,
-                done=done_act,
-                info=info_after,
-                action_display=action_display,
-                observation_display=obs_display,
-                tail_extra=tail_extra if isinstance(tail_extra, dict) else None,
-            )
-
             obs, info, done = next_obs, info_after, done_act
             last_prompt = next_obs  # 更新完整上下文
             last_display_obs = obs_display
@@ -1110,17 +1095,6 @@ class PlanRollout:
                     done=done,
                     err_code=step_info.get("err_code"),
                     observation=step_info.get("last_observation") or next_obs,
-                )
-                self._write_step_log(
-                    step_index=finish_step_idx + 1,
-                    step=finish_step,
-                    action=finish_action,
-                    thought=finish_thought,
-                    state_before=state_before_action,
-                    next_state=step_info.get("last_observation") or next_obs,
-                    reward=reward,
-                    done=done,
-                    info=step_info,
                 )
                 obs, info = next_obs, step_info
                 self._sync_sets_from_agent()
@@ -2166,6 +2140,39 @@ class PlanRollout:
                     lines.append(f"[Replay] Observation: {r_obs}")
         fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
 
+    def _write_full_log(self, records: list[dict]) -> None:
+        """按 JSONL 顺序输出文本日志，避免跳步。"""
+        qdir = self._ensure_question_dir()
+        if qdir is None:
+            return
+        fname = qdir / "steps.txt"
+        lines: list[str] = [f"Question: {self.question}", f"QID: {self.qid}", ""]
+        for rec in records:
+            lines.append(f"Step index: {rec.get('step_index')}")
+            lines.append(f"Phase: {rec.get('phase')}")
+            lines.append(f"Step kind: {rec.get('step_kind')}")
+            lines.append("")
+            state = rec.get("state")
+            action = rec.get("action")
+            obs = rec.get("observation")
+            lines.append("State:")
+            lines.append(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False, indent=2))
+            lines.append("")
+            lines.append("Action:")
+            lines.append(action if isinstance(action, str) else json.dumps(action, ensure_ascii=False))
+            if obs is not None:
+                lines.append("")
+                lines.append("Observation:")
+                lines.append(obs if isinstance(obs, str) else json.dumps(obs, ensure_ascii=False))
+            reward = rec.get("reward")
+            if reward is not None:
+                lines.append(f"Reward: {reward}")
+            err = rec.get("err_code")
+            if err is not None:
+                lines.append(f"Err code: {err}")
+            lines.append("-" * 60)
+        fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
+
     def _write_full_transcript(self) -> None:
         """Dump a human-friendly transcript for the whole question (包含噪声链/Expand)."""
         qdir = self._ensure_question_dir()
@@ -2747,6 +2754,12 @@ def main() -> None:
                     }
                 )
                 continue
+
+            # 额外输出文本日志，按 JSONL 顺序写在 steps.txt
+            try:
+                rollout._write_full_log(rollout.records)
+            except Exception:
+                pass
 
             for rec in rollout.records:
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")

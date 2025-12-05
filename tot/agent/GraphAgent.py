@@ -4121,7 +4121,7 @@ class GraphAgent:
                 pseudo = self._pseudo_id(rid)
                 self._id_display_map[rid] = pseudo
                 return pseudo
-            masked = re.sub(r"m\\.[0-9A-Za-z]+", _mask_id, masked)
+            masked = re.sub(r"m\\.[0-9A-Za-z_\\-]+", _mask_id, masked, flags=re.IGNORECASE)
         except Exception:
             pass
         return masked
