@@ -63,8 +63,7 @@ _ERROR_MESSAGES = {
 }
 
 _OBS_BLOCK_PATTERN = re.compile(
-    r"(\n?Observation:.*?)(?=\n(?:Thought:|Action:|Reflection|Do not repeat|System:|\Z))",
-    re.S,
+    r"(?ms)(^\s*Observation:.*?)(?=\n(?:Thought:|Action:|Reflection|Do not repeat|System:|\Z))"
 )
 
 
@@ -2650,7 +2649,7 @@ class GraphAgent:
                         lines.append(f"Action: {expand_json}")
                         expand_obs = tail_extra.get("expand_prompt")
                         if expand_obs:
-                            lines.append(f"Observation: {expand_obs}")
+                            lines.append(f"[Expand] Observation: {expand_obs}")
                     # 3) replay 展示（GT 回放）
                     for replay in tail_extra.get("replay", []):
                         act_text = replay.get("action_text") or ""
@@ -4034,20 +4033,24 @@ class GraphAgent:
         """
         if not self._obs_entries:
             return text
-        matches = list(_OBS_BLOCK_PATTERN.finditer(text))
+
+        marker = "\nContext information:"
+        cut = text.find(marker)
+        head, tail = (text[:cut], text[cut:]) if cut != -1 else ("", text)
+
+        matches = list(_OBS_BLOCK_PATTERN.finditer(tail))
         if not matches:
             return text
-        # 按出现顺序对齐 obs_entries，数量不一致时取最小值，避免崩溃
-        limit = min(len(matches), len(self._obs_entries))
         parts: List[str] = []
         last_end = 0
-        for idx, match in enumerate(matches):
-            parts.append(text[last_end : match.start()])
-            if idx >= limit:
+        ctx_idx = 0
+        for match in matches:
+            parts.append(tail[last_end : match.start()])
+            if ctx_idx >= len(self._obs_entries):
                 parts.append(match.group(1))
                 last_end = match.end()
                 continue
-            entry = self._obs_entries[idx]
+            entry = self._obs_entries[ctx_idx]
             obs_text = entry.get("text") or ""
             compressed = bool(entry.get("compressed"))
             cid = entry.get("compressed_id")
@@ -4059,8 +4062,10 @@ class GraphAgent:
             replacement = f"{prefix}Observation: {body}"
             parts.append(replacement)
             last_end = match.end()
-        parts.append(text[last_end:])
-        return "".join(parts)
+            ctx_idx += 1
+        parts.append(tail[last_end:])
+        tail_new = "".join(parts)
+        return head + tail_new
 
     def _compress_obs_entries(self, window: int) -> None:
         """
