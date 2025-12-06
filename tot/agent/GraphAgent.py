@@ -3932,7 +3932,11 @@ class GraphAgent:
             return []
         target = self._next_stage_target()
         lines = ["Set Registry:"]
-        for set_id, meta in sets_meta.items():
+        # 只展示最新（highlight）那一组，避免重复噪声
+        items = sets_meta.items()
+        if highlight and highlight in sets_meta:
+            items = [(highlight, sets_meta[highlight])]
+        for set_id, meta in items:
             if not isinstance(meta, dict):
                 continue
             size = meta.get("size")
