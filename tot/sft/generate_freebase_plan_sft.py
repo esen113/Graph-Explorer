@@ -2052,97 +2052,6 @@ class PlanRollout:
             self._question_dir = qdir
         return self._question_dir
 
-    def _write_step_log(
-        self,
-        *,
-        step_index: int,
-        step: Dict[str, Any],
-        action: Dict[str, Any],
-        thought: str,
-        state_before: Any,
-        next_state: Any,
-        reward: float,
-        done: bool,
-        info: Dict[str, Any],
-        action_display: Optional[str] = None,
-        observation_display: Optional[str] = None,
-        tail_extra: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        qdir = self._ensure_question_dir()
-        if qdir is None:
-            return
-        fname = qdir / f"step_{step_index:03d}.txt"
-        nice_thought = thought
-        if isinstance(nice_thought, str) and nice_thought.lower().startswith("thought:"):
-            nice_thought = nice_thought[len("thought:"):].lstrip()
-        if nice_thought:
-            nice_thought = f"Thought: {nice_thought}"
-        else:
-            nice_thought = "Thought: "
-        act_for_log = action_display if action_display is not None else action
-        if isinstance(act_for_log, dict):
-            act_for_log = json.dumps(act_for_log, ensure_ascii=False)
-        obs_for_log = observation_display if observation_display is not None else next_state
-        lines = [
-            f"Question: {self.question}",
-            f"Step index: {step_index}",
-            f"Step uid: {step.get('uid')}",
-            f"Step kind: {step.get('kind')}",
-            "",
-            nice_thought,
-            f"Action: {act_for_log}",
-            "",
-            "State before:",
-            state_before if isinstance(state_before, str) else json.dumps(state_before, ensure_ascii=False, indent=2),
-            "",
-            "Next state:",
-            obs_for_log if isinstance(obs_for_log, str) else json.dumps(obs_for_log, ensure_ascii=False, indent=2),
-            "",
-            f"Reward: {reward}",
-            f"Done: {done}",
-            f"Err code: {info.get('err_code')}",
-            f"Phase after: {info.get('phase')}",
-        ]
-        # Tail extras (reflection / expand / replay) to mirror JSONL
-        if isinstance(tail_extra, dict):
-            refl = tail_extra.get("reflection")
-            if refl:
-                lines.extend(["", "Reflection:", refl])
-            expand_thought = tail_extra.get("expand_thought")
-            expand_action = tail_extra.get("expand_action")
-            expand_obs = tail_extra.get("expand_prompt")
-            if expand_thought or expand_action:
-                lines.append("")
-            if expand_thought:
-                lines.append(f"Expand thought: {expand_thought}")
-            if expand_action:
-                try:
-                    expand_act_text = json.dumps(expand_action, ensure_ascii=False)
-                except Exception:
-                    expand_act_text = str(expand_action)
-                lines.append(f"Expand action: {expand_act_text}")
-            if expand_obs:
-                lines.append(f"Expand observation: {expand_obs}")
-            replay_list = tail_extra.get("replay") or []
-            if replay_list:
-                lines.append("")
-            for replay in replay_list:
-                r_thought = replay.get("thought")
-                if r_thought:
-                    lines.append(f"[Replay] Thought: {r_thought}")
-                r_act = replay.get("action_json") or replay.get("action_text")
-                if r_act:
-                    if isinstance(r_act, dict):
-                        try:
-                            r_act = json.dumps(r_act, ensure_ascii=False)
-                        except Exception:
-                            r_act = str(r_act)
-                    lines.append(f"[Replay] Action: {r_act}")
-                r_obs = replay.get("observation")
-                if r_obs:
-                    lines.append(f"[Replay] Observation: {r_obs}")
-        fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
-
     def _write_full_log(self, records: list[dict]) -> None:
         """按 JSONL 顺序输出文本日志，每条记录一个文件，避免跳步。"""
         qdir = self._ensure_question_dir()
@@ -2155,14 +2064,15 @@ class PlanRollout:
             except Exception:
                 pass
 
-        ordered = list(records)
-        for idx, rec in enumerate(ordered):
+        ordered = sorted(records, key=lambda r: (int(r.get("step_index", 0)), str(r.get("phase", ""))))
+        for rec in ordered:
+            step_idx = int(rec.get("step_index", 0))
             phase = str(rec.get("phase") or "")
-            fname = qdir / f"step_{idx:03d}_{phase}.txt"
+            fname = qdir / f"step_{step_idx:03d}_{phase}.txt"
             lines: list[str] = [
                 f"Question: {self.question}",
                 f"QID: {self.qid}",
-                f"Step index: {rec.get('step_index')}",
+                f"Step index: {step_idx}",
                 f"Phase: {phase}",
                 f"Step kind: {rec.get('step_kind')}",
                 "",
@@ -2182,50 +2092,13 @@ class PlanRollout:
             reward = rec.get("reward")
             if reward is not None:
                 lines.append(f"Reward: {reward}")
+            done = rec.get("done")
+            if done is not None:
+                lines.append(f"Done: {bool(done)}")
             err = rec.get("err_code")
             if err is not None:
                 lines.append(f"Err code: {err}")
             fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
-
-    def _write_full_transcript(self) -> None:
-        """Dump a human-friendly transcript for the whole question (包含噪声链/Expand)."""
-        qdir = self._ensure_question_dir()
-        if qdir is None or not self.records:
-            return
-        path = qdir / "full_trace.txt"
-
-        def _safe_json(obj: Any) -> str:
-            try:
-                return json.dumps(obj, ensure_ascii=False)
-            except Exception:
-                return str(obj)
-
-        lines: List[str] = [f"QID: {self.qid}", f"Question: {self.question}", ""]
-        records = sorted(self.records, key=lambda r: (r.get("step_index", -1), str(r.get("phase"))))
-        for rec in records:
-            idx = rec.get("step_index")
-            phase = rec.get("phase")
-            kind = rec.get("step_kind")
-            lines.append(f"Step {idx} [{phase}] kind={kind}")
-            state = rec.get("state") or ""
-            if state:
-                lines.append("State:")
-                lines.append(str(state))
-            action = rec.get("action") or ""
-            if phase == "action" and isinstance(rec.get("action_json"), dict):
-                action = _safe_json(rec.get("action_json"))
-            label = "Thought" if phase == "thought" else "Action"
-            lines.append(f"{label}: {action}")
-            if phase == "action":
-                if "reward" in rec:
-                    lines.append(f"Reward: {rec.get('reward')}")
-                if "done" in rec:
-                    lines.append(f"Done: {rec.get('done')}")
-                if "err_code" in rec:
-                    lines.append(f"Err code: {rec.get('err_code')}")
-            lines.append("-" * 40)
-
-        path.write_text("\n".join(str(l) for l in lines).rstrip() + "\n", encoding="utf-8")
 
     def _write_record_logs(self) -> None:
         """为每条 record 生成单独的文本，方便逐步对照 JSONL。"""
