@@ -1893,6 +1893,8 @@ class GraphAgent:
         self._obs_entries: List[Dict[str, Any]] = []
         # 展示层 ID 伪装映射
         self._id_display_map: Dict[str, str] = {}
+        # 压缩块映射：cid -> entry
+        self._compressed_map: Dict[str, Dict[str, Any]] = {}
         self.finished = False
         self.answer = ""
         self.score = 0.0
@@ -3625,12 +3627,17 @@ class GraphAgent:
         try:
             cid = None
             start_step = int(getattr(chain, "start_step", planner_step_idx or 0))
+            # 优先用压缩映射表
             for entry in self._obs_entries:
                 if int(entry.get("step_idx", -1)) == start_step and entry.get("compressed_id"):
                     cid = entry.get("compressed_id")
                     break
+            if cid is None:
+                cid = (self._compressed_map.get(f"c{start_step}") or {}).get("compressed_id")
+            args_new: Dict[str, Any] = {}
             if cid:
-                expand_action.setdefault("args", {})["compressed_id"] = cid
+                args_new["compressed_id"] = cid
+            expand_action["args"] = args_new
         except Exception:
             pass
         expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
@@ -4077,16 +4084,25 @@ class GraphAgent:
             entry["compressed"] = True
             entry["compressed_id"] = cid
             entry["text"] = f"[Observation compressed id={cid}]"
+            try:
+                self._compressed_map[cid] = entry
+            except Exception:
+                pass
 
-    def _decompress_steps(self, step_ids: List[int]) -> None:
+    def _decompress_steps(self, step_ids: Optional[List[int]] = None, compressed_ids: Optional[List[str]] = None) -> None:
         """
-        按 step_ids 恢复对应条目的原文（若已压缩）。
+        按 step_ids 或 compressed_id 恢复对应条目的原文（若已压缩）。
         """
-        if not step_ids:
+        step_ids = step_ids or []
+        compressed_ids = compressed_ids or []
+        if not step_ids and not compressed_ids:
             return
-        restore_set = {int(s) for s in step_ids}
+        restore_steps = {int(s) for s in step_ids if s is not None}
+        restore_cids = {str(c) for c in compressed_ids if c is not None}
         for entry in self._obs_entries:
-            if int(entry.get("step_idx", -1)) not in restore_set:
+            cid = entry.get("compressed_id")
+            step_idx = int(entry.get("step_idx", -1))
+            if step_idx not in restore_steps and cid not in restore_cids:
                 continue
             if not entry.get("compressed"):
                 continue
@@ -4096,6 +4112,11 @@ class GraphAgent:
             entry["text"] = raw
             entry["compressed"] = False
             entry["compressed_id"] = None
+            try:
+                if cid:
+                    self._compressed_map.pop(cid, None)
+            except Exception:
+                pass
 
     def _mask_display_obs(self, obs_text: str) -> str:
         """

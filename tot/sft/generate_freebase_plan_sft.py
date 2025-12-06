@@ -924,23 +924,26 @@ class PlanRollout:
                     )
                     logical_idx += 1
 
-                expand_action = tail_extra.get('expand_action')
-                if expand_action:
-                    try:
-                        expand_text = json.dumps(expand_action, ensure_ascii=False)
-                    except Exception:
-                        expand_text = str(expand_action)
-                    expand_obs = tail_extra.get('expand_prompt') or obs_display
-                    expand_thought = tail_extra.get('expand_thought')
-                    state_expand = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
-                    # 执行展示层的 Expand（解压对应 obs），刷新 state
-                    try:
-                        step_ids = (expand_action.get("args") or {}).get("step_ids") if isinstance(expand_action, dict) else []
-                        if step_ids and hasattr(self.agent, "_decompress_steps"):
-                            self.agent._decompress_steps(step_ids)
+                    expand_action = tail_extra.get('expand_action')
+                    if expand_action:
+                        try:
+                            expand_text = json.dumps(expand_action, ensure_ascii=False)
+                        except Exception:
+                            expand_text = str(expand_action)
+                        expand_obs = tail_extra.get('expand_prompt') or obs_display
+                        expand_thought = tail_extra.get('expand_thought')
+                        state_expand = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
+                        # 执行展示层的 Expand（解压对应 obs），刷新 state
+                        try:
+                            args_expand = (expand_action.get("args") or {}) if isinstance(expand_action, dict) else {}
+                            step_ids = args_expand.get("step_ids") or []
+                            cid_arg = args_expand.get("compressed_id")
+                            cid_list = [cid_arg] if cid_arg else []
+                            if hasattr(self.agent, "_decompress_steps") and (step_ids or cid_list):
+                                self.agent._decompress_steps(step_ids, compressed_ids=cid_list)
                             state_expand = self.agent.current_prompt()
-                    except Exception:
-                        pass
+                        except Exception:
+                            pass
                     # Expand 记录一律使用解压后的 state_expand（如果有）
                     state_for_expand = state_expand or _render_state(next_obs)
                     if expand_thought:
@@ -2141,25 +2144,37 @@ class PlanRollout:
         fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
 
     def _write_full_log(self, records: list[dict]) -> None:
-        """按 JSONL 顺序输出文本日志，避免跳步。"""
+        """按 JSONL 顺序输出文本日志，每条记录一个文件，避免跳步。"""
         qdir = self._ensure_question_dir()
         if qdir is None:
             return
-        fname = qdir / "steps.txt"
-        lines: list[str] = [f"Question: {self.question}", f"QID: {self.qid}", ""]
-        for rec in records:
-            lines.append(f"Step index: {rec.get('step_index')}")
-            lines.append(f"Phase: {rec.get('phase')}")
-            lines.append(f"Step kind: {rec.get('step_kind')}")
-            lines.append("")
+        # 清理旧的逐步日志
+        for old in qdir.glob("step_*.txt"):
+            try:
+                old.unlink()
+            except Exception:
+                pass
+
+        ordered = list(records)
+        for idx, rec in enumerate(ordered):
+            phase = str(rec.get("phase") or "")
+            fname = qdir / f"step_{idx:03d}_{phase}.txt"
+            lines: list[str] = [
+                f"Question: {self.question}",
+                f"QID: {self.qid}",
+                f"Step index: {rec.get('step_index')}",
+                f"Phase: {phase}",
+                f"Step kind: {rec.get('step_kind')}",
+                "",
+                "State:",
+            ]
             state = rec.get("state")
-            action = rec.get("action")
-            obs = rec.get("observation")
-            lines.append("State:")
             lines.append(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False, indent=2))
             lines.append("")
             lines.append("Action:")
+            action = rec.get("action")
             lines.append(action if isinstance(action, str) else json.dumps(action, ensure_ascii=False))
+            obs = rec.get("observation")
             if obs is not None:
                 lines.append("")
                 lines.append("Observation:")
@@ -2170,8 +2185,7 @@ class PlanRollout:
             err = rec.get("err_code")
             if err is not None:
                 lines.append(f"Err code: {err}")
-            lines.append("-" * 60)
-        fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
+            fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
 
     def _write_full_transcript(self) -> None:
         """Dump a human-friendly transcript for the whole question (包含噪声链/Expand)."""
