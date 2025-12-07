@@ -971,7 +971,7 @@ class PlanRollout:
                         done=done_act,
                         err_code=None,
                         meta=None,
-                        observation=expand_obs,
+                        observation="Expand applied.",
                     )
                     logical_idx += 1
 
