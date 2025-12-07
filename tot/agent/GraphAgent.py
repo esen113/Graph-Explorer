@@ -3624,6 +3624,7 @@ class GraphAgent:
         expand_action = self.noise_mgr.build_expand_action(chain)
         # 若入口步已被压缩，附带压缩块 ID，便于展示/还原；同时将 plan 下标映射到 exec 步号
         try:
+            exec_start: Optional[int] = None
             plan_start = int(getattr(chain, "start_step", planner_step_idx or 0))
             exec_start = self._plan_step_to_exec_step.get(plan_start)
 
@@ -3647,13 +3648,15 @@ class GraphAgent:
             expand_action["args"] = args_new
         except Exception:
             pass
-        expand_prompt = self.noise_mgr.build_expand_action_prompt(obs_display)
+        # 真实执行 Expand：解压并 pin 对应步，返回简短观测
+        try:
+            expand_prompt, *_ = self._handle_expand_action(expand_action, {})
+        except Exception:
+            expand_prompt = "Expand applied: no-op"
         # 展示层 Expand 思考：保持模糊，不泄露具体关系
         expand_thought = "Thought: Observation doesn’t match expectations; Expand back to the earlier step."
         if mode != "strip" and reflection_text:
             expand_thought = "Thought: Observation doesn’t match expectations; Expand back and continue along an alternative path."
-        self._apply_expand_display_only(chain, expand_action, expand_prompt)
-
         # 展示用 GT 回放（不改图，只为上下文完整）
         replay_nodes: List[Dict[str, Any]] = []
         # 基于当前展示 prompt 构造逐条累积的 state 快照

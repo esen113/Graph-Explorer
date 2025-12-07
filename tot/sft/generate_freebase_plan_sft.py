@@ -776,6 +776,16 @@ class PlanRollout:
                     return fallback
             return fallback
 
+        def _strip_replay_lines(txt: str) -> str:
+            if not isinstance(txt, str):
+                return txt
+            out: List[str] = []
+            for ln in txt.splitlines():
+                if ln.lstrip().startswith("[Replay] "):
+                    continue
+                out.append(ln)
+            return "\n".join(out).rstrip()
+
         def _assemble_thought(
             decision_sentence: str,
             action: Dict[str, Any],
@@ -912,40 +922,32 @@ class PlanRollout:
             # 序列化尾部插入的反思/Expand（来自 GraphAgent _on_noise_chain_tail）
             if isinstance(tail_extra, dict):
                 reflect_text = tail_extra.get('reflection')
+                state_after_tail = None
+                try:
+                    state_after_tail = self.agent.current_prompt()
+                except Exception:
+                    state_after_tail = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else _render_state(next_obs)
+
                 if reflect_text:
-                    state_reflect = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
                     reflect_text = _assemble_thought(reflect_text, action_gt, None)
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=self.agent.current_prompt() if hasattr(self.agent, "current_prompt") else (state_reflect or _render_state(next_obs)),  # 保留 Agent 展示层上下文
+                        state=state_after_tail or _render_state(next_obs),  # 保留 Agent 展示层上下文
                         action_text=reflect_text,
                         step_kind='reflect',
                     )
                     logical_idx += 1
 
-                    expand_action = tail_extra.get('expand_action')
-                    if expand_action:
-                        try:
-                            expand_text = json.dumps(expand_action, ensure_ascii=False)
-                        except Exception:
-                            expand_text = str(expand_action)
-                        expand_obs = tail_extra.get('expand_prompt') or obs_display
-                        expand_thought = tail_extra.get('expand_thought')
-                        state_expand = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else None
-                        # 执行展示层的 Expand（解压对应 obs），刷新 state
-                        try:
-                            args_expand = (expand_action.get("args") or {}) if isinstance(expand_action, dict) else {}
-                            step_ids = args_expand.get("step_ids") or []
-                            cid_arg = args_expand.get("compressed_id")
-                            cid_list = [cid_arg] if cid_arg else []
-                            if hasattr(self.agent, "_decompress_steps") and (step_ids or cid_list):
-                                self.agent._decompress_steps(step_ids, compressed_ids=cid_list)
-                            state_expand = self.agent.current_prompt()
-                        except Exception:
-                            pass
-                    # Expand 记录一律使用解压后的 state_expand（如果有）
-                    state_for_expand = state_expand or _render_state(next_obs)
+                expand_action = tail_extra.get('expand_action')
+                expand_obs = tail_extra.get('expand_prompt') or ""
+                expand_thought = tail_extra.get('expand_thought')
+                if expand_action:
+                    try:
+                        expand_text = json.dumps(expand_action, ensure_ascii=False)
+                    except Exception:
+                        expand_text = str(expand_action)
+                    state_for_expand = _strip_replay_lines(state_after_tail or _render_state(next_obs)) or ""
                     if expand_thought:
                         expand_thought = _assemble_thought(
                             expand_thought, action_gt, None, use_history_prefix=False, include_expect=True, include_fallback=True
@@ -972,18 +974,15 @@ class PlanRollout:
                         observation=expand_obs,
                     )
                     logical_idx += 1
+
                 # Replay GT 轨迹（展示层）：首条加一行 Thought 串场
                 replay_list = tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []
+                acc_state = _strip_replay_lines(state_after_tail or _render_state(next_obs)) or ""
                 first_replay = True
                 for replay in replay_list:
                     replay_action = replay.get('action_json')
                     replay_text = replay.get('action_text') or (json.dumps(replay_action, ensure_ascii=False) if replay_action else "")
                     replay_obs = replay.get('observation') or obs_display
-                    # 直接使用当前 Agent 展示状态，保证包含已解压的上下文
-                    try:
-                        state_replay = self.agent.current_prompt()
-                    except Exception:
-                        state_replay = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else _render_state(next_obs)
                     if first_replay:
                         thought_text = _assemble_thought(
                             "Replaying from the earlier ambiguous observation; try the alternative relation that seems more plausible.",
@@ -995,14 +994,12 @@ class PlanRollout:
                         )
                         first_replay = False
                     else:
-                        # 后续 replay 用基础模板（基于当前 action/预期），避免重复文案
                         thought_text = _assemble_thought("", action_gt, None, use_history_prefix=True, include_expect=True, include_fallback=True)
-                    # 将 replay 思想也存入 tail_extra replay 中，便于 text log 写入
                     replay["thought"] = thought_text
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=state_replay or _render_state(next_obs),
+                        state=acc_state or _render_state(next_obs),
                         action_text=thought_text,
                         step_kind='replay_thought',
                     )
@@ -1010,7 +1007,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
-                        state=state_replay or _render_state(next_obs),  # 保留 Agent 展示层上下文
+                        state=acc_state or _render_state(next_obs),  # 保留 Agent 展示层上下文
                         action_text=replay_text,
                         step_kind='replay',
                         action_json=replay_action if isinstance(replay_action, dict) else None,
@@ -1021,6 +1018,10 @@ class PlanRollout:
                         observation=replay_obs,
                     )
                     logical_idx += 1
+                    if replay_text:
+                        acc_state = (acc_state + f"\n[Replay] Action: {replay_text}").rstrip()
+                    if replay_obs:
+                        acc_state = (acc_state + f"\n[Replay] Observation: {replay_obs}").rstrip()
 
             obs, info, done = next_obs, info_after, done_act
             last_prompt = next_obs  # 更新完整上下文
