@@ -3622,18 +3622,26 @@ class GraphAgent:
             reflection_text = self.noise_mgr.build_reflection_thought(rec_last, chain)
 
         expand_action = self.noise_mgr.build_expand_action(chain)
-        # 若入口步已被压缩，附带压缩块 ID，便于展示/还原
+        # 若入口步已被压缩，附带压缩块 ID，便于展示/还原；同时将 plan 下标映射到 exec 步号
         try:
+            plan_start = int(getattr(chain, "start_step", planner_step_idx or 0))
+            exec_start = self._plan_step_to_exec_step.get(plan_start)
+
+            args_new: Dict[str, Any] = dict(expand_action.get("args") or {})
+            if exec_start is not None:
+                args_new["step_ids"] = [int(exec_start)]
+            else:
+                args_new.pop("step_ids", None)
+
             cid = None
-            start_step = int(getattr(chain, "start_step", planner_step_idx or 0))
-            # 优先用压缩映射表
-            for entry in self._obs_entries:
-                if int(entry.get("step_idx", -1)) == start_step and entry.get("compressed_id"):
-                    cid = entry.get("compressed_id")
-                    break
-            if cid is None:
-                cid = (self._compressed_map.get(f"c{start_step}") or {}).get("compressed_id")
-            args_new: Dict[str, Any] = {}
+            if exec_start is not None:
+                for entry in self._obs_entries:
+                    if int(entry.get("step_idx", -1)) == int(exec_start) and entry.get("compressed_id"):
+                        cid = entry.get("compressed_id")
+                        break
+                if cid is None:
+                    mapped = self._compressed_map.get(f"c{exec_start}") or {}
+                    cid = mapped.get("compressed_id") or (f"c{exec_start}" if mapped else None)
             if cid:
                 args_new["compressed_id"] = cid
             expand_action["args"] = args_new
@@ -3740,6 +3748,11 @@ class GraphAgent:
                 continue
             if exec_step not in self._obs_by_step:
                 continue
+            # 确保展开时解压目标步的 Observation
+            try:
+                self._decompress_steps(step_ids=[exec_step])
+            except Exception:
+                pass
             if exec_step not in self._pinned_steps:
                 self._pinned_order.append(exec_step)
             self._pinned_steps[exec_step] = current_round if ttl > 0 else None
@@ -4077,11 +4090,15 @@ class GraphAgent:
         total = len(self._obs_entries)
         if total <= window:
             return
+        pinned_steps = set(getattr(self, "_pinned_steps", {}).keys())
         keep_from = total - window
         for idx, entry in enumerate(self._obs_entries):
             if idx >= keep_from:
                 continue
             if entry.get("compressed"):
+                continue
+            step_idx = int(entry.get("step_idx", -1))
+            if step_idx in pinned_steps:
                 continue
             raw = entry.get("text") or ""
             cid = entry.get("compressed_id") or f"c{entry.get('step_idx')}"
