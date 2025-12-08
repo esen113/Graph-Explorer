@@ -767,7 +767,14 @@ class PlanRollout:
         last_prompt: Optional[str] = obs  # 保留完整上下文（含历史）用于 state
 
         def _render_state(fallback: Any) -> Any:
-            """优先用 Agent 的展示层 prompt（含压缩/噪声），否则退回传入值。"""
+            """
+            优先返回调用方提供的完整 prompt（last_prompt/acc_state），
+            若为空再回退到 Agent 的展示层 prompt。
+            """
+            if isinstance(fallback, str) and fallback.strip():
+                text = fallback
+                if ("Context information:" in text) or ("Question:" in text):
+                    return text
             agent = getattr(self, "agent", None)
             if agent and hasattr(agent, "current_prompt"):
                 try:
@@ -919,6 +926,8 @@ class PlanRollout:
             action_idx = logical_idx
             logical_idx += 1
 
+            last_prompt_override = None
+
             # 序列化尾部插入的反思/Expand（来自 GraphAgent _on_noise_chain_tail）
             if isinstance(tail_extra, dict):
                 reflect_text = tail_extra.get('reflection')
@@ -976,55 +985,85 @@ class PlanRollout:
                     logical_idx += 1
 
                 # Replay GT 轨迹（展示层）：首条加一行 Thought 串场
-                replay_list = tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []
+                resume_list = tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []
                 acc_state = _strip_replay_lines(state_after_tail or _render_state(next_obs)) or ""
-                first_replay = True
-                for replay in replay_list:
-                    replay_action = replay.get('action_json')
-                    replay_text = replay.get('action_text') or (json.dumps(replay_action, ensure_ascii=False) if replay_action else "")
-                    replay_obs = replay.get('observation') or obs_display
-                    if first_replay:
+                first_resume = True
+                for resume in resume_list:
+                    resume_action = resume.get('action_json')
+                    resume_text = resume.get('action_text') or (
+                        json.dumps(resume_action, ensure_ascii=False) if resume_action else ""
+                    )
+                    resume_obs = resume.get('observation') or obs_display
+
+                    action_for_thought = resume_action if isinstance(resume_action, dict) else action_gt
+
+                    if first_resume:
                         thought_text = _assemble_thought(
-                            "Replaying from the earlier ambiguous observation; try the alternative relation that seems more plausible.",
-                            action_gt,
+                            "Noise has been exposed; continue with the intended steps along the correct path.",
+                            action_for_thought,
                             None,
                             use_history_prefix=False,
                             include_expect=True,
                             include_fallback=True,
                         )
-                        first_replay = False
+                        first_resume = False
                     else:
-                        thought_text = _assemble_thought("", action_gt, None, use_history_prefix=True, include_expect=True, include_fallback=True)
-                    replay["thought"] = thought_text
+                        thought_text = _assemble_thought(
+                            "",
+                            action_for_thought,
+                            None,
+                            use_history_prefix=True,
+                            include_expect=True,
+                            include_fallback=True,
+                        )
+
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
                         state=acc_state or _render_state(next_obs),
                         action_text=thought_text,
-                        step_kind='replay_thought',
                     )
                     logical_idx += 1
+
+                    step_kind_resume = None
+                    if isinstance(resume_action, dict):
+                        name = str(resume_action.get("name") or "").lower()
+                        step_kind_resume = {
+                            "retrievenode": "retrieve",
+                            "hop": "hop",
+                            "intersect": "intersect",
+                            "filter": "filter",
+                            "diff": "diff",
+                            "nodefeature": "node_feature",
+                        }.get(name)
+
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
                         state=acc_state or _render_state(next_obs),  # 保留 Agent 展示层上下文
-                        action_text=replay_text,
-                        step_kind='replay',
-                        action_json=replay_action if isinstance(replay_action, dict) else None,
+                        action_text=resume_text,
+                        step_kind=step_kind_resume,
+                        action_json=resume_action if isinstance(resume_action, dict) else None,
                         reward=0.0,
                         done=done_act,
                         err_code=None,
                         meta=None,
-                        observation=replay_obs,
+                        observation=resume_obs,
                     )
                     logical_idx += 1
-                    if replay_text:
-                        acc_state = (acc_state + f"\n[Replay] Action: {replay_text}").rstrip()
-                    if replay_obs:
-                        acc_state = (acc_state + f"\n[Replay] Observation: {replay_obs}").rstrip()
+
+                    if thought_text:
+                        acc_state = (acc_state + "\n" + thought_text).rstrip()
+                    if resume_text:
+                        acc_state = (acc_state + f"\nAction: {resume_text}").rstrip()
+                    if resume_obs:
+                        acc_state = (acc_state + f"\nObservation: {resume_obs}").rstrip()
+
+                if resume_list:
+                    last_prompt_override = acc_state
 
             obs, info, done = next_obs, info_after, done_act
-            last_prompt = next_obs  # 更新完整上下文
+            last_prompt = last_prompt_override or next_obs  # 更新完整上下文
             last_display_obs = obs_display
             self._sync_sets_from_agent()
             if done:

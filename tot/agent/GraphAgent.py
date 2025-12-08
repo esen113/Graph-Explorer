@@ -411,6 +411,12 @@ class GraphAgent:
             hide_plan_flag = env_hide.lower() in {"1", "true", "yes", "on"}
         self.show_plan_hints = not hide_plan_flag
 
+        hide_replay_flag = False
+        env_hide_replay = os.getenv("TOT_HIDE_REPLAY_HINTS")
+        if env_hide_replay is not None:
+            hide_replay_flag = env_hide_replay.lower() in {"1", "true", "yes", "on"}
+        self.show_replay_hints = not hide_replay_flag
+
         self.REASON_MAX = getattr(args, "reason_max", 70)
         self.JSON_MAX = getattr(args, "json_max", 80)
         self.REFL_CHAR_BUDGET = getattr(
@@ -2651,13 +2657,14 @@ class GraphAgent:
                         if expand_obs:
                             lines.append(f"[Expand] Observation: {expand_obs}")
                     # 3) replay 展示（GT 回放）
-                    for replay in tail_extra.get("replay", []):
-                        act_text = replay.get("action_text") or ""
-                        obs_text = replay.get("observation") or ""
-                        if act_text:
-                            lines.append(f"[Replay] Action: {act_text}")
-                        if obs_text:
-                            lines.append(f"[Replay] Observation: {obs_text}")
+                    if getattr(self, "show_replay_hints", True):
+                        for replay in tail_extra.get("replay", []):
+                            act_text = replay.get("action_text") or ""
+                            obs_text = replay.get("observation") or ""
+                            if act_text:
+                                lines.append(f"[Replay] Action: {act_text}")
+                            if obs_text:
+                                lines.append(f"[Replay] Observation: {obs_text}")
                 self._last_tail_extra = tail_extra
                 if not tail_extra:
                     self._last_tail_extra = None
