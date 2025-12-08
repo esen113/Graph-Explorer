@@ -1613,6 +1613,7 @@ class PlanRollout:
             "step_index": step_index,
             "phase": phase,
             "state": state_text,
+            "state_linear": state_text,
             "action": action_text_out,
         }
         if self._plan_step_total > 0:
@@ -2118,7 +2119,7 @@ class PlanRollout:
                 "",
                 "State:",
             ]
-            state = rec.get("state")
+            state = rec.get("state_linear") or rec.get("state")
             lines.append(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False, indent=2))
             lines.append("")
             lines.append("Action:")
@@ -2166,7 +2167,7 @@ class PlanRollout:
                 lines.append(f"Plan step total: {rec.get('plan_step_total')}")
             lines.append("")
             lines.append("State:")
-            lines.append(str(rec.get("state") or ""))
+            lines.append(str(rec.get("state_linear") or rec.get("state") or ""))
             lines.append("")
             label = "Thought" if phase == "thought" else "Action"
             action_line = rec.get("action")
