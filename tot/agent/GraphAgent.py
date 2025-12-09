@@ -3960,7 +3960,7 @@ class GraphAgent:
         if not sets_meta:
             return []
         target = self._next_stage_target()
-        lines = ["Set Registry:"]
+        lines = ["Set Registry (ID := creator | size):"]
         # 只展示最新（highlight）那一组，避免重复噪声
         items = sets_meta.items()
         if highlight and highlight in sets_meta:
@@ -3968,15 +3968,20 @@ class GraphAgent:
         for set_id, meta in items:
             if not isinstance(meta, dict):
                 continue
+            # skip helper/internal sets from display
+            if isinstance(set_id, str) and set_id.endswith("_helper"):
+                continue
             size = meta.get("size")
             summary = meta.get("summary") or meta.get("op") or ""
+            # 规范化 created_by 展示
+            creator = meta.get("created_by") or summary
+            size_text = f"size={size}" if size is not None else "size=?"
             tags: List[str] = []
             if highlight and set_id == highlight:
                 tags.append("latest")
             if target and set_id == target:
                 tags.append("stage-target")
             tag_str = f" [{' '.join(tags)}]" if tags else ""
-            size_text = f"size={size}" if size is not None else "size=?"
             members = meta.get("members")
             if not members:
                 members = (meta.get("actual") or {}).get("members")
@@ -3985,7 +3990,7 @@ class GraphAgent:
                 preview = f"{preview} …(+{remaining})"
             elif not preview:
                 preview = meta.get("preview")
-            lines.append(f"- {set_id} | {size_text} | {summary}{tag_str}")
+            lines.append(f"{set_id} := {creator} | {size_text}{tag_str}")
             if preview:
                 lines.append(f"  {preview}")
         return lines
