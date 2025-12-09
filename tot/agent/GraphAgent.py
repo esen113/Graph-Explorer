@@ -3262,15 +3262,21 @@ class GraphAgent:
         rf = getattr(self, "relation_filter", None)
         if rf is not None:
             try:
-                filtered = rf.filter_relations(
+                res_filtered = rf.filter_relations(
                     entries,
                     forced_keep=forced,
                     rel_usage=getattr(self, "rel_usage_count", None),
+                    return_scores=True,
                 )
+                if isinstance(res_filtered, tuple):
+                    filtered, score_map = res_filtered
+                else:
+                    filtered, score_map = res_filtered, {}
             except Exception as exc:
                 logger.warning("Relation filter error: %s", exc)
                 self.relation_filter = None
                 filtered = entries
+                score_map = {}
             else:
                 if filtered is not entries and len(filtered) < len(entries):
                     kept = {rel for rel, _ in filtered}
@@ -3283,14 +3289,42 @@ class GraphAgent:
                             "after": len(filtered),
                             "dropped": dropped,
                             "kept": [rel for rel, _ in filtered],
+                            "forced_keep": list(forced),
                         }
                         self._log_relation_filter_event(event)
                         cur_step = getattr(self, "_step_no", None)
+                        plan_uid = None
+                        if self.detector and getattr(self.detector, "current_step", None):
+                            try:
+                                step_ctx = self.detector.current_step()
+                                plan_uid = step_ctx.get("uid")
+                            except Exception:
+                                plan_uid = None
                         key = (cur_step, node_id)
                         self._dropped_relations[key] = dropped
                         for rel in dropped:
+                            info = score_map.get(rel, {})
+                            reason = "below_threshold"
+                            if info and info.get("score") is not None and info.get("threshold") is not None:
+                                if info["score"] >= info["threshold"]:
+                                    reason = "filtered"
                             self._relation_filter_recent_drops.append(
-                                {"rel": rel, "node_id": node_id, "step": cur_step}
+                                {
+                                    "rel": rel,
+                                    "node_id": node_id,
+                                    "step": cur_step,
+                                    "plan_uid": plan_uid,
+                                    "forced_keep": list(forced),
+                                    "rel_usage_count": (getattr(self, "rel_usage_count", {}) or {}).get(rel),
+                                    "score": info.get("score"),
+                                    "score_sem": info.get("score_sem"),
+                                    "threshold": info.get("threshold"),
+                                    "before": [r for r, _ in entries],
+                                    "after": [r for r, _ in filtered],
+                                    "reason": reason,
+                                    "qid": getattr(self, "qid", None),
+                                    "question": getattr(self, "question", None),
+                                }
                             )
         return ", ".join(display for _, display in filtered if display)
 
@@ -3315,6 +3349,12 @@ class GraphAgent:
                 "relation": rel,
                 "src_ids": list(src_ids),
                 "dropped_records": hits,
+                "step_idx": cur_step,
+                "plan_uid": hits[0].get("plan_uid") if hits else None,
+                "rel_usage_count": (getattr(self, "rel_usage_count", {}) or {}).get(rel),
+                "forced_keep": hits[0].get("forced_keep") if hits else None,
+                "qid": getattr(self, "qid", None),
+                "question": getattr(self, "question", None),
             }
             self._log_relation_filter_event(event)
 

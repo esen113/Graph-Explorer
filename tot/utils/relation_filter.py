@@ -206,9 +206,10 @@ class RelationFilter:
         entries: Sequence[RelationEntry],
         forced_keep: Optional[Sequence[str]] = None,
         rel_usage: Optional[Dict[str, int]] = None,
-    ) -> List[RelationEntry]:
+        return_scores: bool = False,
+    ) -> List[RelationEntry] | Tuple[List[RelationEntry], Dict[str, Dict[str, float]]]:
         if not entries:
-            return []
+            return ([], {}) if return_scores else []
         whitelist_tokens = ("notable_types", "node_type", "type.object")
         forced_set = set(forced_keep or [])
         always_keep = []
@@ -221,16 +222,17 @@ class RelationFilter:
                 remaining.append(item)
         if not remaining or not self.enabled or not self.profile:
             combined = always_keep + remaining
-            return combined
+            return (combined, {}) if return_scores else combined
         emb = self.profile.get("emb")
         if emb is None or not len(emb):
             combined = always_keep + remaining
-            return combined
+            return (combined, {}) if return_scores else combined
 
         # 统一阈值：score >= 0.2 的都保留，不再按度数/topk裁剪
         threshold = 0.20
 
         sims: List[Tuple[int, float]] = []
+        score_map: Dict[str, Dict[str, float]] = {}
         for idx, (rel, _) in enumerate(remaining):
             vec = self._relation_vector(rel)
             if vec is None:
@@ -239,12 +241,13 @@ class RelationFilter:
             score_sem = self._semantic_score(vec)
             score = self._apply_usage_penalty(rel, score_sem, rel_usage)
             sims.append((idx, score))
+            score_map[rel] = {"score": score, "threshold": threshold, "score_sem": score_sem}
 
         keep = [idx for idx, score in sims if score >= threshold]
         keep_set = {idx for idx in keep if 0 <= idx < len(remaining)}
         if not keep_set:
             combined = always_keep + remaining
-            return combined
+            return (combined, score_map) if return_scores else combined
         filtered = [remaining[i] for i in range(len(remaining)) if i in keep_set]
         combined = always_keep + filtered
         deduped: List[RelationEntry] = []
@@ -253,4 +256,6 @@ class RelationFilter:
             if rel not in seen:
                 deduped.append((rel, display))
                 seen.add(rel)
+        if return_scores:
+            return deduped, score_map
         return deduped
