@@ -228,8 +228,8 @@ class RelationFilter:
             combined = always_keep + remaining
             return (combined, {}) if return_scores else combined
 
-        # 统一阈值：score >= 0.2 的都保留，不再按度数/topk裁剪
-        threshold = 0.20
+        # 统一阈值：score >= 0.10 的都保留，不再按度数/topk裁剪
+        threshold = 0.10
 
         sims: List[Tuple[int, float]] = []
         score_map: Dict[str, Dict[str, float]] = {}
