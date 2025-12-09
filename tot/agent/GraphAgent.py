@@ -3961,6 +3961,53 @@ class GraphAgent:
             return []
         target = self._next_stage_target()
         lines = ["Set Registry (ID := creator | size):"]
+
+        def _format_creator(meta: dict) -> str:
+            actual = meta.get("actual") or {}
+            op = str(meta.get("created_by") or meta.get("op") or actual.get("kind") or "").lower()
+            # Prefer explicit created_by if present
+            if meta.get("created_by"):
+                return str(meta.get("created_by"))
+            if op in {"hop", "forwardhop", "reversehop"}:
+                rel = actual.get("rel") or meta.get("rel")
+                rev = bool(actual.get("reverse", False) or meta.get("reverse"))
+                k_val = actual.get("k") or meta.get("k") or 1
+                src = actual.get("src_ids") or meta.get("src_ids") or meta.get("requires") or []
+                if not isinstance(src, (list, tuple)):
+                    src = [src]
+                src_fmt = ", ".join(str(s) for s in src[:2])
+                if len(src) > 2:
+                    src_fmt += " …"
+                hop_name = "ReverseHop" if rev else "ForwardHop"
+                return f"{hop_name}(src=[{src_fmt}], rel={rel}, k={k_val})"
+            if op in {"retrievenode", "retrieve"}:
+                kw = actual.get("keyword") or meta.get("keyword") or actual.get("value") or meta.get("value")
+                kw = self._shorten_value(kw, limit=40)
+                return f'RetrieveNode(keyword="{kw}")'
+            if op == "filter":
+                return f'Filter(from_set="{actual.get("from_set") or meta.get("from_set")}", attr={actual.get("attr")}, op={actual.get("op")}, value={self._shorten_value(actual.get("value") or meta.get("value"))})'
+            if op in {"orderby", "sort"}:
+                return f'OrderBy(from_set="{actual.get("from_set") or meta.get("from_set")}", attr={actual.get("attr")}, dir={(actual.get("dir") or meta.get("dir") or "ASC")})'
+            if op == "topk":
+                return f'TopK(from_set="{actual.get("from_set") or meta.get("from_set")}", k={actual.get("k") or meta.get("k")})'
+            if op in {"union", "intersect", "diff"}:
+                sets = actual.get("sets") or meta.get("requires") or meta.get("sets") or []
+                sets_str = ", ".join(str(s) for s in sets)
+                op_name = op.capitalize()
+                return f"{op_name}(sets=[{sets_str}])"
+            if op in {"nodefeature", "nodefeaturescan"}:
+                ids = actual.get("ids") or meta.get("ids") or []
+                if not isinstance(ids, (list, tuple)):
+                    ids = [ids]
+                ids_str = ", ".join(str(i) for i in ids[:2])
+                if len(ids) > 2:
+                    ids_str += " …"
+                attr = actual.get("attr") or meta.get("attr")
+                label = "NodeFeatureScan" if op == "nodefeaturescan" else "NodeFeature"
+                return f'{label}(ids=[{ids_str}], attr={attr})'
+            if meta.get("summary"):
+                return str(meta.get("summary"))
+            return meta.get("op") or "?"
         # 只展示最新（highlight）那一组，避免重复噪声
         items = sets_meta.items()
         if highlight and highlight in sets_meta:
@@ -3974,7 +4021,7 @@ class GraphAgent:
             size = meta.get("size")
             summary = meta.get("summary") or meta.get("op") or ""
             # 规范化 created_by 展示
-            creator = meta.get("created_by") or summary
+            creator = _format_creator(meta) or summary
             size_text = f"size={size}" if size is not None else "size=?"
             tags: List[str] = []
             if highlight and set_id == highlight:
