@@ -393,7 +393,10 @@ def main():
         )
 
     preprocess_fn = build_preprocess_fn(tok, args.max_seq_len, args.recheck_anti_leak)
-    proc = dataset.map(preprocess_fn, remove_columns=dataset.column_names, num_proc=os.cpu_count())
+    num_proc = int(os.getenv("HF_DATASETS_NUM_PROC", "0"))
+    if num_proc <= 0:
+        num_proc = min(os.cpu_count() or 1, 8)
+    proc = dataset.map(preprocess_fn, remove_columns=dataset.column_names, num_proc=num_proc)
 
     # 过滤空样本（被 ignore 或 token 化失败）
     proc = proc.filter(lambda x: (not x.get("ignore", False)) and len(x["input_ids"]) > 0)
