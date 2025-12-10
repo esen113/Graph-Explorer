@@ -259,21 +259,22 @@ class StageManager:
                     ordered = args_obj
                 return json.dumps({"name": name, "args": ordered}, ensure_ascii=False, separators=(",", ":"))
 
-            actions_list = []
-            for sig in sorted(history_actions):
-                actions_list.append(sig2pretty.get(sig) or _fallback_pretty(sig) or sig)
+            if getattr(self.agent, "show_do_not_repeat", False):
+                actions_list = []
+                for sig in sorted(history_actions):
+                    actions_list.append(sig2pretty.get(sig) or _fallback_pretty(sig) or sig)
 
-            if actions_list:
-                do_not_repeat = ("Do not repeat any of the following actions:\n- "
-                                 + "\n- ".join(actions_list))
-                text += "\n\n" + do_not_repeat
-                short = do_not_repeat if len(do_not_repeat) < 200 else do_not_repeat[:200] + "…"
-                self.agent._log("prompt", f"Past-actions injected: {short}")
+                if actions_list:
+                    do_not_repeat = ("Do not repeat any of the following actions:\n- "
+                                     + "\n- ".join(actions_list))
+                    text += "\n\n" + do_not_repeat
+                    short = do_not_repeat if len(do_not_repeat) < 200 else do_not_repeat[:200] + "…"
+                    self.agent._log("prompt", f"Past-actions injected: {short}")
         if phase == "thought":
             history_thoughts = set()
             for s in self.stack:
                 history_thoughts |= getattr(s, "executed_thoughts", set())
-            if history_thoughts:
+            if history_thoughts and getattr(self.agent, "show_do_not_repeat", False):
                 thoughts_list = [f"Thought: {t}" for t in sorted(history_thoughts)]
                 do_not_repeat_th = ("Do not repeat any of the following thoughts:\n- "
                                     + "\n- ".join(thoughts_list))

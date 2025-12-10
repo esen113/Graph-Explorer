@@ -622,6 +622,11 @@ class GraphAgent:
 
         # -------- NEW ★ build a global whitelist of relations --------
         self.allowed_relations: Set[str] = set()
+        show_do_not_repeat = bool(getattr(args, "show_do_not_repeat", False))
+        env_dnr = os.getenv("TOT_SHOW_DO_NOT_REPEAT")
+        if env_dnr is not None:
+            show_do_not_repeat = env_dnr.strip().lower() in {"1", "true", "yes", "on"}
+        self.show_do_not_repeat = show_do_not_repeat
         compress_window = int(getattr(args, "context_compress_window", 0) or 0)
         env_ctx = os.getenv("CONTEXT_COMPRESS_WINDOW")
         if env_ctx is not None:
