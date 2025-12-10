@@ -1406,7 +1406,7 @@ class PlanRollout:
     def _describe_hop(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
         rel = args.get("rel", "")
-        reverse = bool(args.get("reverse", False))
+        reverse = bool(args.get("reverse", False)) or action.get("name") == "ReverseHop"
         src_ids = args.get("src") or []
         if src_ids:
             src_preview = ", ".join(self._node_label(n) for n in src_ids[:2])
@@ -1814,9 +1814,10 @@ class PlanRollout:
                 len(src_nodes),
                 len(dest_nodes),
             )
+            hop_name = "ReverseHop" if reverse else "ForwardHop"
             return {
-                "name": "Hop",
-                "args": {"src": src_for_action, "rel": rel, "k": k, "reverse": reverse},
+                "name": hop_name,
+                "args": {"src": src_for_action, "rel": rel, "k": k},
             }
 
         if kind == "sort":
@@ -1984,7 +1985,7 @@ class PlanRollout:
         alt_rel = noise_meta.get("relation")
         alt_feat = noise_meta.get("feature")
         # Only proceed if we have an alternative signal
-        if name == "Hop":
+        if name in {"Hop", "ForwardHop", "ReverseHop"}:
             rel_gt = args.get("rel")
             if not alt_rel or not rel_gt or alt_rel == rel_gt:
                 return None
@@ -2007,7 +2008,7 @@ class PlanRollout:
         if not name:
             return None
         args = action.get("args", {}) or {}
-        if name == "Hop":
+        if name in {"Hop", "ForwardHop", "ReverseHop"}:
             rel = args.get("rel") or ""
             direction = self._relation_direction_hint(rel) or "relevant"
             next_attr = self._next_attr_hint(next_step)
@@ -2042,7 +2043,7 @@ class PlanRollout:
     def _build_fallback(self, name: Optional[str], action: Dict[str, Any]) -> Optional[str]:
         if not name:
             return None
-        if name in {"Hop", "Filter", "OrderBy", "TopK"}:
+        if name in {"Hop", "ForwardHop", "ReverseHop", "Filter", "OrderBy", "TopK"}:
             return "If this step is empty or looks off, I will Expand back to the previous step and try another path."
         return None
 
