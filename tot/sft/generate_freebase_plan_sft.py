@@ -913,7 +913,8 @@ class PlanRollout:
             self._append_sft_record(
                 step_index=logical_idx,
                 phase='action',
-                state=_render_state(last_prompt or state_before_action),  # 用 Agent 展示层上下文
+                # Prefer the action-phase prompt; fall back to the previous prompt if missing.
+                state=_render_state(state_before_action or last_prompt),
                 action_text=action_display,
                 step_kind=step.get('kind'),
                 action_json=action_gt,
