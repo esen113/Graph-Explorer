@@ -45,6 +45,20 @@ def bf16_available() -> bool:
         return False
 
 
+def is_distributed() -> bool:
+    """Detect DDP launch via env vars (works before dist.init)."""
+    try:
+        if int(os.getenv("WORLD_SIZE", "1")) > 1:
+            return True
+    except Exception:
+        pass
+    try:
+        import torch.distributed as dist
+        return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    except Exception:
+        return False
+
+
 def pick_compute_dtype(user: str = "auto"):
     if user.lower() == "bf16":
         return torch.bfloat16
@@ -238,11 +252,18 @@ def load_qlora_base(model_name: str, attn_impl: str, compute_dtype: torch.dtype)
         bnb_4bit_quant_type="nf4",
         bnb_4bit_compute_dtype=compute_dtype,
     )
-    # 让 HF 自动做多卡切分；也可自行传 device_map / max_memory
+    distributed = is_distributed()
+    local_rank = int(os.getenv("LOCAL_RANK", "0"))
+    device_map = {"": local_rank} if distributed else "auto"
+    if distributed:
+        print(f"[model] detected distributed launch (WORLD_SIZE>1), forcing device_map={{'': {local_rank}}}")
+    else:
+        print("[model] single process, allowing device_map='auto'")
+
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
         quantization_config=bnb_cfg,
-        device_map="auto",
+        device_map=device_map,
         attn_implementation=attn_impl,
         trust_remote_code=True,
         low_cpu_mem_usage=True,
@@ -407,7 +428,8 @@ def main():
     model = prepare_model_for_kbit_training(model)
     # gradient checkpointing + 关闭缓存
     try:
-        model.gradient_checkpointing_enable()
+        # use_reentrant=False 可避免 DDP + checkpoint 触发 “mark variable ready twice”
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     except Exception:
         pass
     if hasattr(model, "config") and hasattr(model.config, "use_cache"):
