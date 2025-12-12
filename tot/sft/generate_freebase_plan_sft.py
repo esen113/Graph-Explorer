@@ -1576,8 +1576,22 @@ class PlanRollout:
     ) -> None:
         state_text = self._stringify_state(state)
         action_text_out = action_text
-        action_json_out = action_json
+        action_json_out = copy.deepcopy(action_json) if action_json is not None else None
         observation_text = self._stringify_state(observation) if observation is not None else None
+
+        # 若是 RetrieveNode 且存在展示用 keyword，则写盘时改为可读文本，不影响执行时的 MID。
+        if (
+            isinstance(action_json_out, dict)
+            and (action_json_out.get("name") or "").strip() == "RetrieveNode"
+        ):
+            disp_kw = action_json_out.pop("_display_keyword", None)
+            if disp_kw:
+                try:
+                    args = action_json_out.setdefault("args", {})
+                    args["keyword"] = disp_kw
+                    action_text_out = json.dumps(action_json_out, ensure_ascii=False)
+                except Exception:
+                    pass
 
         if self.alias_view is not None:
             try:
@@ -1740,11 +1754,9 @@ class PlanRollout:
             self.sets[produces] = [anchor_id]
             # 生成 Retrieve 时仅用 keyword，不附带 display。keyword 优先用名称，否则用 anchor_id。
             disp = name or anchor_id
-            if self._retrieve_use_mid:
-                args_payload = {"keyword": anchor_id}
-            else:
-                args_payload = {"keyword": disp}
-            return {"name": "RetrieveNode", "args": args_payload}
+            args_payload = {"keyword": anchor_id if self._retrieve_use_mid else disp}
+            # 记录一个展示用的 keyword，写出 SFT 时替换成名称但执行仍用 MID。
+            return {"name": "RetrieveNode", "args": args_payload, "_display_keyword": disp}
 
         if kind == "hop":
             hop_cfg = step.get("hop") or {}

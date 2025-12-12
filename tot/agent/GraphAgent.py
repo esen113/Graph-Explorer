@@ -548,11 +548,6 @@ class GraphAgent:
         # 若还是 None，就等 run.py 的 agent.set_retriever(...) 注入
 
         self.no_fallback_resolve = getattr(args, "no_fallback_resolve", False)
-        anchor_flag = getattr(args, "retrieve_anchor_only", False)
-        env_flag = os.getenv("RETRIEVE_ANCHOR_ONLY")
-        if env_flag is not None:
-            anchor_flag = env_flag.lower() in {"1", "true", "yes", "on"}
-        self.retrieve_anchor_only = bool(anchor_flag)
         self.anchor_pool: List[str] = []
         self.best_path_hint = None  # type: Any
         self.entity_hint: Dict[str, str] = {}
@@ -5320,39 +5315,29 @@ class GraphAgent:
             relu: Set[str] = set()
             featu: Set[str] = set()
             newly_added_ids: List[str] = []
-            anchor_candidates: List[Dict[str, Any]] = []
-            if self.retrieve_anchor_only and getattr(self, "anchor_pool", []):
-                anchor_candidates = [{"id": aid} for aid in self.anchor_pool if aid]
-                nodes, relu, featu, newly_added_ids = self._materialize_nodes_from_candidates(
-                    anchor_candidates,
-                    kw or "__anchor__",
-                    st,
-                )
-
-            if not nodes:
-                try:
-                    pairs = self.retriever.search_and_filter(
-                        kw,
-                        k=3,
-                        min_score=0.50,
-                        question=getattr(self, "question", ""),
-                    )[:4]
-                except TypeError:
-                    pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
-                if not pairs:
-                    obs_text = self._error("not_found")
-                    st["last_err_code"] = "not_found"
-                    return (obs_text, False, None, 0, False, [])
-                candidate_nodes = [node for _, node in pairs if isinstance(node, dict)]
-                nodes, relu, featu, newly_added_ids = self._materialize_nodes_from_candidates(
-                    candidate_nodes,
+            try:
+                pairs = self.retriever.search_and_filter(
                     kw,
-                    st,
-                )
-                if not nodes:
-                    obs_text = self._error("not_found")
-                    st["last_err_code"] = "not_found"
-                    return (obs_text, False, None, 0, False, [])
+                    k=3,
+                    min_score=0.50,
+                    question=getattr(self, "question", ""),
+                )[:4]
+            except TypeError:
+                pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
+            if not pairs:
+                obs_text = self._error("not_found")
+                st["last_err_code"] = "not_found"
+                return (obs_text, False, None, 0, False, [])
+            candidate_nodes = [node for _, node in pairs if isinstance(node, dict)]
+            nodes, relu, featu, newly_added_ids = self._materialize_nodes_from_candidates(
+                candidate_nodes,
+                kw,
+                st,
+            )
+            if not nodes:
+                obs_text = self._error("not_found")
+                st["last_err_code"] = "not_found"
+                return (obs_text, False, None, 0, False, [])
 
             st["last_relations"] = sorted(relu)
             st["last_features"] = sorted(featu)
