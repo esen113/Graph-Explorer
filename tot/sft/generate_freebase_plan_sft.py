@@ -900,7 +900,21 @@ class PlanRollout:
             next_obs, reward, done_act, info_after = self.env.step(action_gt)
 
             # 展示层 action/obs
-            action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
+            # 展示层：对 RetrieveNode 用可读 keyword，去掉 _display_keyword
+            if isinstance(action_gt, dict) and action_gt.get("name") == "RetrieveNode":
+                disp_kw = action_gt.get("_display_keyword")
+                if disp_kw:
+                    act_disp = copy.deepcopy(action_gt)
+                    try:
+                        act_disp.pop("_display_keyword", None)
+                        act_disp.setdefault("args", {})["keyword"] = disp_kw
+                        action_display = json.dumps(act_disp, ensure_ascii=False)
+                    except Exception:
+                        action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
+                else:
+                    action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
+            else:
+                action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
             obs_display = info_after.get('last_observation') or next_obs
 
             meta = dict(info_after.get('meta') or {})
