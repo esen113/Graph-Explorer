@@ -3162,11 +3162,14 @@ class GraphAgent:
             gdata = None
             if hasattr(self, "gfunc") and hasattr(self.gfunc, "_get_node_data"):
                 try:
-                    gdata = self.gfunc._get_node_data(nid) or {}
-                    feats_dict = gdata.get("features", {}) or feats_dict
+                    gdata = self.gfunc._get_node_data(nid)
+                    if isinstance(gdata, dict) and (gdata.get("features") or {}):
+                        feats_dict = gdata.get("features", {}) or feats_dict
                 except Exception:
                     gdata = None
             name_hint = cand.get("name") or feats_dict.get("name", "")
+            if isinstance(name_hint, (list, tuple)):
+                name_hint = name_hint[0] if name_hint else ""
             ntype = cand.get("type") or cand.get("node_type") or ""
             if isinstance(ntype, (list, tuple)):
                 ntype = ntype[0] if ntype else ""
@@ -3186,8 +3189,10 @@ class GraphAgent:
                 ntype = feat_nt or ""
             try:
                 rels = cand.get("relations")
-                if rels is None and gdata and isinstance(gdata.get("neighbors"), dict):
-                    rels = list(gdata.get("neighbors", {}).keys())
+                if rels is None and isinstance(gdata, dict):
+                    neighbors = gdata.get("neighbors")
+                    if isinstance(neighbors, dict) and neighbors:
+                        rels = list(neighbors.keys())
                 if rels is None:
                     rels = self.gfunc.list_relations(nid)
             except Exception:
@@ -3196,8 +3201,10 @@ class GraphAgent:
                 feat_keys = cand.get("feature_keys")
                 if feat_keys is None and feats_dict:
                     feat_keys = list(feats_dict.keys())
-                if feat_keys is None and gdata and isinstance(gdata.get("features"), dict):
-                    feat_keys = list((gdata.get("features") or {}).keys())
+                if feat_keys is None and isinstance(gdata, dict):
+                    gfeats = gdata.get("features")
+                    if isinstance(gfeats, dict) and gfeats:
+                        feat_keys = list(gfeats.keys())
                 if feat_keys is None:
                     feat_keys = self.gfunc.list_features(nid)
             except Exception:
