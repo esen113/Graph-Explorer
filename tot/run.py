@@ -1115,6 +1115,10 @@ def main():
         ref_answer = gt_answer  # 可能是 str 或 list[str]
         model_answer = agent.answer
         steps_used = getattr(agent, "total_steps", None)
+        steps_total = getattr(agent, "max_steps", None)
+        steps_progress = (
+            f"{steps_used}/{steps_total}" if steps_used is not None and steps_total is not None else None
+        )
         is_fallback = bool(getattr(agent, "final_guess_used", False))
 
         def _best_rouge(refs, pred):
@@ -1137,7 +1141,8 @@ def main():
             "gt_answer": gt_answer,
             "finished": agent.is_finished(),
             "steps_used": steps_used,
-            "max_steps": getattr(agent, "max_steps", None),
+            "max_steps": steps_total,
+            "steps_progress": steps_progress,
             "is_fallback": is_fallback,
             "gpt4_score": gpt4s,
             "rouge_l": rouge,
