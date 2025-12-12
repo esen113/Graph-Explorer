@@ -56,6 +56,8 @@ _TYPE_RELATION_WHITELIST = {
     "type.object.type",
 }
 _TYPE_RELATION_OVERRIDES = set(_TYPE_RELATION_WHITELIST)
+# 可选：跳过 Diff 算子（存在/不等过滤）
+SKIP_DIFF = _env_flag("TOT_PLAN_SKIP_DIFF", False)
 
 
 def _step_uses_alias(step: Step, alias: str) -> bool:
@@ -1197,10 +1199,11 @@ def build_visible_plan(sa: SparqlAST, catalog: GraphCatalog, *,
                     if f.kind == "exists":
                         si=_new_sid(counter); steps.append(Step("INTERSECT", {"sets":[tail, sub_tail]}, si, [tail, sub_tail])); tail=si
                     else:
-                        sd=_new_sid(counter); steps.append(Step("DIFF", {"sets":[tail, sub_tail]}, sd, [tail, sub_tail])); tail=sd
+                        if not SKIP_DIFF:
+                            sd=_new_sid(counter); steps.append(Step("DIFF", {"sets":[tail, sub_tail]}, sd, [tail, sub_tail])); tail=sd
 
     # 全局一次化：?x != ns:CONST
-    if tail and ctx.post_diff_set:
+    if tail and ctx.post_diff_set and not SKIP_DIFF:
         const_aliases = [ctx.get_const_alias(m) for m in sorted(ctx.post_diff_set)]
         if len(const_aliases) >= 2:
             u=_new_sid(counter); steps.append(Step("UNION", {"sets": const_aliases}, u, const_aliases)); s_const=u

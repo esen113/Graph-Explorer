@@ -1,6 +1,6 @@
 
 
-import os, re, json, copy, logging, random, datetime, uuid, string, time, collections, shutil
+import os, re, json, copy, logging, random, datetime, uuid, string, time, collections, shutil, hashlib
 import importlib.util
 from typing import List, Dict, Any, Set, Optional, Tuple, Iterable, Sequence
 from types import SimpleNamespace
@@ -27,7 +27,11 @@ except ImportError:
     BASE_EXAMPLES = {}
     GRAPH_AGENT_INSTRUCTION = ""
 
-from tot.prompts.freebase_system_prompt import FREEBASE_SYSTEM_PROMPT, FREEBASE_ONE_SHOT_EXAMPLE
+from tot.prompts.freebase_system_prompt import (
+    FREEBASE_SYSTEM_PROMPT,
+    FREEBASE_ONE_SHOT_EXAMPLE,
+    FREEBASE_FEWSHOT_POOL,
+)
 from tot.utils.relation_filter import RelationFilter
 from tot.utils.relation_alias import load_alias_inverse_map
 from tot.utils.relation_embeddings import (
@@ -271,19 +275,22 @@ class GraphAgent:
         backend = getattr(args, "kg_backend", "json").lower().strip()
         # few-shot & definition
         ex_map = dict(BASE_EXAMPLES)
-        # augment with Freebase few-shot example when applicable
-        if backend == "freebase_sparql":
-            ex_map["freebase"] = FREEBASE_ONE_SHOT_EXAMPLE
         dataset_key = (args.dataset or "").strip()
-        self.examples = ex_map.get(dataset_key, "")
-        if backend == "freebase_sparql":
-            fb_example = FREEBASE_ONE_SHOT_EXAMPLE.strip("\n")
-            if fb_example:
-                if self.examples:
-                    if fb_example not in self.examples:
-                        self.examples = self.examples.rstrip() + "\n\n" + fb_example
-                else:
-                    self.examples = fb_example
+        self._base_examples = ex_map.get(dataset_key, "")
+        # Freebase few-shot池；支持 TOT_PROMPT_EXAMPLE_SEED 控制挑选
+        self._fb_example_pool = [
+            ex.strip()
+            for ex in (FREEBASE_FEWSHOT_POOL or [])
+            if isinstance(ex, str) and ex.strip()
+        ] if backend == "freebase_sparql" else []
+        self._example_seed = os.getenv("TOT_PROMPT_EXAMPLE_SEED", "")
+        # 初始化 examples（后续 reset_episode 会按题目重选）
+        if backend == "freebase_sparql" and self._fb_example_pool:
+            first_ex = self._fb_example_pool[0]
+            parts = [self._base_examples.strip(), first_ex]
+            self.examples = "\n\n".join([p for p in parts if p])
+        else:
+            self.examples = self._base_examples
         self.graph_def = GRAPH_DEFINITION.get(args.dataset, "")
 
         self.agent_prompt = prompt_tmpl
@@ -1045,6 +1052,24 @@ class GraphAgent:
             if sig:
                 out.append(sig)
         return out
+
+    @staticmethod
+    def _normalize_mid(nid: str) -> str:
+        """Normalize Freebase-like ids to canonical 'm.x'."""
+        if not nid:
+            return nid
+        s = str(nid)
+        if s.startswith("http://rdf.freebase.com/ns/"):
+            s = s.rsplit("/", 1)[-1]
+        if s.startswith("ret:"):
+            s = s.split("ret:", 1)[-1]
+        if s.startswith("ns:"):
+            s = s.split("ns:", 1)[-1]
+        if s.startswith("/m/"):
+            s = "m." + s.split("/m/")[-1]
+        if s.startswith("mid:"):
+            s = s.split("mid:", 1)[-1]
+        return s
 
     @staticmethod
     def _first_ids(members: List[Any], limit: int = 8) -> List[str]:
@@ -2098,6 +2123,13 @@ class GraphAgent:
         print(f">>> [GraphAgent.run] start. question={question!r}, gt_answer={gold!r}")
 
         self.question = question
+        # 若是 Freebase，按题目/种子挑选一个 few-shot 示例（单条）
+        if self._fb_example_pool:
+            key = f"{self._example_seed}|{getattr(self, '_qid', '')}|{question}"
+            idx = int(hashlib.md5(key.encode("utf-8")).hexdigest(), 16) % len(self._fb_example_pool)
+            chosen = self._fb_example_pool[idx]
+            parts = [self._base_examples.strip(), chosen.strip()]
+            self.examples = "\n\n".join([p for p in parts if p])
         self.key = gold
         if getattr(self, "relation_filter", None):
             try:
@@ -3118,7 +3150,7 @@ class GraphAgent:
             nid = cand.get("id")
             if not nid:
                 continue
-            nid = str(nid)
+            nid = self._normalize_mid(str(nid))
             if not nid:
                 continue
             if nid not in retrieved:
@@ -3126,6 +3158,14 @@ class GraphAgent:
             retrieved[nid] = True
             ndata = self.gfunc.graph_index.get(nid, {}) if hasattr(self, "gfunc") else {}
             feats_dict = (ndata or {}).get("features", {}) or {}
+            # 如有 FBGraphFuncs，可直接按 ID 拉一遍节点三元组（不跑关键词检索）
+            gdata = None
+            if hasattr(self, "gfunc") and hasattr(self.gfunc, "_get_node_data"):
+                try:
+                    gdata = self.gfunc._get_node_data(nid) or {}
+                    feats_dict = gdata.get("features", {}) or feats_dict
+                except Exception:
+                    gdata = None
             name_hint = cand.get("name") or feats_dict.get("name", "")
             ntype = cand.get("type") or cand.get("node_type") or ""
             if isinstance(ntype, (list, tuple)):
@@ -3146,12 +3186,18 @@ class GraphAgent:
                 ntype = feat_nt or ""
             try:
                 rels = cand.get("relations")
+                if rels is None and gdata and isinstance(gdata.get("neighbors"), dict):
+                    rels = list(gdata.get("neighbors", {}).keys())
                 if rels is None:
                     rels = self.gfunc.list_relations(nid)
             except Exception:
                 rels = []
             try:
                 feat_keys = cand.get("feature_keys")
+                if feat_keys is None and feats_dict:
+                    feat_keys = list(feats_dict.keys())
+                if feat_keys is None and gdata and isinstance(gdata.get("features"), dict):
+                    feat_keys = list((gdata.get("features") or {}).keys())
                 if feat_keys is None:
                     feat_keys = self.gfunc.list_features(nid)
             except Exception:

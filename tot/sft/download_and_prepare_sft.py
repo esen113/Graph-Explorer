@@ -73,6 +73,7 @@ def merge_and_convert(
     chat_path: Path | None,
     system_text: str,
     write_merged: bool = True,
+    skip_thoughts: bool = False,
 ) -> None:
     """
     Stream all JSONL lines from `files` into `merged_path`, while converting each
@@ -109,16 +110,23 @@ def merge_and_convert(
                     except json.JSONDecodeError:
                         skipped += 1
                         continue
+                    if skip_thoughts and (
+                        record.get("step_kind") == "thought"
+                        or record.get("phase") == "thought"
+                    ):
+                        skipped += 1
+                        continue
                     user_text = record.get("state")
                     assistant_text = record.get("action")
                     if not user_text or not assistant_text:
                         skipped += 1
                         continue
+                    atxt = str(assistant_text).strip()
                     convo = {
                         "conversations": [
                             {"from": "system", "value": system_text},
                             {"from": "user", "value": str(user_text)},
-                            {"from": "assistant", "value": str(assistant_text)},
+                            {"from": "assistant", "value": atxt},
                         ]
                     }
                     chat_fp.write(json.dumps(convo, ensure_ascii=False) + "\n")
@@ -209,6 +217,11 @@ def parse_args() -> argparse.Namespace:
         "--system-text",
         default="",
         help="System prompt to place in each conversation.",
+    )
+    parser.add_argument(
+        "--skip-thoughts",
+        action="store_true",
+        help="Skip records whose action starts with 'Thought:' when converting to chat.",
     )
     parser.add_argument(
         "--skip-merge",
@@ -326,6 +339,7 @@ def main() -> None:
                 merged_path=args.merged_jsonl,
                 chat_path=args.chat_jsonl,
                 system_text=args.system_text,
+                skip_thoughts=args.skip_thoughts,
                 write_merged=False,
             )
     else:
@@ -334,6 +348,7 @@ def main() -> None:
             merged_path=args.merged_jsonl,
             chat_path=args.chat_jsonl,
             system_text=args.system_text,
+            skip_thoughts=args.skip_thoughts,
         )
     logging.info("All done.")
 

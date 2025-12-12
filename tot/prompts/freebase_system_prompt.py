@@ -66,3 +66,110 @@ Answer with that country and finish.
 Action:
 {"name":"Finish","args":{"final answer":"Королевство Англия"}}
 """
+
+# 多样化 few-shot 示例池（可用 TOT_PROMPT_EXAMPLE_SEED 控制挑选）
+FREEBASE_FEWSHOT_POOL = [
+    FREEBASE_ONE_SHOT_EXAMPLE.strip("\n"),
+    """
+### Example QA: Inception → director
+
+Question:
+Who directed Inception?
+
+Thought:
+Retrieve Inception to ground the film entity.
+
+Action:
+{"name":"RetrieveNode","args":{"keyword":"Inception"}}
+
+Observation:
+S0 := Retrieve("Inception") | size=1
+[m.0b1x2y] node_type=Film name="Inception"
+relations=[film.film.directed_by(1)]
+
+Thought:
+Follow film.film.directed_by forward to get the director.
+
+Action:
+{"name":"ForwardHop","args":{"src":["m.0b1x2y"],"rel":"film.film.directed_by","k":1}}
+
+Observation:
+S1 := ForwardHop(S0, film.film.directed_by) | size=1
+[m.0c3n4l] node_type=Person name="Christopher Nolan"
+
+Thought:
+We already see the director node and its name.
+Answer with that person and finish.
+
+Action:
+{"name":"Finish","args":{"final answer":"Christopher Nolan"}}
+""".strip("\n"),
+    """
+### Example QA: Yo-Yo Ma → instrument
+
+Question:
+What instrument does Yo-Yo Ma play?
+
+Thought:
+Retrieve Yo-Yo Ma to ground the musician entity.
+
+Action:
+{"name":"RetrieveNode","args":{"keyword":"Yo-Yo Ma"}}
+
+Observation:
+S0 := Retrieve("Yo-Yo Ma") | size=1
+[m.0yym4] node_type=Person name="Yo-Yo Ma"
+relations=[music.artist.instrument(1)]
+
+Thought:
+Follow music.artist.instrument forward to get the instrument.
+
+Action:
+{"name":"ForwardHop","args":{"src":["m.0yym4"],"rel":"music.artist.instrument","k":1}}
+
+Observation:
+S1 := ForwardHop(S0, music.artist.instrument) | size=1
+[m.0cello] node_type=MusicalInstrument name="Cello"
+
+Thought:
+We already see the instrument node and its name.
+Answer with that instrument and finish.
+
+Action:
+{"name":"Finish","args":{"final answer":"Cello"}}
+""".strip("\n"),
+    """
+### Example QA: J. K. Rowling → book
+
+Question:
+Name one book written by J. K. Rowling.
+
+Thought:
+Retrieve J. K. Rowling to ground the author entity.
+
+Action:
+{"name":"RetrieveNode","args":{"keyword":"J. K. Rowling"}}
+
+Observation:
+S0 := Retrieve("J. K. Rowling") | size=1
+[m.0jkrl] node_type=Person name="J. K. Rowling"
+relations=[book.written_work.author(1)]
+
+Thought:
+Follow book.written_work.author in reverse to get a book she authored.
+
+Action:
+{"name":"ReverseHop","args":{"src":["m.0jkrl"],"rel":"book.written_work.author","k":1}}
+
+Observation:
+S1 := ReverseHop(S0, book.written_work.author) | size=1
+[m.0hp1] node_type=Book name="Harry Potter and the Philosopher's Stone"
+
+Thought:
+We already see a book node and its name.
+Answer with that book and finish.
+
+Action:
+{"name":"Finish","args":{"final answer":"Harry Potter and the Philosopher's Stone"}}
+""".strip("\n"),
+]

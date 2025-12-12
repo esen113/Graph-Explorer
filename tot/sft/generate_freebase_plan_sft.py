@@ -680,14 +680,10 @@ class PlanRollout:
         self._value_label_cache: Dict[str, str] = {}
         self.alias_view = alias_view
         self.alias_mode = alias_view.mode if alias_view is not None else "canonical"
-        flag = False
-        agent_args = getattr(self.agent, "args", None)
-        if agent_args is not None:
-            flag = bool(getattr(agent_args, "plan_retrieve_use_mid", False))
+        # 默认：生成的 Retrieve 用可读文本（display/label），不强行用 MID；
+        # 仅当显式设置 PLAN_RETRIEVE_USE_MID=1 时才改为 MID。
         env_flag = os.getenv("PLAN_RETRIEVE_USE_MID")
-        if env_flag is not None:
-            flag = env_flag.lower() in {"1", "true", "yes", "on"}
-        self._retrieve_use_mid = flag
+        self._retrieve_use_mid = env_flag is not None and env_flag.lower() in {"1", "true", "yes", "on"}
         self._plan_step_total: int = 0
         self.sets_meta_state: Optional[Dict[str, Any]] = None
         self._history_summaries: List[str] = []
@@ -1742,12 +1738,12 @@ class PlanRollout:
                 return None
             name = fetch_name(self.agent.gfunc, anchor_id)
             self.sets[produces] = [anchor_id]
+            # 生成 Retrieve 时仅用 keyword，不附带 display。keyword 优先用名称，否则用 anchor_id。
+            disp = name or anchor_id
             if self._retrieve_use_mid:
-                args_payload: Dict[str, Any] = {"keyword": anchor_id}
-                if name and name != anchor_id:
-                    args_payload["display"] = name
+                args_payload = {"keyword": anchor_id}
             else:
-                args_payload = {"keyword": name or anchor_id}
+                args_payload = {"keyword": disp}
             return {"name": "RetrieveNode", "args": args_payload}
 
         if kind == "hop":
