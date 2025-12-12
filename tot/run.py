@@ -22,6 +22,7 @@ os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 
 import json
 from typing import Tuple, Dict, Any, List, Optional
+import random
 import argparse
 import logging
 import jsonlines
@@ -307,6 +308,14 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
         with jsonlines.open(qa_file, "r") as r:
             for obj in r:
                 qa_pairs.append(obj)
+    # 可选：固定种子随机抽样，便于快速子集评估
+    sample_size = getattr(args, "sample_size", None)
+    if sample_size and sample_size > 0 and len(qa_pairs) > sample_size:
+        total = len(qa_pairs)
+        seed = getattr(args, "sample_seed", 42)
+        rng = random.Random(seed)
+        qa_pairs = rng.sample(qa_pairs, sample_size)
+        logging.info("Sampled %d QA pairs (seed=%s) from total %d", sample_size, seed, total)
     return qa_pairs
 
 
@@ -421,6 +430,10 @@ def main():
                     help="数据集目录（含 graph.json 与 data.json）; 默认 tot/data/<dataset>")
     ap.add_argument("--qa_file", default=None,
                     help="QA 文件路径。支持 jsonlines(一行一个对象) 或 CWQ 的 JSON 数组。")
+    ap.add_argument("--sample_size", type=int, default=None,
+                    help="可选：固定种子随机抽样 N 条 QA 运行（默认全量）")
+    ap.add_argument("--sample_seed", type=int, default=42,
+                    help="随机抽样的种子（配合 --sample_size）")
     ap.add_argument("--cwq_eval_from_sparql", action="store_true",
                     help="当样本没有 answers 字段时，用样本的 sparql 到 Freebase 端点查询得到 gold。")
     ap.add_argument("--cwq-data-repo",
@@ -1101,6 +1114,8 @@ def main():
         stats["score_sum"] += agent.get_score()
         ref_answer = gt_answer  # 可能是 str 或 list[str]
         model_answer = agent.answer
+        steps_used = getattr(agent, "total_steps", None)
+        is_fallback = bool(getattr(agent, "final_guess_used", False))
 
         def _best_rouge(refs, pred):
             if isinstance(refs, (list, tuple, set)):
@@ -1121,6 +1136,9 @@ def main():
             "model_answer": agent.answer,
             "gt_answer": gt_answer,
             "finished": agent.is_finished(),
+            "steps_used": steps_used,
+            "max_steps": getattr(agent, "max_steps", None),
+            "is_fallback": is_fallback,
             "gpt4_score": gpt4s,
             "rouge_l": rouge,
         }

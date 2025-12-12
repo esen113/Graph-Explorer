@@ -6071,6 +6071,20 @@ class GraphAgent:
             )
             step += 1
             out = self.step_with_response(None)
+        # 记录本轮实际执行的步骤数，便于外部日志/统计
+        self.total_steps = step
+
+        # -------- 兜底：预算耗尽后尝试一次“直接答” --------
+        try:
+            flag = os.getenv("TOT_FINAL_GUESS_ON_BUDGET", "1").strip().lower()
+            allow_final_guess = flag in {"1", "true", "yes", "on"}
+        except Exception:
+            allow_final_guess = False
+        if allow_final_guess and (not getattr(self, "finished", False)) and (self.stopped or step >= getattr(self, "max_steps", 0)):
+            try:
+                self._final_guess_on_budget()
+            except Exception as exc:
+                self._log("final_guess", f"skip (error): {exc}")
 
         current = self._current or root
         if not getattr(self, "finished", False):
@@ -6111,6 +6125,35 @@ class GraphAgent:
                 self.score = 1.0 if _em_multi(self.answer, gold) else 0.0
         else:
             self.score = 1.0 if _em_multi(self.answer, gold) else 0.0
+
+    # -------- final guess when budget exhausted --------
+    def _final_guess_on_budget(self):
+        """
+        当阶段/步数耗尽但未完成时，基于当前完整上下文做一次常识兜底回答。
+        提示词：正常上下文 + 末尾追加“无额外预算，请直接回答/Unknown”。
+        """
+        try:
+            prompt = self.current_prompt()
+        except Exception:
+            prompt = ""
+        tail = (
+            "\n\nYou have no remaining reasoning/retrieval budget."
+            " Using the above context and your own knowledge, give the most likely final answer directly."
+            " If unsure, answer Unknown."
+            " Output exactly one Finish JSON on a single line, e.g. "
+            '{"name":"Finish","args":{"final answer":"<answer or Unknown>"}}'
+            " and nothing else."
+        )
+        if not prompt:
+            prompt = f"Question: {self.question}\n"
+        prompt = prompt.rstrip() + tail
+        resp = self._call_llm(prompt, "final_guess")
+        ans = re.sub(r"^\\s*(Answer|答案)\\s*[:：]\\s*", "", str(resp).strip(), flags=re.I)
+        self.answer = ans
+        self.finished = True
+        self.final_guess_used = True
+        self._phase = "done"
+        self._log("final_guess", ans)
 
     def _mark_failures(self, node: SearchNode) -> bool:
         if node.finished:
