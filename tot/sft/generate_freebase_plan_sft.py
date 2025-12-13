@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import copy
 import logging
@@ -685,6 +686,13 @@ class PlanRollout:
         # 仅当显式设置 PLAN_RETRIEVE_USE_MID=1 时才改为 MID。
         env_flag = os.getenv("PLAN_RETRIEVE_USE_MID")
         self._retrieve_use_mid = env_flag is not None and env_flag.lower() in {"1", "true", "yes", "on"}
+        # Thought 文案模式：
+        #   - full (default): recap + desc + expect + fallback
+        #   - recap_neutral: recap + neutral (无动作/答案提示)
+        thought_mode_env = (os.getenv("PLAN_THOUGHT_MODE") or "").strip().lower()
+        if thought_mode_env in {"recap+neutral", "recap-neutral", "recap_neutral", "neutral"}:
+            thought_mode_env = "recap_neutral"
+        self._thought_mode = thought_mode_env or "full"
         self._plan_step_total: int = 0
         self.sets_meta_state: Optional[Dict[str, Any]] = None
         self._history_summaries: List[str] = []
@@ -795,6 +803,7 @@ class PlanRollout:
             action: Dict[str, Any],
             next_step: Optional[Dict[str, Any]] = None,
             *,
+            nonce: Optional[str] = None,
             use_history_prefix: bool = True,
             include_expect: bool = True,
             include_fallback: bool = True,
@@ -807,6 +816,11 @@ class PlanRollout:
             recap_sentence = context_hint
             if use_history_prefix and not recap_sentence:
                 recap_sentence = self._build_history_prefix()
+            if self._thought_mode == "recap_neutral":
+                return self._compose_recap_neutral_thought(
+                    recap_sentence,
+                    nonce=nonce or f"rec-{logical_idx}",
+                )
             expect_sentence = self._build_expectation(name, action, next_step) if include_expect else ""
             fallback_sentence = self._build_fallback(name, action) if include_fallback else ""
             sentences: List[str] = []
@@ -830,7 +844,7 @@ class PlanRollout:
                 break
 
             # 思考文案：先用脚本生成，再根据噪声链修饰（保持 strip 语义）
-            thought = self._generate_thought(step, action_gt)
+            thought = self._generate_thought(step, action_gt, nonce=f"rec-{logical_idx}")
             action_for_expect = action_gt
             info_noise = noise_for_step.get(idx)
             if info_noise and step.get("kind") == "hop" and noise_mgr is not None:
@@ -852,7 +866,13 @@ class PlanRollout:
                                 base_thought=thought,
                             )
                             thought = _assemble_thought(
-                                special, action_for_expect, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                                special,
+                                action_for_expect,
+                                None,
+                                nonce=f"rec-{logical_idx}",
+                                use_history_prefix=False,
+                                include_expect=True,
+                                include_fallback=True,
                             )
                     elif offset == 1 and head_obs_only:
                         # 链头只改 obs 的情况下，第一条噪声 action 也使用 start_thought
@@ -863,7 +883,13 @@ class PlanRollout:
                                 base_thought=thought,
                             )
                             thought = _assemble_thought(
-                                special, action_for_expect, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                                special,
+                                action_for_expect,
+                                None,
+                                nonce=f"rec-{logical_idx}",
+                                use_history_prefix=False,
+                                include_expect=True,
+                                include_fallback=True,
                             )
                     else:
                         # 链内（含尾步）统一套 body_thought，保持与噪声 action 对齐
@@ -875,7 +901,13 @@ class PlanRollout:
                                 base_thought=thought,
                             )
                             thought = _assemble_thought(
-                                special, action_for_expect, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                                special,
+                                action_for_expect,
+                                None,
+                                nonce=f"rec-{logical_idx}",
+                                use_history_prefix=False,
+                                include_expect=True,
+                                include_fallback=True,
                             )
                 except Exception:
                     pass
@@ -950,7 +982,7 @@ class PlanRollout:
                     state_after_tail = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else _render_state(next_obs)
 
                 if reflect_text:
-                    reflect_text = _assemble_thought(reflect_text, action_gt, None)
+                    reflect_text = _assemble_thought(reflect_text, action_gt, None, nonce=f"rec-{logical_idx}")
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
@@ -971,7 +1003,13 @@ class PlanRollout:
                     state_for_expand = _strip_replay_lines(state_after_tail or _render_state(next_obs)) or ""
                     if expand_thought:
                         expand_thought = _assemble_thought(
-                            expand_thought, action_gt, None, use_history_prefix=False, include_expect=True, include_fallback=True
+                            expand_thought,
+                            action_gt,
+                            None,
+                            nonce=f"rec-{logical_idx}",
+                            use_history_prefix=False,
+                            include_expect=True,
+                            include_fallback=True,
                         )
                         self._append_sft_record(
                             step_index=logical_idx,
@@ -1014,6 +1052,7 @@ class PlanRollout:
                             "Noise has been exposed; continue with the intended steps along the correct path.",
                             action_for_thought,
                             None,
+                            nonce=f"rec-{logical_idx}",
                             use_history_prefix=False,
                             include_expect=True,
                             include_fallback=True,
@@ -1024,6 +1063,7 @@ class PlanRollout:
                             "",
                             action_for_thought,
                             None,
+                            nonce=f"rec-{logical_idx}",
                             use_history_prefix=True,
                             include_expect=True,
                             include_fallback=True,
@@ -1117,10 +1157,19 @@ class PlanRollout:
             else:
                 final_answer = ""
 
-            answer_hint = final_answer or "the derived answer"
-            finish_thought = self._wrap_thought(f"Confirm {answer_hint} and finish the task.")
             finish_step_idx = logical_idx
             finish_step = {"kind": "finish", "uid": "finish"}
+            if self._thought_mode == "recap_neutral":
+                recap_sentence = self._describe_step_context() or self._build_history_prefix()
+                finish_thought = self._wrap_thought(
+                    self._compose_recap_neutral_thought(
+                        recap_sentence,
+                        nonce=f"rec-{finish_step_idx}",
+                    )
+                )
+            else:
+                answer_hint = final_answer or "the derived answer"
+                finish_thought = self._wrap_thought(f"Confirm {answer_hint} and finish the task.")
 
             self._append_sft_record(
                 step_index=finish_step_idx,
@@ -1966,10 +2015,38 @@ class PlanRollout:
             sentences.append(self._ensure_sentence(base))
         return " ".join(sentences)
 
-    def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any], next_step: Optional[Dict[str, Any]] = None) -> str:
+    def _neutral_thought_sentence(self, *, nonce: str) -> str:
+        token = hashlib.sha1(f"{self.qid}|{nonce}".encode("utf-8")).hexdigest()[:8]
+        return f"I should decide the next action based on the current context. [t={token}]"
+
+    def _compose_recap_neutral_thought(self, recap_sentence: str, *, nonce: str) -> str:
+        sentences: List[str] = []
+        if recap_sentence:
+            sentences.append(self._ensure_sentence(recap_sentence))
+        sentences.append(self._ensure_sentence(self._neutral_thought_sentence(nonce=nonce)))
+        return " ".join([s for s in sentences if s]).strip()
+
+    def _generate_thought(
+        self,
+        step: Dict[str, Any],
+        action: Dict[str, Any],
+        next_step: Optional[Dict[str, Any]] = None,
+        *,
+        nonce: Optional[str] = None,
+    ) -> str:
         name = action.get("name")
         text: Optional[str] = None
         context_hint = self._describe_step_context()
+        if self._thought_mode == "recap_neutral":
+            recap_sentence = context_hint or self._build_history_prefix()
+            combined = self._compose_recap_neutral_thought(
+                recap_sentence,
+                nonce=nonce or f"hist-{len(self._history_summaries)}",
+            )
+            self._history_summaries.append(
+                self._ensure_sentence("I should decide the next action based on the current context")
+            )
+            return combined
         if name == "RetrieveNode":
             text = self._describe_retrieve(action, step)
         elif name == "Hop":

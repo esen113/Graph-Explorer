@@ -982,6 +982,55 @@ def main():
         agent.plan_linear = bundle.get("linear", [])
         agent.entity_hint = bundle.get("resolved_entities", {}) or {}
 
+        # Strict starting-id(anchor pool) retrieve mode: if pool is empty, skip this question.
+        try:
+            strict_anchor = bool(getattr(agent, "retrieve_anchor_pool", False))
+        except Exception:
+            strict_anchor = False
+        if strict_anchor:
+            anchors = []
+            seen = set()
+            for step_obj in list(agent.plan_linear or []):
+                if not isinstance(step_obj, dict):
+                    continue
+                if str(step_obj.get("kind") or "").lower() != "retrieve":
+                    continue
+                spec = step_obj.get("retrieve") or {}
+                if not isinstance(spec, dict):
+                    continue
+                aid = spec.get("anchor_id")
+                if not aid:
+                    continue
+                try:
+                    mid = agent._normalize_mid(str(aid))
+                except Exception:
+                    mid = str(aid)
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                anchors.append(mid)
+            if not anchors:
+                logger.warning("Skip qid=%s : starting-id(anchor pool) is empty", qid)
+                stats["halted"] += 1
+                err_result = {
+                    "qid": qid,
+                    "question": question,
+                    "model_answer": None,
+                    "gt_answer": gt_answer,
+                    "finished": False,
+                    "skipped": True,
+                    "error": "anchor_pool_empty",
+                    "gpt4_score": 0.0,
+                    "rouge_l": 0.0,
+                }
+                outputs.append(err_result)
+                stats["score_sum"] += 0.0
+                try:
+                    _upsert_jsonl_atomic(args.save_file, err_result)
+                except Exception as e2:
+                    logger.error("Upsert to %s failed for qid=%s: %s", args.save_file, qid, e2)
+                continue
+
         # 在 driver 里已尝试注入；此处仅在尚未注入时再注入一次（去重）
         if not getattr(agent, "_planner_injected", False):
             try:

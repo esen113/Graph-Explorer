@@ -64,6 +64,7 @@ _ERROR_MESSAGES = {
     "repeated_keyword": "repeated_keyword: The keyword was already used.",
     "duplicate_action": "ERROR: duplicate_action: This action was executed before. Summarize what has been done and plan the next step.",
     "duplicate_thought": "ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.",
+    "anchor_pool_empty": "anchor_pool_empty: starting-id(anchor pool) is empty.",
 }
 
 _OBS_BLOCK_PATTERN = re.compile(
@@ -425,6 +426,20 @@ class GraphAgent:
         if anchor_pool_env is not None:
             self.anchor_pool_in_prompt = anchor_pool_env.lower() in {"1", "true", "yes", "on"}
         self._anchor_pool_prompt_block: str = ""
+        # Optional: strict RetrieveNode via planner "starting id" (anchor pool) similarity.
+        # If TOT_RETRIEVE_ANCHOR_POOL is unset, default follows TOT_ANCHOR_POOL_IN_PROMPT.
+        retrieve_anchor_env = os.getenv("TOT_RETRIEVE_ANCHOR_POOL")
+        self.retrieve_anchor_pool = bool(getattr(args, "retrieve_anchor_pool", False))
+        if retrieve_anchor_env is not None:
+            self.retrieve_anchor_pool = retrieve_anchor_env.lower() in {"1", "true", "yes", "on"}
+        elif self.anchor_pool_in_prompt:
+            self.retrieve_anchor_pool = True
+        self.anchor_pool_embed_model = getattr(args, "relation_filter_embed_model", None) or os.getenv(
+            "TOT_REL_FILTER_EMBED", "sentence-transformers/all-mpnet-base-v2"
+        )
+        self._anchor_pool_entries: List[Dict[str, str]] = []
+        self._anchor_pool_vecs: Any = None
+        self._anchor_pool_encoder: Any = None
 
         hide_replay_flag = False
         env_hide_replay = os.getenv("TOT_HIDE_REPLAY_HINTS")
@@ -2201,6 +2216,13 @@ class GraphAgent:
                         lines.append(mid)
                 self._anchor_pool_prompt_block = "\n".join(lines) + "\n\n"
 
+        # Refresh anchor-pool cache for optional strict RetrieveNode mode.
+        try:
+            self._anchor_pool_entries = self._build_anchor_pool_entries()
+        except Exception:
+            self._anchor_pool_entries = []
+        self._anchor_pool_vecs = None
+
         # Initialize noisy branches for this plan (if enabled)
         self._init_noise_branches()
 
@@ -3295,6 +3317,153 @@ class GraphAgent:
                 if node_obj.name and not self.g_evidence[nid].get("name"):
                     self.g_evidence[nid]["name"] = node_obj.name
         return nodes, relu, featu, newly_added
+
+    # ---------------- Anchor-pool (starting-id) retrieve helpers ----------------
+    def _build_anchor_pool_entries(self) -> List[Dict[str, str]]:
+        """
+        Build a stable list of {id, keyword} from planner 'retrieve' steps.
+        Used by strict RetrieveNode(anchor-pool) mode.
+        """
+        entries: List[Dict[str, str]] = []
+        seen: Set[str] = set()
+        for step in list(getattr(self, "plan_linear", []) or []):
+            if not isinstance(step, dict):
+                continue
+            if str(step.get("kind") or "").lower() != "retrieve":
+                continue
+            spec = step.get("retrieve") or {}
+            if not isinstance(spec, dict):
+                continue
+            aid = spec.get("anchor_id")
+            if not aid:
+                continue
+            mid = self._normalize_mid(str(aid))
+            if not mid or mid in seen:
+                continue
+            kw = (spec.get("keyword") or "").strip()
+            if not kw:
+                # fallback: use entity name as anchor keyword
+                try:
+                    raw_name = self.gfunc.get_feature(mid, "name") if getattr(self, "gfunc", None) else ""
+                    if isinstance(raw_name, (list, tuple)):
+                        raw_name = raw_name[0] if raw_name else ""
+                    kw = str(raw_name or "").strip()
+                except Exception:
+                    kw = ""
+            kw = kw.replace("\n", " ").replace("\r", " ").strip()
+            if not kw:
+                kw = mid
+            entries.append({"id": mid, "keyword": kw})
+            seen.add(mid)
+        return entries
+
+    def _ensure_anchor_pool_encoder(self):
+        if getattr(self, "_anchor_pool_encoder", None) is not None:
+            return self._anchor_pool_encoder
+        model_name = (getattr(self, "anchor_pool_embed_model", None) or "").strip()
+        if not model_name:
+            model_name = "sentence-transformers/all-mpnet-base-v2"
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            self._anchor_pool_encoder = SentenceTransformer(model_name)
+        except Exception as exc:
+            self._log("retrieve", f"anchor_pool_encoder_init_failed: {exc}")
+            self._anchor_pool_encoder = None
+        return self._anchor_pool_encoder
+
+    @staticmethod
+    def _vec_dot(a: Any, b: Any) -> float:
+        try:
+            return float(a @ b)
+        except Exception:
+            try:
+                return float(sum(float(x) * float(y) for x, y in zip(a, b)))
+            except Exception:
+                return 0.0
+
+    def _encode_anchor_pool_texts(self, texts: Sequence[str]) -> Optional[Any]:
+        enc = self._ensure_anchor_pool_encoder()
+        if enc is None or not texts:
+            return None
+        try:
+            return enc.encode(
+                list(texts),
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+        except TypeError:
+            try:
+                return enc.encode(list(texts), normalize_embeddings=True)
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+    def _match_anchor_pool(self, keyword: str) -> Optional[Dict[str, Any]]:
+        """Return {'id': mid, 'keyword': anchor_kw, 'score': sim} or None if pool/encoder unavailable."""
+        kw = (keyword or "").strip()
+        if not kw:
+            return None
+
+        entries = list(getattr(self, "_anchor_pool_entries", []) or [])
+        if not entries:
+            entries = self._build_anchor_pool_entries()
+            self._anchor_pool_entries = entries
+            self._anchor_pool_vecs = None
+        if not entries:
+            return None
+
+        # If user passes a MID directly, treat it as an exact anchor match.
+        try:
+            mid_kw = self._normalize_mid(kw)
+        except Exception:
+            mid_kw = ""
+        if mid_kw:
+            for ent in entries:
+                if str(ent.get("id") or "") == mid_kw:
+                    return {"id": mid_kw, "keyword": ent.get("keyword"), "score": 1.0}
+
+        # Exact match shortcut
+        kw_low = kw.lower()
+        for ent in entries:
+            ent_kw = (ent.get("keyword") or "").strip()
+            if ent_kw and ent_kw.lower() == kw_low:
+                return {"id": ent.get("id"), "keyword": ent_kw, "score": 1.0}
+
+        vecs = getattr(self, "_anchor_pool_vecs", None)
+        if vecs is None or (hasattr(vecs, "__len__") and len(vecs) != len(entries)):
+            anchor_texts = [(e.get("keyword") or e.get("id") or "").strip() for e in entries]
+            vecs = self._encode_anchor_pool_texts(anchor_texts)
+            if vecs is None:
+                return None
+            self._anchor_pool_vecs = vecs
+
+        qvecs = self._encode_anchor_pool_texts([kw])
+        if qvecs is None:
+            return None
+        try:
+            qvec = qvecs[0]
+        except Exception:
+            qvec = qvecs
+
+        sims: List[float] = []
+        try:
+            for v in vecs:
+                sims.append(self._vec_dot(v, qvec))
+        except Exception:
+            return None
+        if not sims:
+            return None
+
+        best_idx = max(range(len(sims)), key=lambda i: sims[i])
+        best = entries[best_idx]
+        return {
+            "id": best.get("id"),
+            "keyword": best.get("keyword"),
+            "score": float(sims[best_idx]),
+        }
 
     def _relation_filter_log_file(self) -> str:
         if self._relation_filter_log_path:
@@ -5385,15 +5554,35 @@ class GraphAgent:
             relu: Set[str] = set()
             featu: Set[str] = set()
             newly_added_ids: List[str] = []
-            try:
-                pairs = self.retriever.search_and_filter(
-                    kw,
-                    k=3,
-                    min_score=0.50,
-                    question=getattr(self, "question", ""),
-                )[:4]
-            except TypeError:
-                pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
+            pairs = []
+            if getattr(self, "retrieve_anchor_pool", False):
+                match = None
+                try:
+                    match = self._match_anchor_pool(kw)
+                except Exception:
+                    match = None
+                if not match or not match.get("id"):
+                    obs_text = self._error("anchor_pool_empty")
+                    st["last_err_code"] = "anchor_pool_empty"
+                    return (obs_text, False, None, 0, False, [])
+                pairs = [(float(match.get("score", 1.0)), {"id": str(match["id"])})]
+                try:
+                    self._log(
+                        "retrieve",
+                        f'anchor_pool kw="{kw}" -> {match.get("id")} score={match.get("score")}',
+                    )
+                except Exception:
+                    pass
+            else:
+                try:
+                    pairs = self.retriever.search_and_filter(
+                        kw,
+                        k=3,
+                        min_score=0.50,
+                        question=getattr(self, "question", ""),
+                    )[:4]
+                except TypeError:
+                    pairs = self.retriever.search_and_filter(kw, k=3, min_score=0.50)[:4]
             if not pairs:
                 obs_text = self._error("not_found")
                 st["last_err_code"] = "not_found"
