@@ -418,6 +418,14 @@ class GraphAgent:
             hide_plan_flag = env_hide.lower() in {"1", "true", "yes", "on"}
         self.show_plan_hints = not hide_plan_flag
 
+        # Optional: expose plan retrieve anchor IDs at the top of every prompt.
+        # This block lives outside the scratchpad so it will not be compressed.
+        anchor_pool_env = os.getenv("TOT_ANCHOR_POOL_IN_PROMPT")
+        self.anchor_pool_in_prompt = bool(getattr(args, "anchor_pool_in_prompt", False))
+        if anchor_pool_env is not None:
+            self.anchor_pool_in_prompt = anchor_pool_env.lower() in {"1", "true", "yes", "on"}
+        self._anchor_pool_prompt_block: str = ""
+
         hide_replay_flag = False
         env_hide_replay = os.getenv("TOT_HIDE_REPLAY_HINTS")
         if env_hide_replay is not None:
@@ -2140,6 +2148,58 @@ class GraphAgent:
                 self.entity_hint = resolved
         else:
             self.plan_linear = getattr(self, "plan_linear", [])
+
+        # Build a fixed "starting id" block from all planner retrieve anchors.
+        self._anchor_pool_prompt_block = ""
+        if getattr(self, "anchor_pool_in_prompt", False):
+            anchors: List[str] = []
+            seen: Set[str] = set()
+            for step in list(getattr(self, "plan_linear", []) or []):
+                if not isinstance(step, dict):
+                    continue
+                if str(step.get("kind") or "").lower() != "retrieve":
+                    continue
+                ret = step.get("retrieve") or {}
+                if not isinstance(ret, dict):
+                    ret = {}
+                anchor_id = ret.get("anchor_id")
+                if not anchor_id:
+                    continue
+                mid = self._normalize_mid(str(anchor_id))
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                anchors.append(mid)
+            if anchors:
+                lines = ["【starting id】"]
+                for mid in anchors:
+                    name = ""
+                    node_type = ""
+                    if getattr(self, "gfunc", None) is not None:
+                        try:
+                            raw_name = self.gfunc.get_feature(mid, "name")
+                            if isinstance(raw_name, (list, tuple)):
+                                raw_name = raw_name[0] if raw_name else ""
+                            name = str(raw_name or "").strip().replace("\n", " ").replace("\r", " ")
+                        except Exception:
+                            name = ""
+                        try:
+                            raw_type = self.gfunc.get_type(mid)
+                            if isinstance(raw_type, (list, tuple)):
+                                raw_type = raw_type[0] if raw_type else ""
+                            node_type = str(raw_type or "").strip().replace("\n", " ").replace("\r", " ")
+                        except Exception:
+                            node_type = ""
+                    if name or node_type:
+                        parts = []
+                        if name:
+                            parts.append(name)
+                        if node_type:
+                            parts.append(node_type)
+                        lines.append(f"{mid} ({', '.join(parts)})")
+                    else:
+                        lines.append(mid)
+                self._anchor_pool_prompt_block = "\n".join(lines) + "\n\n"
 
         # Initialize noisy branches for this plan (if enabled)
         self._init_noise_branches()
@@ -4521,6 +4581,16 @@ class GraphAgent:
                 head = head + suffix + ph
             else:
                 head = ph
+
+        # Optional: inject a fixed anchor-pool block (non-compressible).
+        anchor_block = getattr(self, "_anchor_pool_prompt_block", "")
+        if (
+            getattr(self, "anchor_pool_in_prompt", False)
+            and isinstance(anchor_block, str)
+            and anchor_block.strip()
+        ):
+            anchor_text = anchor_block.strip("\n")
+            head = head.replace(ph, anchor_text + "\n\n" + ph, 1)
         self._fixed_head_cache[phase] = head
         return head
 

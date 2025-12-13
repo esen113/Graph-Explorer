@@ -27,6 +27,7 @@ FREEBASE_SYSTEM_PROMPT = (
     "- To read features: narrow to a small set → read mids from Observation → call NodeFeature on those mids.\n\n"
     "Workflow:\n"
     "- Always start with RetrieveNode.\n"
+    "- If the prompt includes a 【starting id】 list, pick the MID (m.xxx) from that list as the RetrieveNode keyword (do not include extra text).\n"
     "- Then ForwardHop/ReverseHop to follow relations; use OrderBy+TopK or Filter on sets when ranking.\n"
     "- When answer is known, call Finish with a short text.\n"
     "- Thought: one plain sentence. Action: single-line JSON."
