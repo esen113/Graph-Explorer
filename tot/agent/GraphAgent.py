@@ -470,6 +470,9 @@ class GraphAgent:
         self.strip_deprecated_phase_blocks = True
         self.phase_tail_placeholder = "{{PHASE_TAIL}}"
         self.enforce_finish_only = bool(int(os.getenv("TOT_ENFORCE_FINISH_ONLY", "0")))
+        # By default, do NOT leak plan completion hints into prompts (keep SFT plan-less).
+        # Can be enabled for debugging via TOT_SHOW_PLAN_COMPLETE_HINTS=1.
+        self.show_plan_complete_hints = bool(int(os.getenv("TOT_SHOW_PLAN_COMPLETE_HINTS", "0")))
         # --- STRICT PLAN switches (all default OFF for backward compatibility) ---
         sp = os.getenv("TOT_STRICT_PLAN", "0") == "1"
         self.strict_hop = sp or (os.getenv("TOT_STRICT_PLAN_HOP", "0") == "1")
@@ -2027,9 +2030,10 @@ class GraphAgent:
     def _compose_phase_tail(self, phase: str) -> str:
         """Return the unified tail block for a given phase."""
         plan_done = self._plan_is_complete()
+        show_finalization = bool(plan_done and getattr(self, "show_plan_complete_hints", False))
 
         if phase == "action":
-            if plan_done:
+            if show_finalization:
                 return (
                     "System: PLAN COMPLETE — output exactly ONE Finish JSON now.\n"
                     "No other actions. No 'Thought:' line. No extra text."
@@ -2054,7 +2058,7 @@ class GraphAgent:
                 "- INCREMENTAL ONLY: smallest next step; do NOT restate or retract earlier content.\n"
                 "\nThought: "
             )
-            if plan_done:
+            if show_finalization:
                 base += (
                     "\n\n[FINALIZATION]\n"
                     "Plan completed — your single Thought must state you will call `Finish` next."
@@ -2071,7 +2075,7 @@ class GraphAgent:
                     f"2) ONE corrected Action JSON (≤ {self.JSON_MAX} tokens), minified, single line, no code fences; smallest delta.\n"
                     "After the closing brace of line 2, output NOTHING else (no extra text/lines/blank lines). Stop immediately."
                 )
-                if plan_done:
+                if show_finalization:
                     base += (
                         "\n\n[FINALIZATION]\n"
                         "Plan completed — line 2 MUST be exactly one Finish JSON and NOTHING after it.\n"
@@ -2090,7 +2094,7 @@ class GraphAgent:
                 "- Summarize what failed and the smallest next correction.\n"
                 "- No JSON/Action/Observation/Code fences."
             )
-            if plan_done:
+            if show_finalization:
                 base += (
                     "\n[FINALIZATION]\n"
                     "Plan completed — your single Thought must state you will call `Finish` next."
@@ -2105,7 +2109,7 @@ class GraphAgent:
                 "- Summarize what failed and the smallest next correction.\n"
                 "- No JSON/Action/Observation/Code fences."
             )
-            if plan_done:
+            if show_finalization:
                 base += (
                     "\n[FINALIZATION]\n"
                     "Plan completed — your Thought must state you will call `Finish` in the next action."
@@ -2122,7 +2126,7 @@ class GraphAgent:
                 "no code fences; no extra text.\n"
                 "- Smallest delta from the failed action; do NOT repeat any past action signature."
             )
-            if plan_done:
+            if show_finalization:
                 base += (
                     "\n[FINALIZATION]\n"
                     "Plan completed — output exactly ONE Finish JSON now and NOTHING after it."
