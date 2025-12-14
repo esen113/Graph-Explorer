@@ -65,6 +65,7 @@ _ERROR_MESSAGES = {
     "duplicate_action": "ERROR: duplicate_action: This action was executed before. Summarize what has been done and plan the next step.",
     "duplicate_thought": "ERROR: duplicate_thought: This thought was already given before. Summarize what has been done and plan the next step.",
     "anchor_pool_empty": "anchor_pool_empty: starting-id(anchor pool) is empty.",
+    "unknown_set_id": "ERROR: unknown_set_id: Use only set IDs shown in the Set Registry (e.g., S0, S1...).",
 }
 
 _OBS_BLOCK_PATTERN = re.compile(
@@ -426,6 +427,13 @@ class GraphAgent:
         if anchor_pool_env is not None:
             self.anchor_pool_in_prompt = anchor_pool_env.lower() in {"1", "true", "yes", "on"}
         self._anchor_pool_prompt_block: str = ""
+
+        # Optional: show a compact full Set Registry once at the tail of each Action prompt.
+        # This block lives outside Observation blocks so it will not be compressed.
+        set_registry_tail_env = os.getenv("TOT_SET_REGISTRY_ALL_IN_PROMPT")
+        self.set_registry_all_in_prompt = bool(getattr(args, "set_registry_all_in_prompt", False))
+        if set_registry_tail_env is not None:
+            self.set_registry_all_in_prompt = set_registry_tail_env.lower() in {"1", "true", "yes", "on"}
         # Optional: strict RetrieveNode via planner "starting id" (anchor pool) similarity.
         # If TOT_RETRIEVE_ANCHOR_POOL is unset, default follows TOT_ANCHOR_POOL_IN_PROMPT.
         retrieve_anchor_env = os.getenv("TOT_RETRIEVE_ANCHOR_POOL")
@@ -468,6 +476,13 @@ class GraphAgent:
         self.strict_nf = sp or (os.getenv("TOT_STRICT_PLAN_NODEFEATURE", "0") == "1")
         # Optional: gate writing by_step/members only when aligned with plan
         self.strict_write = os.getenv("TOT_STRICT_BYSTEP_WRITE", "0") == "1"
+        # --- Set-ID mode ---
+        # plan: legacy behavior (sets are written only when aligned to plan.produces)
+        # hybrid: always register a real set for set-producing actions; plan-aligned writes go to plan.produces,
+        #         off-plan writes go to auto internal IDs; prompt displays a separate sequential display-ID space.
+        self.set_id_mode = str(os.getenv("TOT_SET_ID_MODE", "plan") or "plan").strip().lower()
+        self.set_id_hybrid = self.set_id_mode in {"hybrid", "hybrid_display"}
+        self.set_id_remap = self.set_id_hybrid
 
         # 缓存 MID → label（及反向映射）
         self._label_cache: Dict[str, str] = {}
@@ -597,6 +612,12 @@ class GraphAgent:
             "last_set_id": None,
             "__last_meta_status__": {},
             "_set_update_counter": 0,
+            # display-id remap (for LLM-facing set IDs)
+            "set_internal_to_display": {},  # {internal_set_id: display_set_id}
+            "set_display_to_internal": {},  # {display_set_id: internal_set_id}
+            "next_set_display_idx": 0,
+            # auto-set internal allocation counter (for hybrid mode)
+            "_auto_set_counter": 0,
             # ☆ 全局检索关键字集合：沿 SearchNode 状态复制，永不丢失
             "used_keywords_global": set(),
             # ★ 新增：供 StageDetectorSteps 使用
@@ -903,6 +924,186 @@ class GraphAgent:
         dst_ok = any(_normt(self._safe_node_type(nid)) == _normt(type_chain[-1]) for nid in (dst_ids or []))
         return src_ok and dst_ok
 
+    # ------- set-id remap helpers (display-id <-> internal-id) -------
+    def _ensure_display_set_id(self, st: dict, internal_id: str) -> Optional[str]:
+        if not self.set_id_remap:
+            return internal_id
+        if not internal_id or (isinstance(internal_id, str) and internal_id.endswith("_helper")):
+            return None
+        internal_to_display = st.setdefault("set_internal_to_display", {})
+        display_to_internal = st.setdefault("set_display_to_internal", {})
+        existing = internal_to_display.get(internal_id)
+        if existing:
+            return existing
+        idx = int(st.get("next_set_display_idx", 0) or 0)
+        disp = f"S{idx}"
+        st["next_set_display_idx"] = idx + 1
+        internal_to_display[internal_id] = disp
+        display_to_internal[disp] = internal_id
+        return disp
+
+    def _to_display_set_id(self, st: dict, internal_id: Optional[str]) -> str:
+        if not internal_id:
+            return "?"
+        if not self.set_id_remap:
+            return str(internal_id)
+        if isinstance(internal_id, str) and internal_id.endswith("_helper"):
+            return "<helper>"
+        internal_to_display = st.get("set_internal_to_display") or {}
+        disp = internal_to_display.get(str(internal_id))
+        return str(disp) if disp else "<unassigned>"
+
+    def _to_internal_set_id(self, st: dict, display_id: Optional[str]) -> Optional[str]:
+        if display_id is None:
+            return None
+        if not self.set_id_remap:
+            return str(display_id)
+        display_to_internal = st.get("set_display_to_internal") or {}
+        return display_to_internal.get(str(display_id))
+
+    def _alloc_auto_set_internal_id(self, st: dict) -> str:
+        sets_meta = st.setdefault("sets_meta", {})
+        counter = int(st.get("_auto_set_counter", 0) or 0)
+        while True:
+            cand = f"__auto_set_{counter}"
+            if cand not in sets_meta:
+                st["_auto_set_counter"] = counter + 1
+                return cand
+            counter += 1
+
+    def _persist_auto_set_meta(self, st: dict, patch: Dict[str, Any]) -> str:
+        """
+        Register a real set for an off-plan / unaligned action.
+        This does NOT participate in stage detector bookkeeping (no by_step, no proof enforcement).
+        """
+        internal_id = self._alloc_auto_set_internal_id(st)
+        sets_meta = st.setdefault("sets_meta", {})
+        candidate: Dict[str, Any] = {}
+
+        actual = copy.deepcopy(patch.get("actual") or {})
+        if not isinstance(actual, dict):
+            actual = {}
+        kind = str(patch.get("op") or actual.get("kind") or actual.get("op") or "").strip().lower()
+        if kind:
+            candidate["op"] = kind
+            actual.setdefault("kind", kind)
+
+        for key in ("requires", "members", "value", "ids", "attr", "summary", "attr_hint", "samples", "preview"):
+            if key in patch:
+                val = patch.get(key)
+                if key in {"requires", "members", "ids"} and val is not None:
+                    candidate[key] = list(val)
+                else:
+                    candidate[key] = val
+
+        # Ensure `members` is always a list, and keep `size` consistent.
+        members_list = candidate.get("members") or actual.get("members") or []
+        if isinstance(members_list, tuple):
+            members_list = list(members_list)
+        if not isinstance(members_list, list):
+            members_list = [members_list]
+        candidate["members"] = members_list
+        candidate["size"] = len(members_list)
+
+        # Summary/samples/preview best-effort (avoid leaking internal IDs in display layer; remap at render time).
+        if not candidate.get("summary"):
+            try:
+                summary, attr_hint = self._summarize_set_action(actual.get("kind") or kind, actual, fallback=kind)
+            except Exception:
+                summary, attr_hint = (kind or "set", None)
+            if summary:
+                candidate["summary"] = summary
+                actual.setdefault("summary", summary)
+            if attr_hint and not candidate.get("attr_hint"):
+                candidate["attr_hint"] = attr_hint
+                actual.setdefault("attr_hint", attr_hint)
+
+        if not candidate.get("samples") and members_list:
+            attr_hint = candidate.get("attr_hint") or actual.get("attr_hint") or actual.get("attr")
+            samples = self._sample_member_lines(members_list, attr_hint=attr_hint)
+            if samples:
+                candidate["samples"] = samples
+                if not candidate.get("preview"):
+                    candidate["preview"] = "; ".join(samples[:2])
+
+        counter = st.get("_set_update_counter", 0) + 1
+        st["_set_update_counter"] = counter
+        candidate["updated_at"] = counter
+        candidate["created_at"] = counter
+
+        candidate["actual"] = actual
+        sets_meta[internal_id] = candidate
+
+        st["last_set_id"] = internal_id
+        # For auto sets, do not emit a plan-alignment verdict in Observation.
+        st["__last_meta_status__"] = {"set": internal_id}
+
+        self._ensure_display_set_id(st, internal_id)
+        return internal_id
+
+    def _format_set_creator_for_display(self, st: dict, meta: dict) -> str:
+        actual = meta.get("actual") or {}
+        op = str(meta.get("created_by") or meta.get("op") or actual.get("kind") or "").lower()
+        # Prefer explicit created_by if present
+        if meta.get("created_by"):
+            return str(meta.get("created_by"))
+
+        def _disp_set(x: Any) -> str:
+            if x is None:
+                return "?"
+            s = str(x)
+            return self._to_display_set_id(st, s) if self.set_id_remap else s
+
+        if op in {"hop", "forwardhop", "reversehop"}:
+            rel = actual.get("rel") or meta.get("rel")
+            rev = bool(actual.get("reverse", False) or meta.get("reverse"))
+            k_val = actual.get("k") or meta.get("k") or 1
+            src = actual.get("src_ids") or meta.get("src_ids") or meta.get("requires") or []
+            if not isinstance(src, (list, tuple)):
+                src = [src]
+            src_fmt = ", ".join(str(s) for s in src[:2])
+            if len(src) > 2:
+                src_fmt += " …"
+            hop_name = "ReverseHop" if rev else "ForwardHop"
+            return f"{hop_name}(src=[{src_fmt}], rel={rel}, k={k_val})"
+        if op in {"retrievenode", "retrieve"}:
+            kw = actual.get("keyword") or meta.get("keyword") or actual.get("value") or meta.get("value")
+            kw = self._shorten_value(kw, limit=40)
+            return f'RetrieveNode(keyword="{kw}")'
+        if op == "filter":
+            from_set = actual.get("from_set") or meta.get("from_set")
+            return (
+                f'Filter(from_set="{_disp_set(from_set)}", '
+                f'attr={actual.get("attr")}, op={actual.get("op")}, value={self._shorten_value(actual.get("value") or meta.get("value"))})'
+            )
+        if op in {"orderby", "sort"}:
+            from_set = actual.get("from_set") or meta.get("from_set")
+            direction = (actual.get("dir") or meta.get("dir") or "ASC")
+            return f'OrderBy(from_set="{_disp_set(from_set)}", attr={actual.get("attr")}, dir={direction})'
+        if op == "topk":
+            from_set = actual.get("from_set") or meta.get("from_set")
+            return f'TopK(from_set="{_disp_set(from_set)}", k={actual.get("k") or meta.get("k")})'
+        if op in {"union", "intersect", "diff"}:
+            sets = actual.get("sets") or meta.get("requires") or meta.get("sets") or []
+            if not isinstance(sets, (list, tuple)):
+                sets = [sets]
+            sets_str = ", ".join(_disp_set(s) for s in sets)
+            op_name = op.capitalize()
+            return f"{op_name}(sets=[{sets_str}])"
+        if op in {"nodefeature", "nodefeaturescan"}:
+            ids = actual.get("ids") or meta.get("ids") or []
+            if not isinstance(ids, (list, tuple)):
+                ids = [ids]
+            ids_str = ", ".join(str(i) for i in ids[:2])
+            if len(ids) > 2:
+                ids_str += " …"
+            attr = actual.get("attr") or meta.get("attr")
+            label = "NodeFeatureScan" if op == "nodefeaturescan" else "NodeFeature"
+            return f'{label}(ids=[{ids_str}], attr={attr})'
+        if meta.get("summary"):
+            return str(meta.get("summary"))
+        return meta.get("op") or "?"
+
     def _persist_meta(
         self,
         st: dict,
@@ -1035,6 +1236,11 @@ class GraphAgent:
         }
 
         sets_meta[produces] = candidate
+        # Allocate a sequential display-ID (LLM-facing) at first sight of this internal set.
+        # Do not allocate for non-set steps like NodeFeature/NodeFeatureScan to keep numbering stable.
+        step_kind = str(step.get("kind") or "").lower()
+        if step_kind not in {"node_feature", "node_feature_scan"}:
+            self._ensure_display_set_id(st, produces)
         return ok or not enforce
 
     def _members_of_set(self, sets_meta: Dict[str, Any], name: str) -> List[Any]:
@@ -1710,22 +1916,33 @@ class GraphAgent:
 
         meta_patch["actual"] = actual
 
+        wrote_plan_set = False
         cur_step = None
         if self.detector and getattr(self.detector, "current_step", None):
             cur_step = self.detector.current_step()
-            if cur_step and cur_step.get("produces"):
-                ok = self._persist_meta(
-                    st,
-                    cur_step,
-                    cur_step.get("produces"),
-                    meta_patch,
-                    strict_flag=False,
+            expected_kind = kind_lower
+            if expected_kind == "orderby":
+                expected_kind = "sort"
+            if cur_step and cur_step.get("produces") and str(cur_step.get("kind") or "") == expected_kind:
+                wrote_plan_set = bool(
+                    self._persist_meta(
+                        st,
+                        cur_step,
+                        cur_step.get("produces"),
+                        meta_patch,
+                        strict_flag=self.set_id_hybrid,
+                    )
                 )
-                if ok and helper_alias_members:
+                if wrote_plan_set and helper_alias_members:
                     self._register_helper_sets(st, helper_alias_members, cur_step, attr_name)
-                if not ok:
+                if (not wrote_plan_set) and (not self.set_id_hybrid):
                     st["last_err_code"] = "strict_gate"
                     return ("ERROR: strict_gate", False, None, 0, False, [])
+
+        if self.set_id_hybrid and (not wrote_plan_set):
+            self._persist_auto_set_meta(st, meta_patch)
+            if helper_alias_members:
+                self._register_helper_sets(st, helper_alias_members, cur_step, attr_name)
 
         members_list = meta_patch.get("members") or []
         preview_members, remaining = self._preview_members(members_list, self.SET_PREVIEW_LIMIT)
@@ -1920,8 +2137,28 @@ class GraphAgent:
         # 兜底：只有在 __init__ 没跑、或属性被删掉时才会触发
         if not hasattr(self, "stage_budget"):
             self.stage_budget = getattr(self, "stage_budget", 6)
+        # Some unit tests construct GraphAgent via __new__ to avoid heavy deps,
+        # then call _init_state(); ensure required config attrs exist.
+        if not hasattr(self, "_fb_example_pool"):
+            self._fb_example_pool = []
+        if not hasattr(self, "_base_examples"):
+            self._base_examples = ""
+        if not hasattr(self, "_example_seed"):
+            self._example_seed = ""
+        if not hasattr(self, "rel_alias_inverse"):
+            self.rel_alias_inverse = {}
+        if not hasattr(self, "expand_ttl"):
+            self.expand_ttl = int(os.getenv("TOT_EXPAND_TTL_STEPS", "3"))
+        if not hasattr(self, "expand_max_steps"):
+            self.expand_max_steps = int(os.getenv("TOT_EXPAND_MAX_STEPS", "5"))
+        if not hasattr(self, "expand_max_nodes"):
+            self.expand_max_nodes = int(os.getenv("TOT_EXPAND_MAX_NODES", "5"))
+        if not hasattr(self, "expand_max_relations"):
+            self.expand_max_relations = int(os.getenv("TOT_EXPAND_MAX_RELS", "50"))
         if not hasattr(self, "_schema_light"):
             self._schema_light = False
+        if not hasattr(self, "prompt_instruction_block"):
+            self.prompt_instruction_block = ""
         self.question = ""
         self.key = ""
         if getattr(self, "relation_filter", None):
@@ -1932,6 +2169,9 @@ class GraphAgent:
         self.full_log: List[str] = []
         self.ban_edges: Set[tuple] = set()
         self.g_evidence: Dict[str, Any] = {}
+        # MID -> label caches (used by candidate rendering / stable display)
+        self._label_cache: Dict[str, str] = {}
+        self._label_reverse: Dict[str, Set[str]] = collections.defaultdict(set)
         self.used_keywords_global: Set[str] = set()
         # set of action signatures that have been successfully executed
         self.executed_actions: Set[str] = set()
@@ -1943,9 +2183,16 @@ class GraphAgent:
         self._last_action_meta: Optional[Dict[str, Any]] = None
         self._pending_action_meta: Optional[Dict[str, Any]] = None
         # 结构化存储 Observation，便于后续压缩/渲染
+        self._obs_by_step: Dict[int, str] = {}
         self._obs_entries: List[Dict[str, Any]] = []
         # 展示层 ID 伪装映射
         self._id_display_map: Dict[str, str] = {}
+        self._step_delta: Dict[int, str] = {}
+        self._pinned_steps: Dict[int, Optional[int]] = {}
+        self._pinned_order: List[int] = []
+        self._expanded_nodes: Dict[Tuple[int, str], Optional[int]] = {}
+        self._expanded_order: List[Tuple[int, str]] = []
+        self._dropped_relations: Dict[Tuple[int, str], List[Tuple[str, str]]] = {}
         # 压缩块映射：cid -> entry
         self._compressed_map: Dict[str, Dict[str, Any]] = {}
         self.finished = False
@@ -2044,8 +2291,9 @@ class GraphAgent:
 
         if self.detector and getattr(self.detector, "enabled", False):
             try:
-                milestone = self.detector.current()
-                stage_hint = self.detector.hint()
+                state_for_hint = getattr(getattr(self, "_current", None), "state", None)
+                milestone = self.detector.current(state_for_hint)
+                stage_hint = self.detector.hint(state_for_hint)
             except Exception:
                 milestone = None
                 stage_hint = ""
@@ -2291,7 +2539,7 @@ class GraphAgent:
         root = SearchNode(root_state, "", 0, None, backbone_log="")
         self.root = root
 
-        first_ms = self.detector.current() if (self.detector and self.detector.enabled) else None
+        first_ms = self.detector.current(root_state) if (self.detector and self.detector.enabled) else None
         self.stage_mgr.start_stage(root, milestone=first_ms)
 
         self._phase = "thought"
@@ -2801,10 +3049,10 @@ class GraphAgent:
                 child.failed = bool(err)
                 attach_parent.children.append(child)
 
+                stage = None
                 if not child.failed:
                     stage = self._stage_of(parent_node)
-                    if stage:
-                        self._swap_branch(stage, parent_node, child)
+                    self._swap_branch(stage, parent_node, child, refresh_backbone=False)
 
                 self._current = child
 
@@ -2912,7 +3160,12 @@ class GraphAgent:
                     self._phase = "thought"
                     self._last_thought = ""
 
-                exhausted = self.stage_mgr.tick() <= 0
+                tick_left = self.stage_mgr.tick()
+                exhausted = tick_left <= 0
+                # Refresh backbone after ticking so the action is charged to the
+                # correct stage (avoid decrementing the freshly auto-switched stage).
+                if (not exhausted) and stage is not None:
+                    self.stage_mgr._refresh_backbone(stage)
                 if exhausted:
                     nxt = self.stage_mgr.recover()
                     if not nxt:
@@ -4269,7 +4522,11 @@ class GraphAgent:
             nxt = None
         if nxt:
             kind = str(nxt.get("kind") or "").replace("_", " ").title()
-            produces = nxt.get("produces") or "?"
+            produces_internal = nxt.get("produces")
+            produces = produces_internal or "?"
+            if self.set_id_remap and produces_internal:
+                disp = self._to_display_set_id(st, str(produces_internal))
+                produces = disp if disp not in {"<unassigned>", "?"} else "<new set>"
             uid = nxt.get("uid")
             suffix = f"{kind} -> {produces}"
             if uid is not None:
@@ -4277,90 +4534,91 @@ class GraphAgent:
             return f"Stage progress: {done}/{total} | expecting {suffix}"
         return f"Stage progress: {total}/{total} | plan complete — call Finish"
 
-    def _render_set_registry(self, st: dict, highlight: Optional[str] = None) -> List[str]:
+    def _render_set_registry(
+        self,
+        st: dict,
+        highlight: Optional[str] = None,
+        *,
+        header: str = "Set Registry (ID := creator | size):",
+        compact: bool = False,
+    ) -> List[str]:
         sets_meta = st.get("sets_meta") or {}
         if not sets_meta:
             return []
         target = self._next_stage_target()
-        lines = ["Set Registry (ID := creator | size):"]
+        lines = [header]
 
-        def _format_creator(meta: dict) -> str:
+        def _is_hidden_set(sid: Any) -> bool:
+            return bool(isinstance(sid, str) and sid.endswith("_helper"))
+
+        def _is_nonset_meta(meta: dict) -> bool:
             actual = meta.get("actual") or {}
-            op = str(meta.get("created_by") or meta.get("op") or actual.get("kind") or "").lower()
-            # Prefer explicit created_by if present
-            if meta.get("created_by"):
-                return str(meta.get("created_by"))
-            if op in {"hop", "forwardhop", "reversehop"}:
-                rel = actual.get("rel") or meta.get("rel")
-                rev = bool(actual.get("reverse", False) or meta.get("reverse"))
-                k_val = actual.get("k") or meta.get("k") or 1
-                src = actual.get("src_ids") or meta.get("src_ids") or meta.get("requires") or []
-                if not isinstance(src, (list, tuple)):
-                    src = [src]
-                src_fmt = ", ".join(str(s) for s in src[:2])
-                if len(src) > 2:
-                    src_fmt += " …"
-                hop_name = "ReverseHop" if rev else "ForwardHop"
-                return f"{hop_name}(src=[{src_fmt}], rel={rel}, k={k_val})"
-            if op in {"retrievenode", "retrieve"}:
-                kw = actual.get("keyword") or meta.get("keyword") or actual.get("value") or meta.get("value")
-                kw = self._shorten_value(kw, limit=40)
-                return f'RetrieveNode(keyword="{kw}")'
-            if op == "filter":
-                return f'Filter(from_set="{actual.get("from_set") or meta.get("from_set")}", attr={actual.get("attr")}, op={actual.get("op")}, value={self._shorten_value(actual.get("value") or meta.get("value"))})'
-            if op in {"orderby", "sort"}:
-                return f'OrderBy(from_set="{actual.get("from_set") or meta.get("from_set")}", attr={actual.get("attr")}, dir={(actual.get("dir") or meta.get("dir") or "ASC")})'
-            if op == "topk":
-                return f'TopK(from_set="{actual.get("from_set") or meta.get("from_set")}", k={actual.get("k") or meta.get("k")})'
-            if op in {"union", "intersect", "diff"}:
-                sets = actual.get("sets") or meta.get("requires") or meta.get("sets") or []
-                sets_str = ", ".join(str(s) for s in sets)
-                op_name = op.capitalize()
-                return f"{op_name}(sets=[{sets_str}])"
-            if op in {"nodefeature", "nodefeaturescan"}:
-                ids = actual.get("ids") or meta.get("ids") or []
-                if not isinstance(ids, (list, tuple)):
-                    ids = [ids]
-                ids_str = ", ".join(str(i) for i in ids[:2])
-                if len(ids) > 2:
-                    ids_str += " …"
-                attr = actual.get("attr") or meta.get("attr")
-                label = "NodeFeatureScan" if op == "nodefeaturescan" else "NodeFeature"
-                return f'{label}(ids=[{ids_str}], attr={attr})'
-            if meta.get("summary"):
-                return str(meta.get("summary"))
-            return meta.get("op") or "?"
-        # 只展示最新（highlight）那一组，避免重复噪声
-        items = sets_meta.items()
-        if highlight and highlight in sets_meta:
-            items = [(highlight, sets_meta[highlight])]
-        for set_id, meta in items:
+            op = str(meta.get("op") or actual.get("kind") or "").lower()
+            return op in {"node_feature", "node_feature_scan", "nodefeature", "nodefeaturescan"}
+
+        def _is_displayable_set(sid: Any, meta: Any) -> bool:
             if not isinstance(meta, dict):
-                continue
-            # skip helper/internal sets from display
-            if isinstance(set_id, str) and set_id.endswith("_helper"):
-                continue
+                return False
+            if _is_hidden_set(sid):
+                return False
+            if _is_nonset_meta(meta):
+                return False
+            return True
+
+        def _display_set_id(sid: str) -> str:
+            if not self.set_id_remap:
+                return sid
+            disp = self._to_display_set_id(st, sid)
+            return disp if disp not in {"<unassigned>", "?"} else "<new set>"
+
+        # Focused view: only show the highlighted set (typically the one produced by the last action).
+        if highlight and highlight in sets_meta:
+            meta = sets_meta.get(highlight)
+            if not _is_displayable_set(highlight, meta):
+                return []
+            if self.set_id_remap:
+                self._ensure_display_set_id(st, str(highlight))
+            items: List[Tuple[str, dict]] = [(str(highlight), meta)]  # type: ignore[list-item]
+        else:
+            items = [(str(sid), meta) for sid, meta in sets_meta.items() if _is_displayable_set(sid, meta)]
+            # Ensure stable order for display: creation order for allocation; then numeric display-id order for printing.
+            items.sort(key=lambda x: int((x[1] or {}).get("created_at") or (x[1] or {}).get("updated_at") or 0))
+            if self.set_id_remap:
+                for sid, _meta in items:
+                    self._ensure_display_set_id(st, sid)
+                # Re-sort by assigned display-id index (S0, S1, ...).
+                def _disp_idx(sid: str) -> int:
+                    disp = self._to_display_set_id(st, sid)
+                    if isinstance(disp, str) and disp.startswith("S") and disp[1:].isdigit():
+                        return int(disp[1:])
+                    return 10**9
+
+                items.sort(key=lambda x: _disp_idx(x[0]))
+
+        for internal_id, meta in items:
             size = meta.get("size")
-            summary = meta.get("summary") or meta.get("op") or ""
-            # 规范化 created_by 展示
-            creator = _format_creator(meta) or summary
+            creator = self._format_set_creator_for_display(st, meta)
             size_text = f"size={size}" if size is not None else "size=?"
             tags: List[str] = []
-            if highlight and set_id == highlight:
-                tags.append("latest")
-            if target and set_id == target:
-                tags.append("stage-target")
+            if not compact:
+                if highlight and internal_id == str(highlight):
+                    tags.append("latest")
+                if target and internal_id == str(target):
+                    tags.append("stage-target")
             tag_str = f" [{' '.join(tags)}]" if tags else ""
-            members = meta.get("members")
-            if not members:
-                members = (meta.get("actual") or {}).get("members")
-            preview, remaining = self._preview_members(members or [], self.SET_PREVIEW_LIMIT)
-            if preview and remaining > 0:
-                preview = f"{preview} …(+{remaining})"
-            elif not preview:
-                preview = meta.get("preview")
-            lines.append(f"{set_id} := {creator} | {size_text}{tag_str}")
-            if preview:
+            disp_id = _display_set_id(internal_id)
+            preview = ""
+            if not compact:
+                members = meta.get("members")
+                if not members:
+                    members = (meta.get("actual") or {}).get("members")
+                preview, remaining = self._preview_members(members or [], self.SET_PREVIEW_LIMIT)
+                if preview and remaining > 0:
+                    preview = f"{preview} …(+{remaining})"
+                elif not preview:
+                    preview = meta.get("preview")
+            lines.append(f"{disp_id} := {creator} | {size_text}{tag_str}")
+            if preview and not compact:
                 lines.append(f"  {preview}")
         return lines
 
@@ -4378,25 +4636,32 @@ class GraphAgent:
         last_set_id = st.get("last_set_id")
         if last_set_id and last_set_id in sets_meta:
             meta = sets_meta.get(last_set_id) or {}
-            summary = meta.get("summary") or meta.get("actual", {}).get("summary") or meta.get("op") or ""
-            size = meta.get("size")
-            size_text = f"size={size}" if size is not None else "size=?"
-            lines.append("")
-            lines.append("Last action result:")
-            lines.append(f"{last_set_id} := {summary} | {size_text}")
-            samples = meta.get("samples") or []
-            if samples:
-                lines.append("Samples:")
-                for idx, sample in enumerate(samples[:3], 1):
-                    lines.append(f"  {idx}. {sample}")
-            meta_status = st.get("__last_meta_status__") or {}
-            if meta_status.get("set") == last_set_id:
-                if meta_status.get("ok") is False:
-                    reason = meta_status.get("reason") or "mismatch"
-                    lines.append(f"Plan alignment: FAILED ({reason})")
-                elif meta_status.get("ok"):
-                    lines.append("Plan alignment: OK")
-        if sets_meta:
+            actual = meta.get("actual") or {}
+            op = str(meta.get("op") or actual.get("kind") or "").lower()
+            # Only show set-producing results here; NodeFeature is displayed in raw_obs already.
+            if op not in {"node_feature", "node_feature_scan", "nodefeature", "nodefeaturescan"}:
+                summary = self._format_set_creator_for_display(st, meta)
+                disp_last = self._to_display_set_id(st, str(last_set_id)) if self.set_id_remap else str(last_set_id)
+                size = meta.get("size")
+                size_text = f"size={size}" if size is not None else "size=?"
+                lines.append("")
+                lines.append("Last action result:")
+                lines.append(f"{disp_last} := {summary} | {size_text}")
+                samples = meta.get("samples") or []
+                if samples:
+                    lines.append("Samples:")
+                    for idx, sample in enumerate(samples[:3], 1):
+                        lines.append(f"  {idx}. {sample}")
+                meta_status = st.get("__last_meta_status__") or {}
+                if meta_status.get("set") == last_set_id:
+                    if meta_status.get("ok") is False:
+                        reason = meta_status.get("reason") or "mismatch"
+                        lines.append(f"Plan alignment: FAILED ({reason})")
+                    elif meta_status.get("ok"):
+                        lines.append("Plan alignment: OK")
+        # If tail-all registry is enabled, keep per-step Observation focused on the produced set only.
+        # Otherwise, preserve legacy behavior: show all sets when highlight is absent.
+        if sets_meta and (last_set_id or not getattr(self, "set_registry_all_in_prompt", False)):
             registry_lines = self._render_set_registry(st, highlight=last_set_id)
             if registry_lines:
                 lines.append("")
@@ -4648,7 +4913,7 @@ class GraphAgent:
                 return st
         raise RuntimeError("node not found in any stage")
 
-    def _swap_branch(self, stage, old, new):
+    def _swap_branch(self, stage, old, new, *, refresh_backbone: bool = True):
         """Atomically switch active_branches & branch_budget from old to new."""
         self._log("branch", f"Branch plan picked ← {getattr(new,'last_action',None)}")
         self._log(
@@ -4716,8 +4981,10 @@ class GraphAgent:
             snap.append(f"{mark}{i}:id={id(br)} bud={bud}")
         self._log("branch", "idx/budget snapshot => " + " | ".join(snap))
 
-        # Refresh backbone after branch swap so StageDetector can trigger
-        if getattr(self, "stage_mgr", None):
+        # Refresh backbone after branch swap so StageDetector can trigger.
+        # NOTE: In main stepping loop, we may delay this refresh until after
+        #       budget accounting (tick) to avoid charging the next stage.
+        if refresh_backbone and getattr(self, "stage_mgr", None):
             self.stage_mgr._refresh_backbone(stage)
             if hasattr(self, "executed_thoughts"):
                 stage.executed_thoughts = set(self.executed_thoughts)
@@ -4802,7 +5069,7 @@ class GraphAgent:
             and self.detector
             and self.detector.enabled
         ):
-            stage_block = self.detector.hint() or ""
+            stage_block = self.detector.hint(st) or ""
 
         # --- 在 stage_block 之后插入可选分支 Hint ---
         hop_hint_block = ""
@@ -4841,12 +5108,33 @@ class GraphAgent:
 
         original_text = text
 
+        registry_tail = ""
+        if (
+            st
+            and getattr(self, "set_registry_all_in_prompt", False)
+            and phase in {"action", "reflection", "reflection_action"}
+        ):
+            try:
+                reg_lines = self._render_set_registry(
+                    st,
+                    highlight=None,
+                    header="Set Registry (ALL) (ID := creator | size):",
+                    compact=True,
+                )
+                if reg_lines:
+                    registry_tail = "\n".join(reg_lines)
+            except Exception:
+                registry_tail = ""
+
         tail = self._compose_phase_tail(phase)
         ph = getattr(self, "phase_tail_placeholder", "{{PHASE_TAIL}}")
         if ph in text:
-            text = text.replace(ph, tail)
-        elif tail:
-            text = text.rstrip() + "\n\n" + tail
+            combined = "\n\n".join([p for p in [registry_tail, tail] if p])
+            text = text.replace(ph, combined)
+        else:
+            extra = "\n\n".join([p for p in [registry_tail, tail] if p])
+            if extra:
+                text = text.rstrip() + "\n\n" + extra
 
         try:
             self._log(
@@ -5419,6 +5707,36 @@ class GraphAgent:
             args_local["k"] = int(args_local.get("k", 1))
             args_local["reverse"] = bool(args_local.get("reverse", False))
 
+        # -------- (optional) remap LLM-facing set IDs (display) -> internal IDs --------
+        if self.set_id_remap and fn in {"Filter", "OrderBy", "TopK", "Union", "Intersect", "Diff"}:
+            if fn in {"Filter", "OrderBy", "TopK"}:
+                disp_from = str(args_local.get("from_set", "")).strip()
+                internal_from = self._to_internal_set_id(st, disp_from)
+                if not internal_from:
+                    st["last_err_code"] = "unknown_set_id"
+                    obs_text = self._error("unknown_set_id")
+                    self._log("action", f"step={self._step_no} {fn} ERROR unknown_set_id from_set={disp_from!r}")
+                    return (obs_text, False, None, 0, False, [])
+                args_local["from_set"] = internal_from
+            else:
+                raw_sets = args_local.get("sets") or args_local.get("requires") or []
+                if not isinstance(raw_sets, (list, tuple)):
+                    raw_sets = [raw_sets]
+                internal_sets: List[str] = []
+                for s in raw_sets:
+                    disp = str(s).strip()
+                    internal = self._to_internal_set_id(st, disp)
+                    if not internal:
+                        st["last_err_code"] = "unknown_set_id"
+                        obs_text = self._error("unknown_set_id")
+                        self._log("action", f"step={self._step_no} {fn} ERROR unknown_set_id set={disp!r}")
+                        return (obs_text, False, None, 0, False, [])
+                    internal_sets.append(internal)
+                args_local["sets"] = internal_sets
+                args_local.pop("requires", None)
+            # keep `action` consistent with translated args for downstream components (noise, etc.)
+            action["args"] = copy.deepcopy(args_local)
+
         # -------- ① 生成规范化签名 --------
         sig_for_dedupe = self._canon_action_signature(fn, args_local, st) if fn != "Expand" else None
         # 记录“显示用”的原样 JSON（与正常输出完全一致的键顺序与紧凑分隔）
@@ -5600,6 +5918,52 @@ class GraphAgent:
 
             st["last_relations"] = sorted(relu)
             st["last_features"] = sorted(featu)
+            # ---- Register a real set for this action (plan-aligned -> plan.produces, otherwise -> auto-set) ----
+            member_ids_all = [n.id for n in nodes]
+            wrote_plan_set = False
+            if self.detector and getattr(self.detector, "current_step", None):
+                cur_step = self.detector.current_step()
+                if cur_step and cur_step.get("kind") == "retrieve" and cur_step.get("produces"):
+                    produces = cur_step.get("produces")
+                    expected = (cur_step.get("retrieve") or {}).get("anchor_id")
+                    expected_mid = self._normalize_mid(str(expected)) if expected else ""
+                    # Only write to plan.produces when it actually contains the expected anchor (if any).
+                    if (not expected_mid) or (expected_mid in member_ids_all):
+                        meta_patch = {
+                            "op": "retrieve",
+                            "members": list(member_ids_all),
+                            "actual": {
+                                "kind": "retrieve",
+                                "keyword": kw,
+                                "members": list(member_ids_all),
+                                "ids": list(member_ids_all),
+                            },
+                        }
+                        if "requires" in cur_step:
+                            meta_patch["requires"] = list(cur_step.get("requires") or [])
+                        wrote_plan_set = bool(
+                            self._persist_meta(
+                                st,
+                                cur_step,
+                                produces,
+                                meta_patch,
+                                strict_flag=self.set_id_hybrid,
+                            )
+                        )
+            if self.set_id_hybrid and (not wrote_plan_set) and member_ids_all:
+                self._persist_auto_set_meta(
+                    st,
+                    {
+                        "op": "retrieve",
+                        "members": list(member_ids_all),
+                        "actual": {
+                            "kind": "retrieve",
+                            "keyword": kw,
+                            "members": list(member_ids_all),
+                            "ids": list(member_ids_all),
+                        },
+                    },
+                )
             raw_obs = self._format_candidates(nodes)
             obs_text = self._wrap_observation(st, raw_obs)
             st["last_features_map"] = {}
@@ -5853,6 +6217,59 @@ class GraphAgent:
                 union_lines.append(self._format_features_line(uid, uname, utype, feat_keys, pad))
                 self._remember_feature_keys(st, uid, feat_keys)
 
+            # ---- Register a real set for this action (plan-aligned -> plan.produces, otherwise -> auto-set) ----
+            meta_patch = {
+                "op": "hop",
+                "members": list(union_results),
+                "actual": {
+                    "kind": "hop",
+                    "src_ids": list(val_extra.get("ok_ids") or []),
+                    "rel": str(rel),
+                    "reverse": bool(args_local.get("reverse", False)),
+                    "k": int(args_local.get("k", 1)),
+                    "members": list(union_results),
+                },
+            }
+            if failed_src:
+                meta_patch["actual"]["failed_src"] = list(failed_src)
+            if auto_reverse_used:
+                hop_name = "ReverseHop" if rev else "ForwardHop"
+                meta_patch["summary"] = f"{hop_name} + AutoReverse(rel={rel})"
+                meta_patch["actual"]["auto_reverse_applied"] = True
+                meta_patch["actual"]["auto_reverse_success"] = list(auto_reverse_success)
+                meta_patch["actual"]["auto_reverse_failed"] = list(auto_reverse_fail)
+                meta_patch["actual"]["warning"] = {"auto_reverse_applied": True}
+
+            wrote_plan_set = False
+            if self.detector and getattr(self.detector, "current_step", None):
+                cur_step = self.detector.current_step()
+                if cur_step and cur_step.get("kind") == "hop" and cur_step.get("produces"):
+                    # Best-effort: if src_ids missing, infer from bind_from set members.
+                    actual_src = list(meta_patch["actual"].get("src_ids") or [])
+                    if not actual_src:
+                        hop_spec = (cur_step or {}).get("hop") or {}
+                        expect_from = hop_spec.get("bind_from", "")
+                        if expect_from:
+                            from_meta = st.get("sets_meta", {}).get(expect_from) or {}
+                            from_actual = from_meta.get("actual") or {}
+                            src_candidates = list(from_actual.get("members") or from_meta.get("members") or [])
+                            if src_candidates:
+                                actual_src = src_candidates[:8]
+                                meta_patch["actual"]["src_ids"] = actual_src
+                    if "requires" in cur_step:
+                        meta_patch["requires"] = list(cur_step.get("requires") or [])
+                    wrote_plan_set = bool(
+                        self._persist_meta(
+                            st,
+                            cur_step,
+                            cur_step.get("produces"),
+                            meta_patch,
+                            strict_flag=self.set_id_hybrid or self.strict_hop,
+                        )
+                    )
+            if self.set_id_hybrid and not wrote_plan_set and union_results:
+                self._persist_auto_set_meta(st, meta_patch)
+
             raw_obs = (
                 f"Hop results via rel={rel} (reverse={rev}):\n"
                 + "\n".join(detail_lines)
@@ -5875,54 +6292,6 @@ class GraphAgent:
             new_types = []
             if self.detector and self.detector.enabled and progress:
                 new_types = [self._safe_node_type(nid) for nid in newly_added_ids]
-            # ---- 事实记录 +（可选）严格写入 gate ----
-            if self.detector and getattr(self.detector, "current_step", None):
-                cur_step = self.detector.current_step()
-                if cur_step and cur_step.get("kind") == "hop":
-                    actual_src = list(val_extra.get("ok_ids") or [])
-                    if not actual_src:
-                        hop_spec = (cur_step or {}).get("hop") or {}
-                        expect_from = hop_spec.get("bind_from", "")
-                        if expect_from:
-                            from_meta = st.get("sets_meta", {}).get(expect_from) or {}
-                            from_actual = from_meta.get("actual") or {}
-                            src_candidates = list(
-                                from_actual.get("members")
-                                or from_meta.get("members")
-                                or []
-                            )
-                            if src_candidates:
-                                actual_src = src_candidates[:8]
-                    meta_patch = {
-                        "op": "hop",
-                        "members": list(union_results),
-                        "actual": {
-                            "kind": "hop",
-                            "src_ids": actual_src,
-                            "rel": str(rel),
-                            "reverse": bool(args_local.get("reverse", False)),
-                            "k": int(args_local.get("k", 1)),
-                            "members": list(union_results),
-                        },
-                    }
-                    if failed_src:
-                        meta_patch["actual"]["failed_src"] = list(failed_src)
-                    if auto_reverse_used:
-                        hop_name = "ReverseHop" if rev else "ForwardHop"
-                        meta_patch["summary"] = f"{hop_name} + AutoReverse(rel={rel})"
-                        meta_patch["actual"]["auto_reverse_applied"] = True
-                        meta_patch["actual"]["auto_reverse_success"] = list(auto_reverse_success)
-                        meta_patch["actual"]["auto_reverse_failed"] = list(auto_reverse_fail)
-                        meta_patch["actual"]["warning"] = {"auto_reverse_applied": True}
-                    if "requires" in cur_step:
-                        meta_patch["requires"] = list(cur_step.get("requires") or [])
-                    self._persist_meta(
-                        st,
-                        cur_step,
-                        cur_step.get("produces"),
-                        meta_patch,
-                        strict_flag=self.strict_hop,
-                    )
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "_dyn_allow_from_gfunc", False):
@@ -5974,36 +6343,36 @@ class GraphAgent:
                 obs_text = "ERROR: value_missing\n" + "\n".join(lines)
             else:
                 raw_obs = "NodeFeature results:\n" + "\n".join(lines)
+                # ---- 事实记录 +（可选）严格写入 gate：让本步 Observation 立即能看到新 set ----
+                if self.detector and getattr(self.detector, "current_step", None):
+                    cur_step = self.detector.current_step()
+                    if cur_step and cur_step.get("kind") in {"node_feature", "node_feature_scan"}:
+                        ids_attested = list(val_extra.get("ok_ids") or ids)
+                        actual_kind = cur_step.get("kind")
+                        meta_patch = {
+                            "op": actual_kind,
+                            "ids": ids_attested,
+                            "attr": clean_attr,
+                            "actual": {
+                                "kind": actual_kind,
+                                "ids": ids_attested,
+                                "attr": clean_attr,
+                            },
+                        }
+                        if "requires" in cur_step:
+                            meta_patch["requires"] = list(cur_step.get("requires") or [])
+                        self._persist_meta(
+                            st,
+                            cur_step,
+                            cur_step.get("produces"),
+                            meta_patch,
+                            strict_flag=self.strict_nf,
+                        )
                 obs_text = self._wrap_observation(st, raw_obs)
             st.pop("last_err_code", None)
             st["last_valid_obs"] = obs_text
             st["last_action"] = action
             st["last_action_echo"] = action_orig_for_echo
-            # ---- 事实记录 +（可选）严格写入 gate ----
-            if self.detector and getattr(self.detector, "current_step", None):
-                cur_step = self.detector.current_step()
-                if cur_step and cur_step.get("kind") in {"node_feature", "node_feature_scan"}:
-                    ids_attested = list(val_extra.get("ok_ids") or ids)
-                    actual_kind = cur_step.get("kind")
-                    meta_patch = {
-                        "op": actual_kind,
-                        "ids": ids_attested,
-                        "attr": clean_attr,
-                        "actual": {
-                            "kind": actual_kind,
-                            "ids": ids_attested,
-                            "attr": clean_attr,
-                        },
-                    }
-                    if "requires" in cur_step:
-                        meta_patch["requires"] = list(cur_step.get("requires") or [])
-                    self._persist_meta(
-                        st,
-                        cur_step,
-                        cur_step.get("produces"),
-                        meta_patch,
-                        strict_flag=self.strict_nf,
-                    )
             if st.get("last_err_code") is None:
                 self.executed_actions.add(sig_for_dedupe)
                 if getattr(self, "stage_mgr", None) and self.stage_mgr.stack:

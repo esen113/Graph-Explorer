@@ -110,7 +110,9 @@ class StageAnalytics:
         if entry.get("status") == "completed":
             return entry["timeline_idx"]
 
-        exit_idx = self.action_counter
+        exit_idx = getattr(stage_info, "exit_action_idx", None)
+        if exit_idx is None:
+            exit_idx = self.action_counter
         exit_ts = time.time()
         entry["status"] = "completed"
         entry["exit_action_idx"] = exit_idx

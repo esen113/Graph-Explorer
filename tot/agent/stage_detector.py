@@ -423,9 +423,48 @@ class StageDetectorSteps:
         except Exception:
             return ""
 
-    def _fmt_produces(self, step: Dict[str, Any]) -> str:
+    def _fmt_set_id(self, identifier: Any, state: Optional[dict] = None) -> str:
+        """
+        Render a set identifier for display in prompts.
+        - When agent.set_id_remap is ON, map internal set IDs -> display IDs (S0,S1,...).
+        - If the mapping is not available yet (future step), return "<new set>" to avoid leaking internal IDs.
+        """
+        if identifier is None:
+            return "?"
+        s = str(identifier)
+        if not s:
+            return "?"
+        if s.startswith("ret:") or s.startswith("m.") or s.startswith("g."):
+            return s
+        agent = getattr(self, "agent", None)
+        if not agent or not getattr(agent, "set_id_remap", False) or state is None:
+            return s
+        is_set = False
+        try:
+            if s in (self._produces_meta or {}):
+                is_set = True
+            elif re.match(r"^S\\d+$", s):
+                is_set = True
+            elif isinstance(state, dict):
+                if s in (state.get("sets_meta") or {}):
+                    is_set = True
+                elif s in (state.get("set_internal_to_display") or {}):
+                    is_set = True
+        except Exception:
+            is_set = False
+        if not is_set:
+            return s
+        try:
+            disp = agent._to_display_set_id(state, s) if hasattr(agent, "_to_display_set_id") else None
+        except Exception:
+            disp = None
+        if isinstance(disp, str) and disp and disp not in {"<unassigned>", "?", "<helper>"}:
+            return disp
+        return "<new set>"
+
+    def _fmt_produces(self, step: Dict[str, Any], state: Optional[dict] = None) -> str:
         prod = step.get("produces")
-        prod_str = str(prod) if prod is not None else "?"
+        prod_str = self._fmt_set_id(prod, state) if prod is not None else "?"
         ptype = step.get("produces_type")
         if ptype:
             return f"{prod_str} [{ptype}]"
@@ -467,22 +506,19 @@ class StageDetectorSteps:
             return self._produces_meta.get(identifier)
         return None
 
-    def _fmt_sources_for_step(self, step: Dict[str, Any], bind_from: Any) -> str:
+    def _fmt_sources_for_step(self, step: Dict[str, Any], bind_from: Any, state: Optional[dict] = None) -> str:
         vals = self._flatten_ids(bind_from)
         if not vals:
             return "?"
         parts: List[str] = []
         for val in vals:
             meta = self._meta_for_identifier(val)
-            label = None
             typ = None
             if meta:
-                label = meta.get("uid") or None
                 typ = meta.get("type")
             if not typ:
                 typ = self._infer_type_from_requires(step, val)
-            if not label:
-                label = str(val)
+            label = self._fmt_set_id(val, state)
             if typ:
                 parts.append(f"{label} [{typ}]")
             else:
@@ -576,7 +612,7 @@ class StageDetectorSteps:
             return False
         return self._is_step_done(step, state)
 
-    def current(self) -> dict:
+    def current(self, state: Optional[dict] = None) -> dict:
         """
         返回“当前阶段”的显示信息（与旧版 current() 形态兼容：含 idx/cur/nxt/rel/rels）。
         注意：StageManager 在 start_stage(...) 时会把这个 dict 存入 StageInfo.milestone 供展示。
@@ -592,7 +628,7 @@ class StageDetectorSteps:
             if kd == "hop":
                 tc = stp.get("hop", {}).get("type_chain", [])
                 tc_s = f"{tc[0]} → {tc[1]}" if len(tc) >= 2 else "type_chain"
-                return f"[{uid}] hop: {tc_s} ⇒ {stp.get('produces','')}"
+                return f"[{uid}] hop: {tc_s} ⇒ {self._fmt_produces(stp, state)}"
             if kd == "retrieve":
                 aid = stp.get("retrieve", {}).get("anchor_id", "")
                 return f"[{uid}] retrieve: {aid}"
@@ -600,30 +636,33 @@ class StageDetectorSteps:
                 flt = stp.get("filter", {}) or {}
                 attr = flt.get("attr") or "?"
                 op = flt.get("op") or "=="
-                return f"[{uid}] filter attr={attr} op={op} ⇒ {stp.get('produces','')}"
+                return f"[{uid}] filter attr={attr} op={op} ⇒ {self._fmt_produces(stp, state)}"
             if kd == "sort":
                 sor = stp.get("sort", {}) or {}
                 attr = sor.get("attr") or "?"
                 direction = (sor.get("dir") or "ASC").upper()
-                return f"[{uid}] order_by attr={attr} dir={direction} ⇒ {stp.get('produces','')}"
+                return f"[{uid}] order_by attr={attr} dir={direction} ⇒ {self._fmt_produces(stp, state)}"
             if kd == "topk":
                 tk = stp.get("topk", {}) or {}
                 k_val = tk.get("k")
-                return f"[{uid}] topk k={k_val} ⇒ {stp.get('produces','')}"
+                return f"[{uid}] topk k={k_val} ⇒ {self._fmt_produces(stp, state)}"
             if kd == "union":
                 sets = stp.get("union", {}).get("sets", [])
-                return f"[{uid}] union({', '.join(map(str, sets))}) ⇒ {stp.get('produces','')}"
+                sets_disp = ", ".join(self._fmt_set_id(s, state) for s in (sets or []))
+                return f"[{uid}] union({sets_disp}) ⇒ {self._fmt_produces(stp, state)}"
             if kd == "intersect":
                 sets = stp.get("intersect", {}).get("sets", [])
-                return f"[{uid}] intersect({', '.join(map(str, sets))}) ⇒ {stp.get('produces','')}"
+                sets_disp = ", ".join(self._fmt_set_id(s, state) for s in (sets or []))
+                return f"[{uid}] intersect({sets_disp}) ⇒ {self._fmt_produces(stp, state)}"
             if kd == "diff":
                 sets = stp.get("diff", {}).get("sets", [])
-                return f"[{uid}] diff({', '.join(map(str, sets))}) ⇒ {stp.get('produces','')}"
+                sets_disp = ", ".join(self._fmt_set_id(s, state) for s in (sets or []))
+                return f"[{uid}] diff({sets_disp}) ⇒ {self._fmt_produces(stp, state)}"
             if kd == "node_feature":
                 nf = stp.get("node_feature", {}) or {}
                 nid = nf.get("id") or "?"
                 attr = nf.get("attr") or "?"
-                return f"[{uid}] node_feature id={nid} attr={attr} ⇒ {stp.get('produces','')}"
+                return f"[{uid}] node_feature id={nid} attr={attr} ⇒ {self._fmt_produces(stp, state)}"
             if kd == "node_feature_scan":
                 nfs = stp.get("node_feature_scan", {}) or {}
                 from_set = nfs.get("from_set") or "?"
@@ -631,9 +670,9 @@ class StageDetectorSteps:
                 topk = nfs.get("topk")
                 topk_str = f" topk={topk}" if topk is not None else ""
                 return (
-                    f"[{uid}] node_feature_scan from={from_set} attr={attr}{topk_str} ⇒ {stp.get('produces','')}"
+                    f"[{uid}] node_feature_scan from={self._fmt_set_id(from_set, state)} attr={attr}{topk_str} ⇒ {self._fmt_produces(stp, state)}"
                 )
-            return f"[{uid}] {kd} ⇒ {stp.get('produces','')}"
+            return f"[{uid}] {kd} ⇒ {self._fmt_produces(stp, state)}"
 
         if nxt is None:
             # 所有步骤完成
@@ -649,8 +688,14 @@ class StageDetectorSteps:
             if len(tc) >= 2:
                 rel = f"{tc[0]}→{tc[1]}"
         rels = list(nxt.get("requires", []) or [])
+        if state is not None and getattr(getattr(self, "agent", None), "set_id_remap", False):
+            try:
+                rels = [self._fmt_set_id(x, state) for x in rels]
+            except Exception:
+                pass
         return {"idx": i, "cur": cur_desc, "nxt": nxt_desc, "rel": rel, "rels": rels}
-    def _format_step_line(self, i: int, st: Dict[str, Any]) -> str:
+
+    def _format_step_line(self, i: int, st: Dict[str, Any], state: Optional[dict] = None) -> str:
         """Format one linear step into a short, human-readable English line."""
         k = st.get("kind")
         uid = st.get("uid", f"step{i}")
@@ -666,12 +711,12 @@ class StageDetectorSteps:
         elif k == "hop":
             hp = st.get("hop", {}) or {}
             frm = hp.get("bind_from")
-            src_disp = self._fmt_sources_for_step(st, frm)
+            src_disp = self._fmt_sources_for_step(st, frm, state)
             rel = hp.get("rel") or "?"
             reverse = hp.get("reverse", False)
             hop_label = "ReverseHop" if reverse else "ForwardHop"
             out = (
-                f"{i}. {hop_label}: {src_disp} --{rel}→ {self._fmt_produces(st)}"
+                f"{i}. {hop_label}: {src_disp} --{rel}→ {self._fmt_produces(st, state)}"
             )
         elif k == "filter":
             flt = st.get("filter", {}) or {}
@@ -682,7 +727,7 @@ class StageDetectorSteps:
             val_str = str(val) if val is not None else "?"
             out = (
                 f"{i}. Filter attr={attr} op={op} val={val_str} "
-                f"from {self._fmt_sources_for_step(st, frm)} → {self._fmt_produces(st)}"
+                f"from {self._fmt_sources_for_step(st, frm, state)} → {self._fmt_produces(st, state)}"
             )
         elif k == "sort":
             sor = st.get("sort", {}) or {}
@@ -691,27 +736,27 @@ class StageDetectorSteps:
             direction = (sor.get("dir") or "ASC").upper()
             out = (
                 f"{i}. OrderBy attr={attr} dir={direction} "
-                f"from {self._fmt_sources_for_step(st, frm)} → {self._fmt_produces(st)}"
+                f"from {self._fmt_sources_for_step(st, frm, state)} → {self._fmt_produces(st, state)}"
             )
         elif k == "topk":
             tk = st.get("topk", {}) or {}
             frm = tk.get("from_set") or (st.get("requires") or ["?"])[-1]
             k_val = tk.get("k")
-            out = f"{i}. TopK from={self._fmt_sources_for_step(st, frm)} k={k_val} → {self._fmt_produces(st)}"
+            out = f"{i}. TopK from={self._fmt_sources_for_step(st, frm, state)} k={k_val} → {self._fmt_produces(st, state)}"
         elif k == "union":
             sets = st.get("union", {}).get("sets") or st.get("requires") or []
             out = (
-                f"{i}. Union({self._fmt_sources_for_step(st, sets)}) → {self._fmt_produces(st)}"
+                f"{i}. Union({self._fmt_sources_for_step(st, sets, state)}) → {self._fmt_produces(st, state)}"
             )
         elif k == "intersect":
             sets = st.get("intersect", {}).get("sets") or st.get("requires") or []
             out = (
-                f"{i}. Intersect({self._fmt_sources_for_step(st, sets)}) → {self._fmt_produces(st)}"
+                f"{i}. Intersect({self._fmt_sources_for_step(st, sets, state)}) → {self._fmt_produces(st, state)}"
             )
         elif k == "diff":
             sets = st.get("diff", {}).get("sets") or st.get("requires") or []
             out = (
-                f"{i}. Diff({self._fmt_sources_for_step(st, sets)}) → {self._fmt_produces(st)}"
+                f"{i}. Diff({self._fmt_sources_for_step(st, sets, state)}) → {self._fmt_produces(st, state)}"
             )
         elif k == "node_feature":
             nf = st.get("node_feature", {}) or {}
@@ -720,7 +765,7 @@ class StageDetectorSteps:
             owner = nf.get("owner_type")
             owner_str = f" owner={owner}" if owner else ""
             out = (
-                f"{i}. NodeFeature id={nid} attr={attr}{owner_str}  →  {self._fmt_produces(st)}"
+                f"{i}. NodeFeature id={nid} attr={attr}{owner_str}  →  {self._fmt_produces(st, state)}"
             )
         elif k == "node_feature_scan":
             nfs = st.get("node_feature_scan", {}) or {}
@@ -729,21 +774,21 @@ class StageDetectorSteps:
             topk = nfs.get("topk")
             topk_str = f" topk={topk}" if topk is not None else ""
             out = (
-                f"{i}. NodeFeatureScan from={from_set} attr={attr}{topk_str}  →  {self._fmt_produces(st)}"
+                f"{i}. NodeFeatureScan from={self._fmt_set_id(from_set, state)} attr={attr}{topk_str}  →  {self._fmt_produces(st, state)}"
             )
         else:
-            out = f"{i}. {k or 'step'} → {self._fmt_produces(st)}"
+            out = f"{i}. {k or 'step'} → {self._fmt_produces(st, state)}"
         if uid:
             out += f"  | uid={uid}"
         return out
 
-    def hint(self) -> str:
+    def hint(self, state: Optional[dict] = None) -> str:
         """把完整 Plan + 当前下一步合在一起，先全局后局部，避免模型误以为已完成。"""
         if not self.enabled:
             return ""
         plan_lines = ["[Plan]"]
         for i, st in enumerate(self.steps):
-            plan_lines.append(self._format_step_line(i, st))
+            plan_lines.append(self._format_step_line(i, st, state))
 
         nxt = self.current_step()
         if nxt is None:
@@ -759,10 +804,11 @@ class StageDetectorSteps:
         next_idx = self.idx + 1
         kind = nxt.get("kind", "")
         requires = nxt.get("requires") or []
-        produces = self._fmt_produces(nxt)
+        produces = self._fmt_produces(nxt, state)
+        requires_disp = self._fmt_sources_for_step(nxt, requires, state) if requires else "∅"
         uid = nxt.get("uid")
         if kind == "retrieve":
-            now_line = f"You are on step {next_idx}: Next **{kind}** | requires: {requires} | uid={uid}"
+            now_line = f"You are on step {next_idx}: Next **{kind}** | requires: {requires_disp} | uid={uid}"
             kw_disp = self._display_kw(nxt)
             if kw_disp:
                 now_line += f" | keyword: {kw_disp}"
@@ -777,9 +823,9 @@ class StageDetectorSteps:
             direction = "reverse" if reverse else "forward"
             now_line = (
                 f"You are on step {next_idx}: Next **Hop**"
-                f" | path: {self._fmt_sources_for_step(nxt, frm)} --{rel}{(' (reverse)' if reverse else '')}→ {produces}"
+                f" | path: {self._fmt_sources_for_step(nxt, frm, state)} --{rel}{(' (reverse)' if reverse else '')}→ {produces}"
                 f" | rel: {rel} ({direction})"
-                f" | from: {self._fmt_sources_for_step(nxt, frm)}"
+                f" | from: {self._fmt_sources_for_step(nxt, frm, state)}"
                 f" | produces: {produces}"
                 f" | uid={uid}"
             )
@@ -790,7 +836,7 @@ class StageDetectorSteps:
             op = flt.get("op") or "=="
             now_line = (
                 f"You are on step {next_idx}: Next **Filter**"
-                f" | from: {self._fmt_sources_for_step(nxt, frm)} | attr: {attr} | op: {op} | produces: {produces} | uid={uid}"
+                f" | from: {self._fmt_sources_for_step(nxt, frm, state)} | attr: {attr} | op: {op} | produces: {produces} | uid={uid}"
             )
         elif kind == "sort":
             sor = nxt.get("sort", {}) or {}
@@ -799,7 +845,7 @@ class StageDetectorSteps:
             direction = (sor.get("dir") or "ASC").upper()
             now_line = (
                 f"You are on step {next_idx}: Next **OrderBy**"
-                f" | from: {self._fmt_sources_for_step(nxt, frm)} | attr: {attr} | dir: {direction} | produces: {produces} | uid={uid}"
+                f" | from: {self._fmt_sources_for_step(nxt, frm, state)} | attr: {attr} | dir: {direction} | produces: {produces} | uid={uid}"
             )
         elif kind == "topk":
             tk = nxt.get("topk", {}) or {}
@@ -807,30 +853,30 @@ class StageDetectorSteps:
             k_val = tk.get("k")
             now_line = (
                 f"You are on step {next_idx}: Next **TopK**"
-                f" | from: {self._fmt_sources_for_step(nxt, frm)} | k: {k_val} | produces: {produces} | uid={uid}"
+                f" | from: {self._fmt_sources_for_step(nxt, frm, state)} | k: {k_val} | produces: {produces} | uid={uid}"
             )
         elif kind == "union":
             sets = nxt.get("union", {}).get("sets") or requires
             now_line = (
                 f"You are on step {next_idx}: Next **Union**"
-                f" | sets: {self._fmt_sources_for_step(nxt, sets)} | produces: {produces} | uid={uid}"
+                f" | sets: {self._fmt_sources_for_step(nxt, sets, state)} | produces: {produces} | uid={uid}"
             )
         elif kind == "diff":
             sets = nxt.get("diff", {}).get("sets") or requires
             now_line = (
                 f"You are on step {next_idx}: Next **Diff**"
-                f" | sets: {self._fmt_sources_for_step(nxt, sets)} | produces: {produces} | uid={uid}"
+                f" | sets: {self._fmt_sources_for_step(nxt, sets, state)} | produces: {produces} | uid={uid}"
             )
         elif kind == "intersect":
             sets = nxt.get("intersect", {}).get("sets") or requires
             now_line = (
                 f"You are on step {next_idx}: Next **Intersect**"
-                f" | sets: {self._fmt_sources_for_step(nxt, sets)} | produces: {produces} | uid={uid}"
+                f" | sets: {self._fmt_sources_for_step(nxt, sets, state)} | produces: {produces} | uid={uid}"
             )
         else:
             now_line = (
                 f"You are on step {next_idx}: Next **{kind}**"
-                f" | requires: {requires} | produces: {produces} | uid={uid}"
+                f" | requires: {requires_disp} | produces: {produces} | uid={uid}"
             )
         reminders: List[str] = [
             'Action JSON reminder: output {"name":"...","args":{...}} as a single line.'
@@ -886,13 +932,25 @@ class StageDetectorSteps:
                 uid = step.get("uid")
                 if uid is not None:
                     meta["by_step"] = uid
-                meta["members"] = [aid]
+                # Preserve existing members if already written by GraphAgent, but ensure anchor_id is included.
+                existing_members = meta.get("members")
+                if existing_members is None:
+                    existing_members = (meta.get("actual") or {}).get("members")
+                if existing_members is None:
+                    existing_members = []
+                if isinstance(existing_members, tuple):
+                    existing_members = list(existing_members)
+                if not isinstance(existing_members, list):
+                    existing_members = [existing_members]
+                if aid not in {str(x) for x in existing_members}:
+                    existing_members = [aid] + [x for x in existing_members if str(x) != str(aid)]
+                meta["members"] = list(existing_members)
                 if "requires" in step:
                     meta["requires"] = list(step.get("requires") or [])
                 actual = meta.setdefault("actual", {})
                 actual["kind"] = "retrieve"
-                actual["members"] = [aid]
-                actual["ids"] = [aid]
+                actual["members"] = list(meta["members"] or [])
+                actual["ids"] = list(meta["members"] or [])
                 attest_meta(step, meta, sets_meta, agent)
             return ok
 
