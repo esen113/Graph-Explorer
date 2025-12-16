@@ -252,25 +252,131 @@ class GraphAgent:
     SET_PREVIEW_LIMIT = 8
     enforce_finish_only: bool = False
     def _sanitize_thought_output(self, resp: str) -> str:
-        """Keep exactly one line: 'Thought: <...>' and drop everything else."""
+        """Extract a single-line thought content (WITHOUT a leading ``Thought:``).
+
+        Some chat models (e.g. Qwen-style) may emit ``<think>``/``<analysis>`` blocks
+        even when instructed to output exactly one Thought line. This helper
+        removes those tags and tries to salvage a minimal, actionable sentence
+        from the rest of the output.
+        """
         if not isinstance(resp, str):
             resp = str(resp)
-        # 1) 优先抓第一行以 Thought: 开头的内容
-        m = re.search(r'(?im)^\s*thought\s*:\s*(.*)$', resp)
-        if m:
-            core = m.group(1).strip()
-        else:
-            # 2) 回退：取第一行非空行，去掉可能的标签前缀
-            lines = [ln.strip() for ln in resp.splitlines() if ln.strip()]
-            core = lines[0] if lines else ""
-            core = re.sub(r'^(Action|Reflection|Observation)\s*:\s*', '', core, flags=re.I)
-            core = re.sub(r'^[Tt]hought\s*:\s*', '', core)
-        # 3) 一旦出现其它标签/换行，立即截断
-        core = re.split(r'(?:\n|Action\s*:|Reflection\s*:|Observation\s*:)', core)[0].strip()
-        # 4) 可选长度上限，避免超长
+
+        raw = _strip_md_code_fences(resp.strip())
+        if not raw:
+            return "…"
+
+        lines = raw.splitlines()
+        thought_line_idx = None
+        thought_line_payload = ""
+
+        for idx, ln in enumerate(lines):
+            m = re.match(r'^\s*thought\s*:\s*(.*)\s*$', ln, flags=re.I)
+            if m:
+                thought_line_idx = idx
+                thought_line_payload = (m.group(1) or "").strip()
+                break
+
+        def _strip_reasoning_tags(text: str) -> str:
+            t = str(text or "")
+            t = re.sub(r'</?\s*think\s*>', '', t, flags=re.I)
+            t = re.sub(r'</?\s*analysis\s*>', '', t, flags=re.I)
+            return t
+
+        def _clean_inline(text: str) -> str:
+            t = _strip_reasoning_tags(text)
+            t = re.sub(r'^\s*thought\s*:\s*', '', t, flags=re.I)
+            t = re.split(r'(?i)(?:\bAction\s*:|\bReflection\s*:|\bObservation\s*:)', t)[0]
+            t = re.sub(r'\s+', ' ', t).strip()
+            return t
+
+        core = _clean_inline(thought_line_payload)
+
+        candidate_blob = ""
+        if not core:
+            # Prefer the inside of an explicit <think>/<analysis> block if present.
+            m_blk = re.search(
+                r'(?is)<\s*(think|analysis)\s*>(.*?)<\s*/\s*\1\s*>',
+                raw,
+            )
+            if m_blk:
+                candidate_blob = (m_blk.group(2) or "").strip()
+
+            # Otherwise, look at the lines after the Thought line (if any).
+            if not candidate_blob:
+                start = (thought_line_idx + 1) if thought_line_idx is not None else 0
+                tail_lines = []
+                for ln in lines[start:]:
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    if re.fullmatch(r'</?\s*(think|analysis)\s*>', s, flags=re.I):
+                        continue
+                    if re.match(r'^\s*(Action|Reflection|Observation)\s*:', s, flags=re.I):
+                        break
+                    tail_lines.append(s)
+                candidate_blob = "\n".join(tail_lines).strip()
+
+        if candidate_blob and not core:
+            core = _clean_inline(candidate_blob)
+
+        def _pick_best_sentence(text: str) -> str:
+            t = _strip_reasoning_tags(text)
+            t = re.sub(r'^\s*thought\s*:\s*', '', t, flags=re.I).strip()
+            t = re.sub(r'\s+', ' ', t).strip()
+            t = re.split(r'(?i)(?:\bAction\s*:|\bReflection\s*:|\bObservation\s*:)', t)[0].strip()
+            if not t:
+                return ""
+
+            # Rough sentence split across common punctuation.
+            sents = [s.strip() for s in re.split(r'(?<=[\.\!\?\u3002\uff01\uff1f])\s+', t) if s.strip()]
+            if not sents:
+                sents = [t]
+
+            kw = re.compile(
+                r'(?i)\b(retrievenode|forwardhop|reversehop|nodefeature|filter|orderby|topk|union|intersect|diff|expand|finish|retrieve|hop)\b'
+            )
+            mid = re.compile(r'\bm\.[0-9a-z_]+\b', flags=re.I)
+            filler = re.compile(r'(?i)^\s*(okay|sure|alright|well|so|let\'s|lets|i\'ll|i will|we will)\b')
+
+            best = sents[0]
+            best_score = -10_000
+            for i, s in enumerate(sents):
+                score = 0
+                if kw.search(s):
+                    score += 3
+                if mid.search(s):
+                    score += 2
+                if re.search(r'(?i)\b(first|next|should|need to|plan to)\b', s):
+                    score += 1
+                if 20 <= len(s) <= 220:
+                    score += 1
+                if filler.search(s):
+                    score -= 1
+                if score > best_score:
+                    best_score = score
+                    best = s
+            return best.strip()
+
+        core = _pick_best_sentence(core) if core else ""
+
+        # Final guardrails.
+        core = _clean_inline(core)
+        if not core:
+            core = "…"
         if len(core) > 2000:
             core = core[:2000].rstrip()
-        return "Thought: " + (core if core else "…")
+        return core
+
+    @staticmethod
+    def _format_thought_line(thought: str) -> str:
+        """Format a scratchpad-ready Thought line from sanitized thought content."""
+        t = str(thought or "").strip()
+        t = re.sub(r'^\s*thought\s*:\s*', '', t, flags=re.I)
+        t = re.sub(r'\s+', ' ', t).strip()
+        if not t:
+            t = "…"
+        return f"Thought: {t}"
 
     def __init__(self, llm, args, prompt_tmpl):
         self.max_steps = getattr(args, "max_steps", 200)
@@ -2757,14 +2863,14 @@ class GraphAgent:
                 prompt = self.current_prompt()
                 raw = self._call_llm(prompt, "reflection_thought") if response is None else str(response)
                 rtext = self._sanitize_thought_output(raw)
-                self._reflect_prev_thought = rtext
+                self._reflect_prev_thought = self._format_thought_line(rtext)
                 base = self._reflect_base_node or (self._current.parent or self._current)
                 self._cached_reflection_action_prompt = self._reflection_action_prompt(
                     base,
                     self._reflect_fail_action or {},
                     self._reflect_fail_obs or "",
                     self._reflect_attempt,
-                    rtext,
+                    self._reflect_prev_thought,
                 )
                 self._phase = "reflection_action"
                 outcome = self._mk_out(
@@ -6658,7 +6764,7 @@ class GraphAgent:
                 th_prompt = self._reflection_thought_prompt(node, fail_action, fail_obs, i + 1)
                 th_raw = self._call_llm(th_prompt, "reflection_thought")
                 # 统一一行 Thought（避免多行/夹杂标签）
-                th = self._sanitize_thought_output(th_raw)
+                th = self._format_thought_line(self._sanitize_thought_output(th_raw))
 
                 # === 下半步：Action JSON ===
                 act_prompt = self._reflection_action_prompt(node, fail_action, fail_obs, i + 1, th)
