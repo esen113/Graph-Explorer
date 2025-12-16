@@ -455,8 +455,9 @@ class GraphAgent:
             hide_replay_flag = env_hide_replay.lower() in {"1", "true", "yes", "on"}
         self.show_replay_hints = not hide_replay_flag
 
-        self.REASON_MAX = getattr(args, "reason_max", 70)
-        self.JSON_MAX = getattr(args, "json_max", 80)
+        # Reflection output budgets (token-level). Defaults are intentionally generous for SFT-trained agents.
+        self.REASON_MAX = getattr(args, "reason_max", 1000)
+        self.JSON_MAX = getattr(args, "json_max", 1000)
         self.REFL_CHAR_BUDGET = getattr(
             args, "refl_char_budget", self.REASON_MAX + self.JSON_MAX
         )  # 头/换行余量
@@ -2200,6 +2201,7 @@ class GraphAgent:
         # 压缩块映射：cid -> entry
         self._compressed_map: Dict[str, Dict[str, Any]] = {}
         self.finished = False
+        self.final_guess_used = False
         self.answer = ""
         self.score = 0.0
         self.best_path = ""
@@ -2994,46 +2996,56 @@ class GraphAgent:
                     lines.append(thought_line)
                 lines.append(f"Action: {self._last_action_json}")
                 lines.append(f"Observation: {ob}")
-            if hasattr(self, "_step_no"):
-                self._obs_by_step[self._step_no] = ob
-                self._obs_entries.append(
-                    {
-                        "step_idx": self._step_no,
-                        "text": ob,
-                        "compressed": False,
-                        "compressed_id": None,
-                        "raw": None,
-                    }
-                )
-            tail_extra = None
-            if phase_name == "action":
-                tail_extra = self._on_noise_chain_tail(plan_idx_for_noise, ob, aobj if isinstance(aobj, dict) else {})
-                if tail_extra:
-                    if tail_extra.get("reflection"):
-                        lines.append(tail_extra["reflection"])
-                    if tail_extra.get("expand_thought"):
-                        lines.append(tail_extra["expand_thought"])
-                    if tail_extra.get("expand_action"):
-                        try:
-                            expand_json = json.dumps(tail_extra["expand_action"], ensure_ascii=False, separators=(",", ":"))
-                        except Exception:
-                            expand_json = str(tail_extra["expand_action"])
-                        lines.append(f"Action: {expand_json}")
-                        expand_obs = tail_extra.get("expand_prompt")
-                        if expand_obs:
-                            lines.append(f"[Expand] Observation: {expand_obs}")
-                    # 3) replay 展示（GT 回放）
-                    if getattr(self, "show_replay_hints", True):
-                        for replay in tail_extra.get("replay", []):
-                            act_text = replay.get("action_text") or ""
-                            obs_text = replay.get("observation") or ""
-                            if act_text:
-                                lines.append(f"[Replay] Action: {act_text}")
-                            if obs_text:
-                                lines.append(f"[Replay] Observation: {obs_text}")
-                self._last_tail_extra = tail_extra
-                if not tail_extra:
+                if hasattr(self, "_step_no"):
+                    self._obs_by_step[self._step_no] = ob
+                    self._obs_entries.append(
+                        {
+                            "step_idx": self._step_no,
+                            "text": ob,
+                            "compressed": False,
+                            "compressed_id": None,
+                            "raw": None,
+                        }
+                    )
+
+                tail_extra = None
+                if phase_name == "action":
+                    tail_extra = self._on_noise_chain_tail(
+                        plan_idx_for_noise,
+                        ob,
+                        aobj if isinstance(aobj, dict) else {},
+                    )
+                    if tail_extra:
+                        if tail_extra.get("reflection"):
+                            lines.append(tail_extra["reflection"])
+                        if tail_extra.get("expand_thought"):
+                            lines.append(tail_extra["expand_thought"])
+                        if tail_extra.get("expand_action"):
+                            try:
+                                expand_json = json.dumps(
+                                    tail_extra["expand_action"],
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                )
+                            except Exception:
+                                expand_json = str(tail_extra["expand_action"])
+                            lines.append(f"Action: {expand_json}")
+                            expand_obs = tail_extra.get("expand_prompt")
+                            if expand_obs:
+                                lines.append(f"[Expand] Observation: {expand_obs}")
+                        # 3) replay 展示（GT 回放）
+                        if getattr(self, "show_replay_hints", True):
+                            for replay in tail_extra.get("replay", []):
+                                act_text = replay.get("action_text") or ""
+                                obs_text = replay.get("observation") or ""
+                                if act_text:
+                                    lines.append(f"[Replay] Action: {act_text}")
+                                if obs_text:
+                                    lines.append(f"[Replay] Observation: {obs_text}")
+                    self._last_tail_extra = tail_extra if tail_extra else None
+                else:
                     self._last_tail_extra = None
+
                 delta_inc = "\n".join(lines)
                 if hasattr(self, "_step_no"):
                     self._step_delta[self._step_no] = delta_inc
@@ -3070,9 +3082,7 @@ class GraphAgent:
                     lim_tok = getattr(self.stage_mgr, "_ctx_limit", MAX_BACKBONE_CHARS)
                     cpt = float(getattr(self.stage_mgr, "_avg_chars_per_tok", 3.5))
                     char_budget = int(max(lim_tok * cpt, lim_tok))
-                    last_stage.static_backbone = (
-                        last_stage.static_backbone + child.delta
-                    )[-char_budget:]
+                    last_stage.static_backbone = (last_stage.static_backbone + child.delta)[-char_budget:]
                     last_stage.static_backbone = self.stage_mgr._trim_to_token_limit(
                         last_stage.static_backbone,
                         lim_tok,
@@ -3130,7 +3140,10 @@ class GraphAgent:
                     if isinstance(aobj, dict):
                         marker = aobj.get("uid") or aobj.get("name")
                     if getattr(self, "analytics", None):
-                        self.analytics.finalize_active_stage(reason="finish_action", finished_uid=marker)
+                        self.analytics.finalize_active_stage(
+                            reason="finish_action",
+                            finished_uid=marker,
+                        )
                     try:
                         self.on_step(outcome)
                     except Exception:
@@ -3139,8 +3152,7 @@ class GraphAgent:
 
                 if err:
                     self._reflect_base_node = parent_node
-                    if phase_name == "action":
-                        self._reflect_anchor_node = child
+                    self._reflect_anchor_node = child
                     self._reflect_attempt += 1
                     self._reflect_fail_action = aobj
                     self._reflect_fail_obs = ob
@@ -3258,14 +3270,28 @@ class GraphAgent:
                     pass
                 return outcome
 
+            # NOTE: Hitting this branch means we fell through without handling the current phase.
+            # Returning done=True here can prematurely terminate an episode (even when not finished/stopped),
+            # so attempt a safe recovery by resetting to `thought`.
+            try:
+                self._log("phase", f"unhandled_phase={phase_name!r} (fallthrough); reset to thought")
+            except Exception:
+                pass
+            try:
+                self._phase = "thought"
+            except Exception:
+                pass
+            try:
+                prompt = self.current_prompt()
+            except Exception:
+                prompt = ""
             outcome = self._mk_out(
-                prompt="",
+                prompt=prompt,
                 phase_before=phase_name,
                 observation="",
-                err=None,
+                err="unhandled_phase",
                 progress=False,
-                done=True,
-                answer=getattr(self, "answer", ""),
+                done=False,
             )
             try:
                 self.on_step(outcome)
@@ -5116,7 +5142,7 @@ class GraphAgent:
         if (
             st
             and getattr(self, "set_registry_all_in_prompt", False)
-            and phase in {"action", "reflection", "reflection_action"}
+            and phase in {"action", "reflection", "reflection_action", "reflection_thought"}
         ):
             try:
                 reg_lines = self._render_set_registry(
@@ -6457,7 +6483,7 @@ class GraphAgent:
             + header
             + "\n"
         )
-        return self._prompt(big_scratch, "reflection_thought", append_sys_hint=False)
+        return self._prompt(big_scratch, "reflection_thought", st=node.state, append_sys_hint=False)
 
     def _reflection_action_prompt(
         self,
@@ -6519,7 +6545,7 @@ class GraphAgent:
             + header
             + "\n"
         )
-        return self._prompt(big_scratch, "reflection_action", append_sys_hint=False)
+        return self._prompt(big_scratch, "reflection_action", st=node.state, append_sys_hint=False)
 
     def _reflection_text_prompt(
         self, node: SearchNode, fail_action: dict, obs: str, attempt: int
@@ -6741,6 +6767,14 @@ class GraphAgent:
             )
             step += 1
             out = self.step_with_response(None)
+        try:
+            self._log(
+                "run",
+                f"end loop: step={step} out.done={getattr(out, 'done', None)} "
+                f"finished={self.finished} stopped={self.stopped} phase={getattr(self, '_phase', None)!r}",
+            )
+        except Exception:
+            pass
         # 记录本轮实际执行的步骤数，便于外部日志/统计
         self.total_steps = step
 
@@ -6786,8 +6820,8 @@ class GraphAgent:
 
         if mode == "gpt4":
             try:
-                if isinstance(gold, (list, tuple, set)):
-                    self.score = max(gpt4_score(self.question, g, self.answer) for g in gold) if gold else 0.0
+                if isinstance(gold, (list, tuple, set)) and not gold:
+                    self.score = 0.0
                 else:
                     self.score = gpt4_score(self.question, gold, self.answer)
             except Exception:

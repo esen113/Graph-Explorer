@@ -98,7 +98,7 @@ class ChatHFWrapper:
         tokenizer: Optional[AutoTokenizer] = None,        # ★ 允许外部注入
         dtype: str = "auto",
         device_map: str = "auto",
-        max_new_tokens: int = 256,
+        max_new_tokens: int = 1000,
         load_in_4bit: bool = False,
         trust_remote_code: bool = True,
         lora_dir: Optional[str] = None,
@@ -121,6 +121,12 @@ class ChatHFWrapper:
         self.do_sample = os.getenv("TOT_DO_SAMPLE", "0") == "1"
         self.temperature = float(os.getenv("TOT_TEMPERATURE", "0.7"))
         self.top_p = float(os.getenv("TOT_TOP_P", "0.95"))
+        # Default generation length (override with env var if needed).
+        # Priority: env TOT_MAX_NEW_TOKENS > ctor max_new_tokens.
+        try:
+            self.max_new_tokens = int(os.getenv("TOT_MAX_NEW_TOKENS", str(max_new_tokens)))
+        except Exception:
+            self.max_new_tokens = int(max_new_tokens)
 
         # 注意力实现（自动检测 FA2）
         self.attn_impl = _auto_pick_attn_impl()
@@ -246,7 +252,8 @@ class ChatHFWrapper:
         except Exception:
             pass
 
-        self.max_new_tokens = max_new_tokens
+        # (already set above; keep assignment for backward-compat if code path changes)
+        self.max_new_tokens = int(self.max_new_tokens)
 
         # 可选：把合并后的整模落盘（只有在成功 merge 时才执行）
         if save_merged_to and merged_ok:
@@ -525,6 +532,5 @@ class ChatHFWrapper:
         # 回收局部
         del ids, attn_mask, out
         return reply
-
 
 
