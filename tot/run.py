@@ -943,6 +943,7 @@ def main():
             and bool(sparql_text)
         )
         pipeline_output = None
+        pipeline_error: Optional[Exception] = None
         bundle: Optional[Dict[str, Any]] = None
         inject_strong_fn: Optional[Any] = None
 
@@ -957,11 +958,83 @@ def main():
                 )
             except Exception as e:
                 pipeline_output = None
+                pipeline_error = e
+                linear_fail_policy = os.getenv("TOT_LINEAR_CWQ_FAIL_POLICY", "noplan").strip().lower()
+                if args.planner == "linear-cwq":
+                    if linear_fail_policy in {"skip", "0", "false", "no"}:
+                        action = "skip"
+                    elif linear_fail_policy in {"strong", "fallback"}:
+                        action = "fallback to strong planner"
+                    else:
+                        action = "run without plan"
+                else:
+                    action = "fallback to strong planner"
                 logging.warning(
-                    "sql2linear pipeline failed for qid=%s; fallback to strong planner: %s",
+                    "sql2linear pipeline failed for qid=%s; %s: %s",
                     qid,
+                    action,
                     e,
-                    exc_info=True,
+                    exc_info=(args.planner != "linear-cwq"),
+                )
+
+        # linear-cwq 模式：优先 sql2linear_pipeline；失败时默认“无 plan 继续跑”（用 max_steps）。
+        # 可用环境变量 TOT_LINEAR_CWQ_FAIL_POLICY 控制：
+        #   - noplan (默认): 继续跑，但 plan_linear 为空
+        #   - skip: 写入 skipped 结果并跳过该题
+        #   - strong: 回退到 strong planner
+        if pipeline_output is None and args.planner == "linear-cwq":
+            reason = "missing_sparql" if not sparql_text else "sql2linear_failed"
+            linear_fail_policy = os.getenv("TOT_LINEAR_CWQ_FAIL_POLICY", "noplan").strip().lower()
+            if linear_fail_policy in {"skip", "0", "false", "no"}:
+                logger.warning("Skip qid=%s : planner=linear-cwq and %s", qid, reason)
+                stats["halted"] += 1
+                err_result = {
+                    "qid": qid,
+                    "question": question,
+                    "model_answer": None,
+                    "gt_answer": gt_answer,
+                    "finished": False,
+                    "skipped": True,
+                    "error": reason,
+                    "error_detail": (str(pipeline_error) if pipeline_error else ""),
+                    "gpt4_score": 0.0,
+                    "rouge_l": 0.0,
+                }
+                outputs.append(err_result)
+                stats["score_sum"] += 0.0
+                try:
+                    _upsert_jsonl_atomic(args.save_file, err_result)
+                except Exception as e2:
+                    logger.error("Upsert to %s failed for qid=%s: %s", args.save_file, qid, e2)
+                try:
+                    planner_logger.removeHandler(list_handler)
+                except Exception:
+                    pass
+                continue
+            if linear_fail_policy in {"strong", "fallback"}:
+                # 交给后续逻辑触发 strong planner
+                pass
+            else:
+                # 默认：无 plan 继续跑
+                try:
+                    bundle = bundle or {
+                        "linear": [],
+                        "resolved_entities": {},
+                        "planner": "linear-cwq",
+                        "error": reason,
+                        "error_detail": (str(pipeline_error) if pipeline_error else ""),
+                    }
+                    pipeline_output = SimpleNamespace(
+                        plan_text=f"(linear-cwq) {reason}; running without plan (max_steps={args.max_steps})",
+                        L2_native_plan_text="",
+                    )
+                except Exception:
+                    bundle = bundle or {"linear": [], "resolved_entities": {}}
+                    pipeline_output = object()
+                logger.warning(
+                    "planner=linear-cwq: %s for qid=%s; continue with empty plan_linear",
+                    reason,
+                    qid,
                 )
 
         if pipeline_output is None:
