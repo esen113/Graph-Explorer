@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""
+Deterministic Hit@1 evaluation using gold answer_ids and a cached MID->labels map.
+
+Hit@1 definition (recommended):
+  hit = 1 if pred_text matches ANY label of ANY gold MID for this qid (after normalization).
+  Optionally enforce strict mode: unfinished => hit=0.
+
+Inputs:
+  - CWQ dev/test file (for qid -> gold answer_ids)
+  - Predictions JSONL (tot.run outputs)
+  - MID label map JSON (from build_cwq_mid_label_map.py)
+
+Example:
+  python scripts/eval_hit1_from_mid_labels.py \
+    --cwq_file tot/data/CWQ/ComplexWebQuestions_dev.json \
+    --pred_jsonl outputs/sft_1000/cwq_freebase_linear_qwen3_lora1662.jsonl.bak \
+    --mid_labels outputs/cwq_dev_mid_labels.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import unicodedata
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+_SPLIT_SEPS = ["\n", ";", "|", "；", "、", "•", "·"]
+
+
+def _normalize_text(s: str) -> str:
+    s = str(s or "")
+    s = unicodedata.normalize("NFKC", s)
+    s = s.strip()
+    # Remove wrapping quotes
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        s = s[1:-1].strip()
+    # Collapse whitespace
+    s = re.sub(r"\s+", " ", s)
+    return s.casefold().strip()
+
+
+def _extract_candidates(pred_text: str) -> List[str]:
+    if pred_text is None:
+        return []
+    text = str(pred_text).strip()
+    if not text:
+        return []
+    # If it's a JSON array of strings, parse it.
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, list):
+                out = []
+                for x in obj:
+                    if isinstance(x, str) and x.strip():
+                        out.append(x.strip())
+                if out:
+                    return out
+        except Exception:
+            pass
+    # Split on safe separators (NOT comma).
+    tmp = text
+    for sep in _SPLIT_SEPS:
+        tmp = tmp.replace(sep, "\n")
+    parts = []
+    for line in tmp.split("\n"):
+        seg = line.strip()
+        if not seg:
+            continue
+        # Remove common bullet prefixes
+        seg = re.sub(r"^[\-\*\u2022]+\s*", "", seg).strip()
+        if seg:
+            parts.append(seg)
+    return parts[:256]  # cap
+
+
+def _contains_label(pred_norm: str, label_norm: str) -> bool:
+    if not pred_norm or not label_norm:
+        return False
+    # For short labels, require exact match in candidates; substring match is too noisy.
+    if len(label_norm) <= 2:
+        return False
+    # If label is ASCII-ish, enforce word-ish boundaries to avoid Angela <- Angel.
+    if re.fullmatch(r"[a-z0-9][a-z0-9 ._\\-]*", label_norm):
+        pat = re.compile(rf"(?<![a-z0-9]){re.escape(label_norm)}(?![a-z0-9])")
+        return bool(pat.search(pred_norm))
+    return label_norm in pred_norm
+
+
+def _load_qid_to_gold_mids(cwq_file: Path) -> Dict[str, List[str]]:
+    raw = json.loads(cwq_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"CWQ file must be a JSON array: {cwq_file}")
+    out: Dict[str, List[str]] = {}
+    for i, obj in enumerate(raw):
+        if not isinstance(obj, dict):
+            continue
+        qid = str(obj.get("ID") or obj.get("qid") or f"cwq_{i}")
+        answers = obj.get("answers") or []
+        mids: List[str] = []
+        if isinstance(answers, list):
+            for a in answers:
+                if not isinstance(a, dict):
+                    continue
+                mid = str(a.get("answer_id") or "").strip()
+                if mid.startswith("m."):
+                    mids.append(mid)
+        # Dedup, preserve order
+        seen = set()
+        uniq: List[str] = []
+        for m in mids:
+            if m in seen:
+                continue
+            seen.add(m)
+            uniq.append(m)
+        out[qid] = uniq
+    return out
+
+
+def _load_mid_labels(path: Path) -> Dict[str, List[str]]:
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"mid_labels must be a JSON object: {path}")
+    out: Dict[str, List[str]] = {}
+    for k, v in obj.items():
+        mid = str(k).strip()
+        if not mid.startswith("m."):
+            continue
+        if isinstance(v, list):
+            out[mid] = [str(x).strip() for x in v if str(x).strip()]
+    return out
+
+
+def _match_hit1(
+    pred_text: str,
+    gold_mids: Sequence[str],
+    mid_labels: Dict[str, List[str]],
+) -> Tuple[bool, Optional[str], Optional[str], str]:
+    pred_norm = _normalize_text(pred_text)
+    cands = _extract_candidates(pred_text)
+    cand_norms = [_normalize_text(x) for x in cands if _normalize_text(x)]
+
+    # Pre-build per-mid label normalization maps.
+    for mid in gold_mids:
+        labels = mid_labels.get(mid, [])
+        if not labels:
+            continue
+        norm2raw: Dict[str, str] = {}
+        for lab in labels:
+            n = _normalize_text(lab)
+            if n and n not in norm2raw:
+                norm2raw[n] = lab
+
+        # Exact match vs candidates
+        for cn in cand_norms:
+            if cn in norm2raw:
+                return True, mid, norm2raw[cn], "exact"
+
+        # Substring fallback vs full pred text
+        for ln, raw in norm2raw.items():
+            if _contains_label(pred_norm, ln):
+                return True, mid, raw, "substring"
+
+    return False, None, None, "none"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--cwq_file",
+        type=Path,
+        default=Path("tot/data/CWQ/ComplexWebQuestions_dev.json"),
+        help="CWQ dev/test JSON array file.",
+    )
+    ap.add_argument("--pred_jsonl", type=Path, required=True, help="Predictions JSONL from tot.run.")
+    ap.add_argument("--mid_labels", type=Path, required=True, help="MID->labels JSON from build script.")
+    ap.add_argument(
+        "--require_finished",
+        action="store_true",
+        default=True,
+        help="Strict: unfinished => hit=0 (default: true).",
+    )
+    ap.add_argument(
+        "--allow_unfinished",
+        action="store_true",
+        help="Override: allow unfinished samples to be evaluated (hit may be 1 even if finished=false).",
+    )
+    ap.add_argument("--out_jsonl", type=Path, default=None, help="Optional: write per-qid hit details.")
+    args = ap.parse_args()
+
+    require_finished = bool(args.require_finished) and (not bool(args.allow_unfinished))
+
+    qid2mids = _load_qid_to_gold_mids(args.cwq_file)
+    mid_labels = _load_mid_labels(args.mid_labels)
+
+    total = 0
+    finished_cnt = 0
+    hit = 0
+    hit_given_finish = 0
+
+    out_lines: List[Dict[str, Any]] = []
+
+    for ln, line in enumerate(args.pred_jsonl.open("r", encoding="utf-8"), 1):
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        qid = str(obj.get("qid") or "")
+        if not qid:
+            continue
+        pred = obj.get("model_answer") or ""
+        finished = bool(obj.get("finished", False))
+        gold_mids = qid2mids.get(qid, [])
+        total += 1
+        if finished:
+            finished_cnt += 1
+
+        if require_finished and (not finished):
+            ok = False
+            matched_mid = None
+            matched_label = None
+            mode = "unfinished"
+        else:
+            ok, matched_mid, matched_label, mode = _match_hit1(str(pred), gold_mids, mid_labels)
+
+        if ok:
+            hit += 1
+            if finished:
+                hit_given_finish += 1
+
+        if args.out_jsonl is not None:
+            out_lines.append(
+                {
+                    "qid": qid,
+                    "finished": finished,
+                    "hit1": int(ok),
+                    "match_mode": mode,
+                    "matched_mid": matched_mid,
+                    "matched_label": matched_label,
+                    "gold_mids": gold_mids,
+                }
+            )
+
+    acc = hit / total if total else 0.0
+    finish_rate = finished_cnt / total if total else 0.0
+    acc_finish = (hit_given_finish / finished_cnt) if finished_cnt else 0.0
+
+    print(f"N={total}")
+    print(f"finish_rate={finish_rate:.4%} ({finished_cnt}/{total})")
+    print(f"hit@1={acc:.4%} ({hit}/{total})")
+    print(f"hit@1|finish={acc_finish:.4%} ({hit_given_finish}/{finished_cnt})")
+
+    if args.out_jsonl is not None:
+        args.out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with args.out_jsonl.open("w", encoding="utf-8") as f:
+            for row in out_lines:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(f"Wrote per-qid details to: {args.out_jsonl}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
