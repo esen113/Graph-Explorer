@@ -1230,10 +1230,14 @@ def main():
                     except Exception as e:
                         logger.error("Write analysis text failed for qid=%s: %s", qid, e)
 
-        if not agent.is_finished():
+        finished = agent.is_finished()
+        if not finished:
             stats["halted"] += 1
 
-        stats["score_sum"] += agent.get_score()
+        # 约束：未 Finish 的样本一律记 0 分，避免 “空答案但判对” 污染统计
+        gpt4s_raw = agent.get_score()
+        gpt4s = gpt4s_raw if finished else 0.0
+        stats["score_sum"] += gpt4s
         ref_answer = gt_answer  # 可能是 str 或 list[str]
         model_answer = agent.answer
         steps_used = getattr(agent, "total_steps", None)
@@ -1254,14 +1258,12 @@ def main():
             logger.error(f"QID={qid}: Rouge-L failed: {e}")
             rouge = 0.0
 
-        gpt4s = agent.get_score()  # GraphAgent 内已兼容 gold 列表
-
         result = {
             "qid": qid,
             "question": question,
             "model_answer": agent.answer,
             "gt_answer": gt_answer,
-            "finished": agent.is_finished(),
+            "finished": finished,
             "steps_used": steps_used,
             "max_steps": steps_total,
             "steps_progress": steps_progress,
