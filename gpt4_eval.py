@@ -34,7 +34,6 @@ SYSTEM_PROMPT = (
     "• Score is BINARY:\n"
     "  - If candidate has ANY item that semantically matches ANY reference item, score = 1.0.\n"
     "  - Otherwise score = 0.0.\n"
-    "  - If both sets are empty, score = 1.0.\n"
     "• Ignore extra incorrect items in the candidate as long as there is at least one correct hit.\n"
     "• Output ONLY: {\"score\": <float in [0,1]>}"
 )
