@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-Deterministic Hit@1 evaluation using gold answer_ids and a cached MID->labels map.
+Deterministic evaluation using gold answer_ids and a cached MID->labels map.
 
 Hit@1 definition (recommended):
   hit = 1 if pred_text matches ANY label of ANY gold MID for this qid (after normalization).
   Optionally enforce strict mode: unfinished => hit=0.
+
+Subset (no-extra) definition:
+  hit = 1 iff ALL extracted answer items can be matched to SOME gold MID label
+        (and at least one item is matched). Missing gold answers is allowed.
 
 Inputs:
   - CWQ dev/test file (for qid -> gold answer_ids)
@@ -29,6 +33,22 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 _SPLIT_SEPS = ["\n", ";", "|", "；", "、", "•", "·"]
+_LIST_SEPS = [",", "，", "、", ";", "；", "|", "\n", "•", "·"]
+_SUFFIX_TOKENS = {
+    "jr",
+    "jr.",
+    "sr",
+    "sr.",
+    "ii",
+    "iii",
+    "iv",
+    "v",
+    "vi",
+    "vii",
+    "viii",
+    "ix",
+    "x",
+}
 
 
 def _normalize_text(s: str) -> str:
@@ -76,6 +96,53 @@ def _extract_candidates(pred_text: str) -> List[str]:
         if seg:
             parts.append(seg)
     return parts[:256]  # cap
+
+
+def _merge_suffix_tokens(parts: List[str]) -> List[str]:
+    merged: List[str] = []
+    for seg in parts:
+        if not seg:
+            continue
+        key = _normalize_text(seg)
+        if merged and key in _SUFFIX_TOKENS:
+            merged[-1] = f"{merged[-1]}, {seg}"
+        else:
+            merged.append(seg)
+    return merged
+
+
+def _extract_list_items(pred_text: str) -> List[str]:
+    if pred_text is None:
+        return []
+    text = str(pred_text).strip()
+    if not text:
+        return []
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, list):
+                out = []
+                for x in obj:
+                    if isinstance(x, str) and x.strip():
+                        out.append(x.strip())
+                if out:
+                    return out[:256]
+        except Exception:
+            pass
+
+    tmp = text
+    for sep in _LIST_SEPS:
+        if sep != ",":
+            tmp = tmp.replace(sep, ",")
+    parts: List[str] = []
+    for raw in tmp.split(","):
+        seg = raw.strip()
+        if not seg:
+            continue
+        seg = re.sub(r"^[\-\*\u2022]+\s*", "", seg).strip()
+        if seg:
+            parts.append(seg)
+    return _merge_suffix_tokens(parts)[:256]
 
 
 def _contains_label(pred_norm: str, label_norm: str) -> bool:
@@ -168,6 +235,73 @@ def _match_hit1(
     return False, None, None, "none"
 
 
+def _match_subset(
+    pred_text: str,
+    gold_mids: Sequence[str],
+    mid_labels: Dict[str, List[str]],
+) -> Tuple[bool, List[str], List[str], str]:
+    """
+    Returns:
+      ok: whether ALL extracted items map to some gold MID label (and at least one matched)
+      matched_mids: mids matched (deduped, preserve order)
+      extra_items: items that could not be mapped to gold mids
+      mode: summary label
+    """
+    items = _extract_list_items(pred_text)
+    if not items:
+        return False, [], [], "empty"
+    if not gold_mids:
+        return False, [], list(items), "no_gold"
+
+    # Pre-build per-mid label normalization maps (once per call).
+    norm2raw_by_mid: Dict[str, Dict[str, str]] = {}
+    for mid in gold_mids:
+        labels = mid_labels.get(mid, [])
+        norm2raw: Dict[str, str] = {}
+        for lab in labels:
+            n = _normalize_text(lab)
+            if n and n not in norm2raw:
+                norm2raw[n] = lab
+        norm2raw_by_mid[mid] = norm2raw
+
+    matched_mids: List[str] = []
+    extra_items: List[str] = []
+    seen_mid = set()
+
+    for item in items:
+        cand_norm = _normalize_text(item)
+        if not cand_norm:
+            continue
+
+        found_mid: Optional[str] = None
+        for mid in gold_mids:
+            norm2raw = norm2raw_by_mid.get(mid) or {}
+            if not norm2raw:
+                continue
+            if cand_norm in norm2raw:
+                found_mid = mid
+                break
+            for ln in norm2raw.keys():
+                if _contains_label(cand_norm, ln):
+                    found_mid = mid
+                    break
+            if found_mid is not None:
+                break
+
+        if found_mid is None:
+            extra_items.append(item)
+            continue
+        if found_mid not in seen_mid:
+            matched_mids.append(found_mid)
+            seen_mid.add(found_mid)
+
+    if extra_items:
+        return False, matched_mids, extra_items, "extra"
+    if not matched_mids:
+        return False, [], [], "empty_match"
+    return True, matched_mids, [], "subset"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -178,6 +312,13 @@ def main() -> int:
     )
     ap.add_argument("--pred_jsonl", type=Path, required=True, help="Predictions JSONL from tot.run.")
     ap.add_argument("--mid_labels", type=Path, required=True, help="MID->labels JSON from build script.")
+    ap.add_argument(
+        "--metric",
+        type=str,
+        default="hit1",
+        choices=["hit1", "subset"],
+        help="Scoring metric: hit1 (any overlap) or subset (no extra items; missing allowed).",
+    )
     ap.add_argument(
         "--require_finished",
         action="store_true",
@@ -222,9 +363,18 @@ def main() -> int:
             ok = False
             matched_mid = None
             matched_label = None
+            matched_mids = []
+            extra_items = []
             mode = "unfinished"
         else:
-            ok, matched_mid, matched_label, mode = _match_hit1(str(pred), gold_mids, mid_labels)
+            if args.metric == "subset":
+                ok, matched_mids, extra_items, mode = _match_subset(str(pred), gold_mids, mid_labels)
+                matched_mid = matched_mids[0] if matched_mids else None
+                matched_label = None
+            else:
+                ok, matched_mid, matched_label, mode = _match_hit1(str(pred), gold_mids, mid_labels)
+                matched_mids = [matched_mid] if matched_mid else []
+                extra_items = []
 
         if ok:
             hit += 1
@@ -236,10 +386,12 @@ def main() -> int:
                 {
                     "qid": qid,
                     "finished": finished,
-                    "hit1": int(ok),
+                    args.metric: int(ok),
                     "match_mode": mode,
                     "matched_mid": matched_mid,
                     "matched_label": matched_label,
+                    "matched_mids": matched_mids,
+                    "extra_items": extra_items,
                     "gold_mids": gold_mids,
                 }
             )
@@ -250,8 +402,12 @@ def main() -> int:
 
     print(f"N={total}")
     print(f"finish_rate={finish_rate:.4%} ({finished_cnt}/{total})")
-    print(f"hit@1={acc:.4%} ({hit}/{total})")
-    print(f"hit@1|finish={acc_finish:.4%} ({hit_given_finish}/{finished_cnt})")
+    if args.metric == "subset":
+        print(f"subset_hit={acc:.4%} ({hit}/{total})")
+        print(f"subset_hit|finish={acc_finish:.4%} ({hit_given_finish}/{finished_cnt})")
+    else:
+        print(f"hit@1={acc:.4%} ({hit}/{total})")
+        print(f"hit@1|finish={acc_finish:.4%} ({hit_given_finish}/{finished_cnt})")
 
     if args.out_jsonl is not None:
         args.out_jsonl.parent.mkdir(parents=True, exist_ok=True)
@@ -265,4 +421,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

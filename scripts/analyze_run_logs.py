@@ -462,6 +462,22 @@ def _print_planlen_bucket_table(
         print("\t".join(parts))
 
 _SPLIT_SEPS = ["\n", ";", "|", "；", "、", "•", "·"]
+_LIST_SEPS = [",", "，", "、", ";", "；", "|", "\n", "•", "·"]
+_SUFFIX_TOKENS = {
+    "jr",
+    "jr.",
+    "sr",
+    "sr.",
+    "ii",
+    "iii",
+    "iv",
+    "v",
+    "vi",
+    "vii",
+    "viii",
+    "ix",
+    "x",
+}
 
 
 def _normalize_text(s: str) -> str:
@@ -500,6 +516,49 @@ def _extract_candidates(pred_text: str) -> List[str]:
         if seg:
             parts.append(seg)
     return parts[:256]
+
+
+def _merge_suffix_tokens(parts: List[str]) -> List[str]:
+    merged: List[str] = []
+    for seg in parts:
+        if not seg:
+            continue
+        key = _normalize_text(seg)
+        if merged and key in _SUFFIX_TOKENS:
+            merged[-1] = f"{merged[-1]}, {seg}"
+        else:
+            merged.append(seg)
+    return merged
+
+
+def _extract_list_items(pred_text: str) -> List[str]:
+    if pred_text is None:
+        return []
+    text = str(pred_text).strip()
+    if not text:
+        return []
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, list):
+                out = [x.strip() for x in obj if isinstance(x, str) and x.strip()]
+                if out:
+                    return out[:256]
+        except Exception:
+            pass
+    tmp = text
+    for sep in _LIST_SEPS:
+        if sep != ",":
+            tmp = tmp.replace(sep, ",")
+    parts: List[str] = []
+    for raw in tmp.split(","):
+        seg = raw.strip()
+        if not seg:
+            continue
+        seg = re.sub(r"^[\-\*\u2022]+\s*", "", seg).strip()
+        if seg:
+            parts.append(seg)
+    return _merge_suffix_tokens(parts)[:256]
 
 
 def _contains_label(pred_norm: str, label_norm: str) -> bool:
@@ -569,10 +628,10 @@ def _build_score_fn(
             return float(row.gpt4_score_raw) if row.finished else 0.0
         return "gpt4_score>=0.5", score_fn
 
-    if metric != "hit1":
+    if metric not in {"hit1", "subset"}:
         raise ValueError(f"Unknown --metric: {metric}")
     if cwq_file is None or mid_labels_path is None:
-        raise ValueError("--cwq_file and --mid_labels are required for --metric hit1")
+        raise ValueError("--cwq_file and --mid_labels are required for --metric hit1/subset")
 
     qid2mids = _load_qid_to_gold_mids(cwq_file)
     mid_labels = _load_mid_labels(mid_labels_path)
@@ -590,28 +649,68 @@ def _build_score_fn(
         norm_cache[mid] = norm2raw
         return norm2raw
 
+    if metric == "hit1":
+        def score_fn(row: ResultRow) -> float:
+            if (not allow_unfinished) and (not row.finished):
+                return 0.0
+            pred_text = row.model_answer or ""
+            pred_norm = _normalize_text(pred_text)
+            cands = _extract_candidates(pred_text)
+            cand_norms = [_normalize_text(x) for x in cands if _normalize_text(x)]
+
+            gold_mids = qid2mids.get(row.qid, [])
+            for mid in gold_mids:
+                norm2raw = _norm2raw_for_mid(mid)
+                if not norm2raw:
+                    continue
+                for cn in cand_norms:
+                    if cn in norm2raw:
+                        return 1.0
+                for ln in norm2raw.keys():
+                    if _contains_label(pred_norm, ln):
+                        return 1.0
+            return 0.0
+
+        return "hit@1", score_fn
+
     def score_fn(row: ResultRow) -> float:
         if (not allow_unfinished) and (not row.finished):
             return 0.0
         pred_text = row.model_answer or ""
-        pred_norm = _normalize_text(pred_text)
-        cands = _extract_candidates(pred_text)
-        cand_norms = [_normalize_text(x) for x in cands if _normalize_text(x)]
+        items = _extract_list_items(pred_text)
+        if not items:
+            return 0.0
 
         gold_mids = qid2mids.get(row.qid, [])
-        for mid in gold_mids:
-            norm2raw = _norm2raw_for_mid(mid)
-            if not norm2raw:
-                continue
-            for cn in cand_norms:
-                if cn in norm2raw:
-                    return 1.0
-            for ln in norm2raw.keys():
-                if _contains_label(pred_norm, ln):
-                    return 1.0
-        return 0.0
+        if not gold_mids:
+            return 0.0
 
-    return "hit@1", score_fn
+        matched_any = False
+        for item in items:
+            cn = _normalize_text(item)
+            if not cn:
+                continue
+            ok_item = False
+            for mid in gold_mids:
+                norm2raw = _norm2raw_for_mid(mid)
+                if not norm2raw:
+                    continue
+                if cn in norm2raw:
+                    ok_item = True
+                    break
+                for ln in norm2raw.keys():
+                    if _contains_label(cn, ln):
+                        ok_item = True
+                        break
+                if ok_item:
+                    break
+            if not ok_item:
+                return 0.0  # extra item
+            matched_any = True
+
+        return 1.0 if matched_any else 0.0
+
+    return "subset(no_extra)", score_fn
 
 
 def main() -> int:
@@ -620,9 +719,9 @@ def main() -> int:
     ap.add_argument("--sft_dir", type=Path, default=Path("outputs/sft_1000"))
     ap.add_argument("--base_jsonl", type=Path, default=None)
     ap.add_argument("--sft_jsonl", type=Path, default=None)
-    ap.add_argument("--metric", type=str, default="gpt4", choices=["gpt4", "hit1"])
-    ap.add_argument("--cwq_file", type=Path, default=None, help="Required for --metric hit1.")
-    ap.add_argument("--mid_labels", type=Path, default=None, help="Required for --metric hit1.")
+    ap.add_argument("--metric", type=str, default="gpt4", choices=["gpt4", "hit1", "subset"])
+    ap.add_argument("--cwq_file", type=Path, default=None, help="Required for --metric hit1/subset.")
+    ap.add_argument("--mid_labels", type=Path, default=None, help="Required for --metric hit1/subset.")
     ap.add_argument(
         "--allow_unfinished",
         action="store_true",

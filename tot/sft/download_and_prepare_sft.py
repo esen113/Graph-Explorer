@@ -307,6 +307,7 @@ def main() -> None:
                 chat_path=final_chat,
                 system_text=args.system_text,
                 write_merged=False,
+                skip_thoughts=args.skip_thoughts,
             )
         logging.info("Mix mode done. raw=%s chat=%s", final_raw, final_chat)
         return
