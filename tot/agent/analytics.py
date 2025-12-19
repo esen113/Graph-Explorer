@@ -15,9 +15,15 @@ class StageAnalytics:
     # ---------- lifecycle ----------
     def reset(self) -> None:
         self.action_counter: int = 0
+        self.llm_counter: int = 0
         self.stage_timeline: List[Dict[str, Any]] = []
         self.stage_map: Dict[int, Dict[str, Any]] = {}
         self.action_events: List[Dict[str, Any]] = []
+        # Full (unclipped) action events for offline reconstruction; NOT included in export().
+        self.action_events_full: List[Dict[str, Any]] = []
+        # Full LLM call trace (prompt + raw/clean outputs + optional oracle metadata).
+        # This is intended for offline SFT/DPO synthesis; NOT included in export().
+        self.llm_events: List[Dict[str, Any]] = []
         self.stats: Dict[str, Any] = {
             "reflection_events": 0,
             "duplicate_thoughts": 0,
@@ -42,6 +48,53 @@ class StageAnalytics:
 
     def note_duplicate_thought(self) -> None:
         self.stats["duplicate_thoughts"] = self.stats.get("duplicate_thoughts", 0) + 1
+
+    # ---------- llm logging ----------
+    def record_llm_event(
+        self,
+        *,
+        phase: str,
+        prompt_text: str,
+        raw_output: Any,
+        clean_output: Any,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """
+        Record one LLM call.
+        Returns a 1-based index that can be used to attach parse results later.
+        """
+        self.llm_counter += 1
+        idx = self.llm_counter
+        event: Dict[str, Any] = {
+            "index": idx,
+            "phase": phase,
+            "prompt_text": prompt_text,
+            "raw_output": raw_output,
+            "clean_output": clean_output,
+        }
+        if meta:
+            event.update(meta)
+        self.llm_events.append(event)
+        return idx
+
+    def attach_llm_parse_result(
+        self,
+        llm_event_index: int,
+        *,
+        parsed_action: Optional[Dict[str, Any]] = None,
+        parse_error: Optional[str] = None,
+    ) -> None:
+        """Attach parsed action (or parse error) to a previously recorded LLM event."""
+        if not llm_event_index:
+            return
+        # events are stored 1-based in "index"
+        pos = llm_event_index - 1
+        if pos < 0 or pos >= len(self.llm_events):
+            return
+        if parsed_action is not None:
+            self.llm_events[pos]["parsed_action"] = deepcopy(parsed_action)
+        if parse_error is not None:
+            self.llm_events[pos]["parse_error"] = str(parse_error)
 
     # ---------- stage hooks ----------
     def on_stage_start(self, stage_info) -> int:
@@ -180,6 +233,11 @@ class StageAnalytics:
         if meta:
             event.update(meta)
 
+        # Full event for offline reconstruction (kept separate to avoid bloating analysis.json).
+        full_event = dict(event)
+        full_event["observation_full"] = observation
+        self.action_events_full.append(full_event)
+
         if before_entry:
             before_entry.setdefault("actions", []).append(idx)
             if event["reflection_triggered"] or str(phase).startswith("reflection"):
@@ -202,6 +260,35 @@ class StageAnalytics:
             "action_events": deepcopy(self.action_events),
             "stats": dict(self.stats),
         }
+
+    def export_trace(self) -> Dict[str, Any]:
+        """
+        Export a structured trace for offline SFT/DPO synthesis.
+        This intentionally includes large fields (full prompts / observations) and is NOT meant
+        to be embedded into the per-qid analysis.json.
+        """
+        agent = self.agent
+        trace: Dict[str, Any] = {
+            "summary": {
+                "qid": getattr(agent, "_qid", None),
+                "question": getattr(agent, "question", None),
+                "finished": bool(getattr(agent, "finished", False)),
+                "stopped": bool(getattr(agent, "stopped", False)),
+            },
+            "llm_events": deepcopy(self.llm_events),
+            "action_events_full": deepcopy(self.action_events_full),
+            "obs_entries": deepcopy(getattr(agent, "_obs_entries", []) or []),
+            "pinned_steps": deepcopy(getattr(agent, "_pinned_steps", {}) or {}),
+            "pinned_order": deepcopy(getattr(agent, "_pinned_order", []) or []),
+        }
+        # Optional debug aids (best-effort).
+        for key in ("_compressed_map", "_plan_step_to_exec_step"):
+            if hasattr(agent, key):
+                try:
+                    trace[key.lstrip("_")] = deepcopy(getattr(agent, key))
+                except Exception:
+                    pass
+        return trace
 
     # ---------- human-readable rendering ----------
     def _describe_plan_step(self, step: Dict[str, Any], index: int) -> str:

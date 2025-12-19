@@ -445,6 +445,9 @@ class GraphAgent:
         self.stage_budget = getattr(args, "stage_budget", 6)
         self.stage_mgr: StageManager | None = None
         self.analytics = StageAnalytics(self)
+        # For structured trace export: attach oracle metadata to the next LLM call.
+        self._pending_llm_meta: Optional[Dict[str, Any]] = None
+        self._last_llm_event_idx: int = 0
         # 固定头部缓存（system + examples + graph_def + question）。
         # 仅缓存到 PHASE_TAIL 占位符为止，真实合同由 _prompt() 注入。
         self._fixed_head_cache: Dict[str, str] = {}
@@ -2906,7 +2909,29 @@ class GraphAgent:
                 )
                 aline = response
                 if aline is None:
+                    # Prepare oracle metadata for trace logging (only when we actually call the LLM).
+                    self._last_llm_event_idx = 0
+                    st_for_oracle = self._current.state
+                    if phase_name != "action":
+                        base = getattr(self, "_reflect_base_node", None)
+                        if base is not None and hasattr(base, "state"):
+                            st_for_oracle = base.state
+                    if getattr(self, "analytics", None):
+                        try:
+                            self._pending_llm_meta = self._build_llm_trace_meta_for_action(
+                                phase=phase_name,
+                                state=st_for_oracle if isinstance(st_for_oracle, dict) else {},
+                                stage_before=stage_before,
+                            )
+                        except Exception:
+                            self._pending_llm_meta = None
+                    else:
+                        self._pending_llm_meta = None
                     aline = self._call_llm(prompt, phase_name)
+                else:
+                    # Ensure we don't carry meta across externally supplied responses.
+                    self._pending_llm_meta = None
+                    self._last_llm_event_idx = 0
 
                 parse_start = time.perf_counter()
                 parsing_failed = False
@@ -2918,6 +2943,19 @@ class GraphAgent:
                         aobj = self._parse_action(aline)
                     except Exception:
                         parsing_failed = True
+                # Attach parsed action (or parse error) to the most recent LLM event.
+                if getattr(self, "analytics", None) and getattr(self, "_last_llm_event_idx", 0):
+                    try:
+                        if parsing_failed:
+                            self.analytics.attach_llm_parse_result(
+                                self._last_llm_event_idx, parse_error="parse_error"
+                            )
+                        elif isinstance(aobj, dict):
+                            self.analytics.attach_llm_parse_result(
+                                self._last_llm_event_idx, parsed_action=aobj
+                            )
+                    except Exception:
+                        pass
                 parse_elapsed_ms = int((time.perf_counter() - parse_start) * 1000)
                 self._log_checkpoint(
                     "action_parse",
@@ -3110,7 +3148,7 @@ class GraphAgent:
                             "text": ob,
                             "compressed": False,
                             "compressed_id": None,
-                            "raw": None,
+                            "raw": ob,
                         }
                     )
 
@@ -5329,6 +5367,303 @@ class GraphAgent:
             fp.write(prompt)
         self._log("oversize", f"prompt saved to {path}")
 
+    def _oracle_step_and_index(self) -> Tuple[Optional[Dict[str, Any]], Optional[int]]:
+        det = getattr(self, "detector", None)
+        if not det or not getattr(det, "enabled", False) or not hasattr(det, "current_step"):
+            return None, None
+        try:
+            step = det.current_step()
+        except Exception:
+            return None, None
+        if not isinstance(step, dict):
+            return None, None
+        uid = step.get("uid")
+        idx = None
+        try:
+            for i, st in enumerate(getattr(det, "steps", []) or []):
+                if isinstance(st, dict) and st.get("uid") == uid:
+                    idx = i
+                    break
+        except Exception:
+            idx = None
+        return step, idx
+
+    def _display_set_id_for_llm(self, st: dict, internal_id: Any) -> Any:
+        """Map internal set IDs to LLM-facing display IDs when set-id remap is enabled."""
+        if internal_id is None:
+            return internal_id
+        if not getattr(self, "set_id_remap", False):
+            return internal_id
+        try:
+            disp = self._to_display_set_id(st, str(internal_id))
+        except Exception:
+            disp = None
+        if disp and disp not in {"<unassigned>", "<helper>", "?"}:
+            return disp
+        # Fall back to the original identifier if mapping isn't available.
+        return internal_id
+
+    def _resolve_set_id_for_meta_lookup(self, st: dict, set_id: Any) -> Optional[str]:
+        """Best-effort resolve a set identifier to the internal ID used in state['sets_meta']."""
+        if set_id is None:
+            return None
+        sid = str(set_id)
+        sets_meta = st.get("sets_meta") or {}
+        if sid in sets_meta:
+            return sid
+        if getattr(self, "set_id_remap", False):
+            try:
+                internal = self._to_internal_set_id(st, sid)
+            except Exception:
+                internal = None
+            if internal and internal in sets_meta:
+                return str(internal)
+        return sid
+
+    def _oracle_expected_action_from_step(self, step: Dict[str, Any], st: dict) -> Optional[Dict[str, Any]]:
+        kind = str(step.get("kind") or "").strip().lower()
+        if not kind:
+            return None
+
+        sets_meta = st.get("sets_meta") or {}
+
+        if kind == "retrieve":
+            rid = (step.get("retrieve") or {}).get("anchor_id")
+            if not rid:
+                return None
+            return {"name": "RetrieveNode", "args": {"keyword": str(rid)}}
+
+        if kind == "hop":
+            hop = step.get("hop") or {}
+            bind_from = hop.get("bind_from") or (step.get("requires") or [None])[-1]
+            if not bind_from:
+                return None
+            bind_from_internal = self._resolve_set_id_for_meta_lookup(st, bind_from)
+            if not bind_from_internal:
+                return None
+            members = self._members_of_set(sets_meta, str(bind_from_internal))
+            allow_multi = bool(st.get("allow_multi_src", False))
+            src_raw = self._first_ids(members, limit=(8 if allow_multi else 1))
+            src = [self._normalize_mid(x) for x in src_raw if x]
+            if not src:
+                return None
+            rel = str(hop.get("rel") or "").strip()
+            k = int(hop.get("k") or 1)
+            reverse = bool(hop.get("reverse", False))
+            name = "ReverseHop" if reverse else "ForwardHop"
+            return {"name": name, "args": {"src": src, "rel": rel, "k": k}}
+
+        if kind == "filter":
+            flt = step.get("filter") or {}
+            from_set = flt.get("from_set") or (step.get("requires") or [None])[-1]
+            if not from_set:
+                return None
+            return {
+                "name": "Filter",
+                "args": {
+                    "from_set": self._display_set_id_for_llm(st, from_set),
+                    "attr": flt.get("attr"),
+                    "op": flt.get("op") or "==",
+                    "value": flt.get("value"),
+                },
+            }
+
+        if kind in {"sort", "orderby"}:
+            sor = step.get("sort") or step.get("orderby") or {}
+            from_set = sor.get("from_set") or (step.get("requires") or [None])[-1]
+            if not from_set:
+                return None
+            direction = (sor.get("dir") or "ASC").upper()
+            return {
+                "name": "OrderBy",
+                "args": {
+                    "from_set": self._display_set_id_for_llm(st, from_set),
+                    "attr": sor.get("attr"),
+                    "dir": direction,
+                },
+            }
+
+        if kind == "topk":
+            tk = step.get("topk") or {}
+            from_set = tk.get("from_set") or (step.get("requires") or [None])[-1]
+            if not from_set:
+                return None
+            k_val = tk.get("k", 1)
+            try:
+                k_val = int(k_val)
+            except Exception:
+                k_val = 1
+            return {
+                "name": "TopK",
+                "args": {"from_set": self._display_set_id_for_llm(st, from_set), "k": k_val},
+            }
+
+        if kind in {"union", "intersect", "diff"}:
+            spec = step.get(kind) or {}
+            sets = spec.get("sets") or step.get("requires") or []
+            if not isinstance(sets, (list, tuple)):
+                sets = [sets]
+            disp_sets = [self._display_set_id_for_llm(st, s) for s in sets if s]
+            name_map = {"union": "Union", "intersect": "Intersect", "diff": "Diff"}
+            return {"name": name_map[kind], "args": {"sets": disp_sets}}
+
+        if kind in {"node_feature", "node_feature_scan"}:
+            # Planner doesn't always specify attr; default to name (most CWQ answers are entity names).
+            reqs = step.get("requires") or []
+            from_set = (reqs or [None])[-1]
+            if not from_set:
+                return None
+            from_set_internal = self._resolve_set_id_for_meta_lookup(st, from_set)
+            if not from_set_internal:
+                return None
+            members = self._members_of_set(sets_meta, str(from_set_internal))
+            ids_raw = self._first_ids(members, limit=8)
+            ids = [self._normalize_mid(x) for x in ids_raw if x]
+            if not ids:
+                return None
+            return {"name": "NodeFeature", "args": {"ids": ids, "attr": "name"}}
+
+        return None
+
+    def _oracle_expand_suggestion_for_step(self, step: Dict[str, Any], st: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+        """
+        Suggest which exec-step observations should be expanded (decompressed) to follow the oracle step,
+        based on which required sets were produced by earlier plan steps and are currently compressed.
+        """
+        # Gather referenced set IDs (internal IDs as they appear in the oracle step dict).
+        referenced: List[Any] = []
+        try:
+            referenced.extend(list(step.get("requires") or []))
+        except Exception:
+            pass
+        kind = str(step.get("kind") or "").strip().lower()
+        if kind == "hop":
+            hop = step.get("hop") or {}
+            bf = hop.get("bind_from")
+            if bf:
+                referenced.append(bf)
+        elif kind == "filter":
+            flt = step.get("filter") or {}
+            fs = flt.get("from_set")
+            if fs:
+                referenced.append(fs)
+        elif kind in {"sort", "orderby"}:
+            sor = step.get("sort") or step.get("orderby") or {}
+            fs = sor.get("from_set")
+            if fs:
+                referenced.append(fs)
+        elif kind == "topk":
+            tk = step.get("topk") or {}
+            fs = tk.get("from_set")
+            if fs:
+                referenced.append(fs)
+        elif kind in {"union", "intersect", "diff"}:
+            spec = step.get(kind) or {}
+            ss = spec.get("sets")
+            if ss:
+                referenced.extend(ss if isinstance(ss, (list, tuple)) else [ss])
+
+        referenced_norm: List[str] = []
+        for x in referenced:
+            if x is None:
+                continue
+            sid = str(x)
+            if st is not None and getattr(self, "set_id_remap", False):
+                try:
+                    internal = self._to_internal_set_id(st, sid)
+                except Exception:
+                    internal = None
+                if internal:
+                    sid = str(internal)
+            referenced_norm.append(sid)
+        referenced_norm = sorted(set(referenced_norm))
+        if not referenced_norm:
+            return None
+
+        produces_to_plan_idx: Dict[str, int] = {}
+        try:
+            for i, st in enumerate(getattr(self, "plan_linear", []) or []):
+                if isinstance(st, dict) and st.get("produces") is not None:
+                    produces_to_plan_idx[str(st.get("produces"))] = i
+        except Exception:
+            produces_to_plan_idx = {}
+
+        step_ids: List[int] = []
+        compressed_ids: List[str] = []
+        for set_id in referenced_norm:
+            plan_idx = produces_to_plan_idx.get(set_id)
+            if plan_idx is None:
+                continue
+            exec_step = getattr(self, "_plan_step_to_exec_step", {}).get(plan_idx)
+            if exec_step is None:
+                continue
+            entry = None
+            for e in getattr(self, "_obs_entries", []) or []:
+                try:
+                    if int(e.get("step_idx", -1)) == int(exec_step):
+                        entry = e
+                        break
+                except Exception:
+                    continue
+            if not entry:
+                continue
+            if not (entry.get("compressed") or entry.get("compressed_id")):
+                continue
+            step_ids.append(int(exec_step))
+            cid = entry.get("compressed_id")
+            if cid:
+                compressed_ids.append(str(cid))
+
+        if not step_ids:
+            return None
+        out: Dict[str, Any] = {"step_ids": sorted(set(step_ids))}
+        if compressed_ids:
+            out["compressed_ids"] = sorted(set(compressed_ids))
+        return out
+
+    def _build_llm_trace_meta_for_action(self, *, phase: str, state: dict, stage_before: Any) -> Dict[str, Any]:
+        meta: Dict[str, Any] = {}
+        if stage_before is not None and hasattr(stage_before, "timeline_idx"):
+            try:
+                meta["stage_timeline_idx"] = int(getattr(stage_before, "timeline_idx"))
+            except Exception:
+                pass
+
+        step, idx = self._oracle_step_and_index()
+        if not step:
+            return meta
+
+        # Keep a compact view of the oracle step (avoid dumping large transient fields).
+        oracle_step_view: Dict[str, Any] = {
+            "uid": step.get("uid"),
+            "kind": step.get("kind"),
+            "produces": step.get("produces"),
+            "requires": list(step.get("requires") or []),
+        }
+        for k in ("retrieve", "hop", "filter", "sort", "topk", "union", "intersect", "diff"):
+            if k in step:
+                oracle_step_view[k] = step.get(k)
+        meta["oracle_step"] = oracle_step_view
+        meta["oracle_step_uid"] = step.get("uid")
+        if idx is not None:
+            meta["oracle_step_index"] = idx
+
+        expected = self._oracle_expected_action_from_step(step, state)
+        if expected:
+            meta["oracle_expected_action"] = expected
+            try:
+                meta["oracle_expected_action_text"] = json.dumps(
+                    expected, ensure_ascii=False, separators=(",", ":")
+                )
+            except Exception:
+                pass
+
+        expand_suggestion = self._oracle_expand_suggestion_for_step(step, state)
+        if expand_suggestion:
+            meta["expand_suggestion"] = expand_suggestion
+
+        return meta
+
     def _call_llm(self, prompt: str, phase: str) -> str:
         toks = self.llm.enc.encode(prompt)
         tok_cnt = len(toks)
@@ -5346,14 +5681,15 @@ class GraphAgent:
         )
 
         # ---------- (B) \u771f\u6b63\u8c03\u7528 LLM ----------
-        resp = self.llm.invoke(
+        raw_resp = self.llm.invoke(
             prompt,
             temperature=self.temperature,
             expect_json=(phase in {"action", "reflection_action"}),
-        ).strip()
+        )
+        resp: Any = raw_resp.strip() if isinstance(raw_resp, str) else raw_resp
 
         # ★ 在 thought 阶段启用“只留一行 Thought”的硬清洗
-        if phase in {"thought", "reflection_thought"}:
+        if phase in {"thought", "reflection_thought"} and isinstance(resp, str):
             resp = self._sanitize_thought_output(resp)
 
         if phase in {"action", "reflection_action"}:
@@ -5363,6 +5699,22 @@ class GraphAgent:
                 self.full_log.append(
                     f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{json.dumps(resp, ensure_ascii=False)}"
                 )
+                if getattr(self, "analytics", None):
+                    try:
+                        meta = getattr(self, "_pending_llm_meta", None)
+                        self._pending_llm_meta = None
+                        self._last_llm_event_idx = self.analytics.record_llm_event(
+                            phase=phase,
+                            prompt_text=prompt,
+                            raw_output=raw_resp,
+                            clean_output=resp,
+                            meta=meta if isinstance(meta, dict) else None,
+                        )
+                    except Exception:
+                        self._last_llm_event_idx = 0
+                else:
+                    self._pending_llm_meta = None
+                    self._last_llm_event_idx = 0
                 return resp
             # 只取**第一段**平衡 JSON，避免模型吐两段时干扰
             blk = _extract_json_block(resp)
@@ -5376,6 +5728,22 @@ class GraphAgent:
         self.full_log.append(
             f"=== PROMPT ({phase}) ===\n{prompt}\n=== RESPONSE ===\n{resp}"
         )
+        if getattr(self, "analytics", None):
+            try:
+                meta = getattr(self, "_pending_llm_meta", None)
+                self._pending_llm_meta = None
+                self._last_llm_event_idx = self.analytics.record_llm_event(
+                    phase=phase,
+                    prompt_text=prompt,
+                    raw_output=raw_resp,
+                    clean_output=resp,
+                    meta=meta if isinstance(meta, dict) else None,
+                )
+            except Exception:
+                self._last_llm_event_idx = 0
+        else:
+            self._pending_llm_meta = None
+            self._last_llm_event_idx = 0
         return resp
 
     def _parse_action(self, line: str | dict) -> dict:
@@ -6834,7 +7202,7 @@ class GraphAgent:
                         "text": ob2,
                         "compressed": False,
                         "compressed_id": None,
-                        "raw": None,
+                        "raw": ob2,
                     }
                 )
                 self._step_delta[self._step_no] = delta_inc

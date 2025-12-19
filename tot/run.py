@@ -1229,6 +1229,15 @@ def main():
                             fp.write(readable_report)
                     except Exception as e:
                         logger.error("Write analysis text failed for qid=%s: %s", qid, e)
+                    # Structured trace for offline SFT/DPO synthesis (full prompts + full observations).
+                    if hasattr(analytics_obj, "export_trace"):
+                        trace_path = os.path.join(log_dir, f"{qid}_trace.json")
+                        try:
+                            trace = analytics_obj.export_trace()
+                            with open(trace_path, "w", encoding="utf-8") as fp:
+                                json.dump(trace, fp, ensure_ascii=False)
+                        except Exception as e:
+                            logger.error("Write trace failed for qid=%s: %s", qid, e)
 
         finished = agent.is_finished()
         if not finished:
