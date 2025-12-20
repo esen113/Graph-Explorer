@@ -22,7 +22,7 @@ import logging
 import shutil
 import random
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Optional, Set, Tuple
 
 from huggingface_hub import snapshot_download
 
@@ -167,6 +167,67 @@ def _collect_by_qid(files: Iterable[Path]) -> tuple[list[str], dict[str, list[st
     return order, buckets
 
 
+def _extract_qid(obj: dict) -> Optional[str]:
+    qid = obj.get("qid") or obj.get("id") or obj.get("question_id")
+    if not qid:
+        return None
+    s = str(qid).strip()
+    return s or None
+
+
+def _collect_unique_qids(files: Iterable[Path]) -> list[str]:
+    """
+    Collect unique QIDs in first-occurrence order.
+
+    This is intentionally streaming and memory-light compared to `_collect_by_qid`,
+    which stores all lines (can OOM on very large JSONL).
+    """
+    order: list[str] = []
+    seen: Set[str] = set()
+    for fp in files:
+        with fp.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                qid = _extract_qid(obj)
+                if not qid or qid in seen:
+                    continue
+                seen.add(qid)
+                order.append(qid)
+    return order
+
+
+def _write_filtered_lines(files: Iterable[Path], *, keep_qids: Set[str], out_fp) -> int:
+    """
+    Stream lines from `files` and write those whose qid is in `keep_qids`.
+    Returns number of lines written.
+    """
+    written = 0
+    for fp in files:
+        with fp.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                qid = _extract_qid(obj)
+                if not qid or qid not in keep_qids:
+                    continue
+                out_fp.write(line if line.endswith("\n") else (line + "\n"))
+                written += 1
+    return written
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download HF Plan-SFT batches, merge them, and convert to chat format."
@@ -282,15 +343,12 @@ def main() -> None:
                     raise FileNotFoundError(
                         f"No JSONL files found under {dl_dir}. Check pattern={pattern}"
                     )
-                order, buckets = _collect_by_qid(files)
+                # Collect qids only (streaming) to avoid OOM on large JSONL.
+                order = _collect_unique_qids(files)
                 total_qids = len(order)
                 keep_n = max(1, math.ceil(total_qids * ratio))
                 keep_set = set(order if keep_n >= total_qids else rng.sample(order, keep_n))
-                written = 0
-                for qid in order:
-                    if qid in keep_set:
-                        fout.writelines(buckets.get(qid, []))
-                        written += len(buckets.get(qid, []))
+                written = _write_filtered_lines(files, keep_qids=keep_set, out_fp=fout)
                 logging.info(
                     "Mix[%d] kept %d/%d qids (%.1f%%), wrote %d lines",
                     idx,

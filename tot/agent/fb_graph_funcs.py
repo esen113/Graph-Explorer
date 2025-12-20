@@ -149,7 +149,7 @@ def _cmp_key_for_value(v: Optional[str]) -> Tuple[int, Any]:
 
 
 def _op_compare(lhs, op: str, rhs: str) -> bool:
-    """支持 == != < <= > >= contains regex 的通用比较。"""
+    """支持 == != < <= > >= contains icontains regex 的通用比较。"""
     op = op.lower().strip()
     # 多值：任一值满足即真
     if isinstance(lhs, (list, tuple, set)):
@@ -158,10 +158,15 @@ def _op_compare(lhs, op: str, rhs: str) -> bool:
                 return True
         return False
 
-    if op in ("contains", "regex"):
+    if op in ("contains", "icontains", "regex"):
         s = "" if lhs is None else str(lhs)
         if op == "contains":
             return str(rhs) in s
+        if op == "icontains":
+            try:
+                return str(rhs).lower() in s.lower()
+            except Exception:
+                return False
         try:
             return re.search(rhs, s) is not None
         except re.error:
@@ -275,6 +280,13 @@ class FBGraphFuncs:
         self._role_penetration = bool(int(os.getenv("FB_ROLE_PENETRATION", "0")))
         self._role_penetration_max = int(os.getenv("FB_ROLE_PENETRATION_MAX", "100"))
         self._list_pred_limit = int(os.getenv("FB_LIST_PRED_LIMIT", "2000"))
+        # Filter 空结果的“救命 fallback”（== -> icontains），默认开启；SFT rollout 会显式关闭。
+        self.enable_filter_icontains_fallback = (os.getenv("TOT_FILTER_ICONTAINS_FALLBACK", "1") or "").lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
 
         odbc_dsn = odbc_dsn or os.getenv("FREEBASE_ODBC_DSN")
         odbc_host = odbc_host or os.getenv("FREEBASE_SQL_HOST", "localhost")
@@ -436,9 +448,13 @@ class FBGraphFuncs:
             cand = cand[3:]
         if cand.startswith(("m.", "g.")):
             return cand
-        mid = self._lookup_mid_by_label(cand)
-        if mid:
-            return mid
+        # Only canonicalise labels -> mids for id-like predicates.
+        # For literal predicates like name/alias/date/number, this mapping can
+        # incorrectly turn a string match into a mid and break filtering.
+        if str(predicate).strip() in {"id", "mid", "node_id"}:
+            mid = self._lookup_mid_by_label(cand)
+            if mid:
+                return mid
         return cand
 
     def ensure_node_type(self, node_id: str) -> str:
@@ -846,8 +862,7 @@ class FBGraphFuncs:
         if attr == "overlap" and isinstance(value, (tuple, list)) and len(value) == 4:
             a, b, l, r = value
             return self.filter_interval_overlap(items, a, b, l, r)
-        canonical = self._canonical_filter_value(attr, value)
-        return self.filter_value(items, attr, op, canonical)
+        return self.filter_value(items, attr, op, value)
 
     def filter_value(
         self,
@@ -857,14 +872,50 @@ class FBGraphFuncs:
         value: str,
     ) -> Union[Set[str], List[Dict[str, Any]]]:
         pred = str(predicate)
-        value = self._canonical_filter_value(pred, value)
+        op_norm = str(op or "").strip()
+        raw_value = value
+        value = self._canonical_filter_value(pred, raw_value)
+
+        def _should_fallback_contains() -> bool:
+            if not getattr(self, "enable_filter_icontains_fallback", True):
+                return False
+            if op_norm != "==":
+                return False
+            if pred in {"id", "mid", "node_id"}:
+                return False
+            s = "" if raw_value is None else str(raw_value).strip()
+            if not s:
+                return False
+            if s.startswith(("m.", "g.", "ns:m.", "ns:g.")):
+                return False
+            if _as_number(s) is not None:
+                return False
+            if _as_datetime(s) is not None:
+                return False
+            # Avoid extremely broad matches on tiny tokens.
+            alnum = re.sub(r"[^0-9A-Za-z]+", "", s)
+            return len(alnum) >= 3
+
+        def _keep(lhs) -> bool:
+            return _op_compare(lhs, op_norm, value)
+
+        def _keep_fallback(lhs) -> bool:
+            return _op_compare(lhs, "icontains", "" if raw_value is None else str(raw_value))
+
         if isinstance(items, list) and items and isinstance(items[0], dict):
             kept: List[Dict[str, Any]] = []
             for rec in items:
                 lhs = _get_from_record_or_node(self, rec, pred)
-                if _op_compare(lhs, op, value):
+                if _keep(lhs):
                     kept.append(rec)
-            return kept
+            if kept or not _should_fallback_contains():
+                return kept
+            kept2: List[Dict[str, Any]] = []
+            for rec in items:
+                lhs = _get_from_record_or_node(self, rec, pred)
+                if _keep_fallback(lhs):
+                    kept2.append(rec)
+            return kept2
 
         out: Set[str] = set()
         id_like_keys = {"id", "mid", "node_id"}
@@ -874,9 +925,20 @@ class FBGraphFuncs:
             else:
                 data = self._get_node_data(nid) or {}
                 lhs = (data.get("features") or {}).get(pred)
-            if _op_compare(lhs, op, value):
+            if _keep(lhs):
                 out.add(nid)
-        return out
+        if out or not _should_fallback_contains():
+            return out
+        out2: Set[str] = set()
+        for nid in set(map(str, items)):
+            if pred in id_like_keys:
+                lhs = nid.replace("ns:", "") if nid.startswith("ns:") else nid
+            else:
+                data = self._get_node_data(nid) or {}
+                lhs = (data.get("features") or {}).get(pred)
+            if _keep_fallback(lhs):
+                out2.add(nid)
+        return out2
 
     def filter_interval_overlap(
         self,

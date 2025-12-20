@@ -486,6 +486,9 @@ class GraphAgent:
         self._obs_by_step: Dict[int, str] = {}
         # 结构化 Observation 条目（按执行顺序记录）
         self._obs_entries: List[Dict[str, Any]] = []
+        # Per-step structured "visible evidence" captured during Observation rendering.
+        # This is used for offline SFT/DPO evidence checks without parsing prompt text.
+        self._pending_step_evidence: Optional[Dict[str, Any]] = None
         # 展示层 ID 伪装映射
         self._id_display_map: Dict[str, str] = {}
         self._step_delta: Dict[int, str] = {}
@@ -1452,14 +1455,31 @@ class GraphAgent:
                 return " ".join(pieces)
         return str(item)
 
-    def _preview_members(self, members: Sequence[Any], limit: int) -> Tuple[str, int]:
+    def _preview_members(
+        self,
+        members: Sequence[Any],
+        limit: int,
+        *,
+        record_evidence: bool = False,
+    ) -> Tuple[str, int]:
         if not members:
             return "", 0
         if isinstance(members, (str, bytes)):
             items = [members]
         else:
             items = list(members)
-        rendered = [self._format_preview_member(m) for m in items[:limit]]
+        rendered: List[str] = []
+        for m in items[:limit]:
+            if record_evidence:
+                try:
+                    mid_raw = self._extract_member_id(m)
+                    if mid_raw:
+                        mid_norm = self._normalize_member_id(str(mid_raw))
+                        if mid_norm and (mid_norm.startswith("m.") or mid_norm.startswith("g.")):
+                            self._evidence_touch_node(mid_norm)
+                except Exception:
+                    pass
+            rendered.append(self._format_preview_member(m))
         remaining = max(0, len(items) - limit)
         preview = ", ".join(rendered)
         return preview, remaining
@@ -1765,6 +1785,8 @@ class GraphAgent:
         members: List[Any],
         attr: str,
         limit: int = 6,
+        *,
+        record_evidence: bool = False,
     ) -> List[str]:
         attr = str(attr or "").strip()
         if not attr or not members:
@@ -1806,8 +1828,37 @@ class GraphAgent:
                 per_mid[attr_clean] = display_vals
                 if display_vals:
                     st.setdefault("last_features_map", {}).setdefault(mid, set()).add(attr)
-            if display_vals:
-                lines.append(f"[{mid}] {attr}: {', '.join(display_vals)}")
+            if not display_vals:
+                continue
+            vals = list(display_vals)
+            if len(vals) > 3:
+                vals = vals[:3] + [f"…(+{len(display_vals) - 3})"]
+
+            parts: List[str] = []
+            # Keep the Filter preview consistent with the regular "features=[...]" style:
+            # - always show name (if available)
+            # - additionally show the filtered attribute value with its concrete value
+            label = self._label_for(mid)
+            if label:
+                parts.append(f'name:{self._q(label)}')
+            joined = ", ".join(vals).strip()
+            if joined:
+                if not (attr_clean == "name" and label):
+                    parts.append(f"{attr}:{self._q(joined)}")
+            if not parts:
+                continue
+            if record_evidence:
+                try:
+                    keys_shown: List[str] = []
+                    for p in parts:
+                        key = str(p).split(":", 1)[0].strip()
+                        if key:
+                            keys_shown.append(key)
+                    if keys_shown:
+                        self._evidence_add_feat_keys(mid, keys_shown)
+                except Exception:
+                    pass
+            lines.append(f"[{mid}] features=[" + ", ".join(parts) + "]")
         return lines
 
     def _exec_dynamic(
@@ -1852,7 +1903,9 @@ class GraphAgent:
             from_set = args_local.get("from_set")
             base_members = self._members_of_set(sets_meta, str(from_set))
             attr_name = str(args_local.get("attr") or "")
-            attr_samples_before = self._ensure_filter_attr_exposed(st, base_members, attr_name)
+            attr_samples_before = self._ensure_filter_attr_exposed(
+                st, base_members, attr_name, record_evidence=True
+            )
             raw_value = args_local.get("value")
             mid_value, display_value, label_value = self._resolve_filter_value(raw_value)
             args_local["value"] = mid_value
@@ -1884,7 +1937,9 @@ class GraphAgent:
             if not members:
                 st["last_err_code"] = "no_effect"
                 return ("ERROR: no_effect", False, None, 0, False, [])
-            attr_samples_after = self._ensure_filter_attr_exposed(st, members, attr_name)
+            attr_samples_after = self._ensure_filter_attr_exposed(
+                st, members, attr_name, record_evidence=True
+            )
             if isinstance(raw_value, str):
                 spec_value = raw_value
             else:
@@ -2058,7 +2113,9 @@ class GraphAgent:
                 self._register_helper_sets(st, helper_alias_members, cur_step, attr_name)
 
         members_list = meta_patch.get("members") or []
-        preview_members, remaining = self._preview_members(members_list, self.SET_PREVIEW_LIMIT)
+        preview_members, remaining = self._preview_members(
+            members_list, self.SET_PREVIEW_LIMIT, record_evidence=True
+        )
         if preview_members and remaining > 0:
             preview_members = f"{preview_members} …(+{remaining})"
         obs_lines = [f"{fn} results:"]
@@ -2071,6 +2128,10 @@ class GraphAgent:
         if attr_name and attr_samples_after:
             obs_lines.append(f"{attr_name} after filter:")
             obs_lines.extend(f"  {line}" for line in attr_samples_after)
+        details = self._render_set_op_member_details(members_list)
+        if details:
+            obs_lines.append("")
+            obs_lines.extend(details)
         obs_text = self._compose_observation(st, fallback_lines=obs_lines)
 
         st.pop("last_err_code", None)
@@ -3146,6 +3207,10 @@ class GraphAgent:
                 lines.append(f"Observation: {ob}")
                 if hasattr(self, "_step_no"):
                     self._obs_by_step[self._step_no] = ob
+                    try:
+                        evidence = self._consume_step_evidence_for_observation(base_state)
+                    except Exception:
+                        evidence = {"shown_nodes": {}, "visible_set_ids": []}
                     self._obs_entries.append(
                         {
                             "step_idx": self._step_no,
@@ -3153,6 +3218,8 @@ class GraphAgent:
                             "compressed": False,
                             "compressed_id": None,
                             "raw": ob,
+                            "shown_nodes": evidence.get("shown_nodes") or {},
+                            "visible_set_ids": evidence.get("visible_set_ids") or [],
                         }
                     )
 
@@ -3532,6 +3599,7 @@ class GraphAgent:
     ) -> str:
         """生成统一的 features 行：白名单字段(带值) + 其它字段(只列名)。"""
         ordered_list, allowed = self._value_keys_for(node_type)
+        shown_keys: List[str] = []
         parts = []
         # 1) 白名单：按声明顺序输出带值
         for k in ordered_list:
@@ -3541,6 +3609,7 @@ class GraphAgent:
             if (val is None or val == "") and k == "name":
                 val = node_name or self.g_evidence.get(node_id, {}).get("name", "")
             parts.append(f"{k}:{self._q(val)}")
+            shown_keys.append(k)
         # 2) 其它字段：对 name 相关字段补充实际取值；排除 node_type（已在第一行显示）
         for k in feat_keys:
             if self._is_uri_key(k):
@@ -3558,6 +3627,11 @@ class GraphAgent:
                 if val:
                     display = f"{k}:{self._q(val)}"
             parts.append(display)
+            shown_keys.append(k)
+        try:
+            self._evidence_add_feat_keys(node_id, shown_keys)
+        except Exception:
+            pass
         return f"{pad}features=[" + ", ".join(parts) + "]"
 
     def _remember_feature_keys(self, st: dict, node_id: str, feat_keys: List[str]) -> None:
@@ -3572,6 +3646,343 @@ class GraphAgent:
         else:
             clean2raw = {}
         st.setdefault("last_features_raw_map", {})[node_id] = clean2raw
+
+    # ---------------- Structured evidence (for offline SFT/DPO checks) ----------------
+    def _evidence_reset_for_step(self, step_idx: Optional[int]) -> None:
+        """Start collecting per-step evidence while rendering the next Observation."""
+        if step_idx is None:
+            self._pending_step_evidence = None
+            return
+        self._pending_step_evidence = {
+            "step_idx": int(step_idx),
+            # mid -> {"rels": set[str], "feat_keys": set[str], "feat_values": {k: set[str]}}
+            "shown_nodes": {},
+        }
+
+    def _evidence_touch_node(self, node_id: str) -> Optional[Dict[str, Any]]:
+        ev = getattr(self, "_pending_step_evidence", None)
+        if not isinstance(ev, dict):
+            return None
+        shown = ev.setdefault("shown_nodes", {})
+        if not isinstance(shown, dict):
+            return None
+        rec = shown.get(node_id)
+        if not isinstance(rec, dict):
+            rec = {"rels": set(), "feat_keys": set(), "feat_values": {}}
+            shown[node_id] = rec
+        rec.setdefault("rels", set())
+        rec.setdefault("feat_keys", set())
+        rec.setdefault("feat_values", {})
+        return rec
+
+    def _evidence_add_rels(self, node_id: str, rels: Iterable[str]) -> None:
+        rec = self._evidence_touch_node(node_id)
+        if not rec:
+            return
+        try:
+            rel_set = rec.get("rels")
+            if isinstance(rel_set, set):
+                rel_set.update(str(r) for r in rels if r)
+        except Exception:
+            pass
+
+    def _evidence_add_feat_keys(self, node_id: str, feat_keys: Iterable[str]) -> None:
+        rec = self._evidence_touch_node(node_id)
+        if not rec:
+            return
+        try:
+            key_set = rec.get("feat_keys")
+            if isinstance(key_set, set):
+                key_set.update(str(k) for k in feat_keys if k)
+        except Exception:
+            pass
+
+    def _evidence_add_feat_value(self, node_id: str, key: str, values: Iterable[str]) -> None:
+        """Optional: record concrete displayed values for some feature keys."""
+        rec = self._evidence_touch_node(node_id)
+        if not rec:
+            return
+        key = str(key or "").strip()
+        if not key:
+            return
+        fmap = rec.get("feat_values")
+        if not isinstance(fmap, dict):
+            fmap = {}
+            rec["feat_values"] = fmap
+        bucket = fmap.get(key)
+        if not isinstance(bucket, set):
+            bucket = set()
+            fmap[key] = bucket
+        try:
+            bucket.update(str(v) for v in values if v is not None and str(v).strip())
+        except Exception:
+            pass
+
+    def _collect_registry_set_ids(self, st: dict, *, highlight: Optional[str]) -> Set[str]:
+        """Return the *display* set IDs that would appear in the Set Registry block."""
+        sets_meta = st.get("sets_meta") or {}
+        if not sets_meta:
+            return set()
+
+        def _is_hidden_set(sid: Any) -> bool:
+            return bool(isinstance(sid, str) and sid.endswith("_helper"))
+
+        def _is_nonset_meta(meta: dict) -> bool:
+            actual = meta.get("actual") or {}
+            op = str(meta.get("op") or actual.get("kind") or "").lower()
+            return op in {"node_feature", "node_feature_scan", "nodefeature", "nodefeaturescan"}
+
+        def _is_displayable_set(sid: Any, meta: Any) -> bool:
+            if not isinstance(meta, dict):
+                return False
+            if _is_hidden_set(sid):
+                return False
+            if _is_nonset_meta(meta):
+                return False
+            return True
+
+        def _display_set_id(sid: str) -> str:
+            if not self.set_id_remap:
+                return sid
+            disp = self._to_display_set_id(st, sid)
+            return disp if disp not in {"<unassigned>", "?"} else "<new set>"
+
+        items: List[Tuple[str, dict]] = []
+        if highlight and highlight in sets_meta:
+            meta = sets_meta.get(highlight)
+            if _is_displayable_set(highlight, meta):
+                if self.set_id_remap:
+                    self._ensure_display_set_id(st, str(highlight))
+                items = [(str(highlight), meta)]  # type: ignore[list-item]
+        if not items:
+            items = [(str(sid), meta) for sid, meta in sets_meta.items() if _is_displayable_set(sid, meta)]
+            items.sort(key=lambda x: int((x[1] or {}).get("created_at") or (x[1] or {}).get("updated_at") or 0))
+            if self.set_id_remap:
+                for sid, _meta in items:
+                    self._ensure_display_set_id(st, sid)
+
+                def _disp_idx(sid: str) -> int:
+                    disp = self._to_display_set_id(st, sid)
+                    if isinstance(disp, str) and disp.startswith("S") and disp[1:].isdigit():
+                        return int(disp[1:])
+                    return 10**9
+
+                items.sort(key=lambda x: _disp_idx(x[0]))
+        return {str(_display_set_id(sid)) for sid, _ in items if sid}
+
+    def _collect_visible_set_ids_for_observation(self, st: dict) -> Set[str]:
+        sets_meta = st.get("sets_meta") or {}
+        if not sets_meta:
+            return set()
+        last_set_id = st.get("last_set_id")
+        # In tail-all mode, per-step Observation shows only the latest produced set.
+        if getattr(self, "set_registry_all_in_prompt", False):
+            if not last_set_id:
+                return set()
+            return self._collect_registry_set_ids(st, highlight=str(last_set_id))
+        # Otherwise, mimic _compose_observation(): highlight the latest set if present, else show all.
+        return self._collect_registry_set_ids(st, highlight=str(last_set_id) if last_set_id else None)
+
+    def _consume_step_evidence_for_observation(self, st: dict) -> Dict[str, Any]:
+        """Finalize and return the evidence collected for the current step."""
+        ev = getattr(self, "_pending_step_evidence", None)
+        self._pending_step_evidence = None
+        shown_nodes_out: Dict[str, Any] = {}
+        if isinstance(ev, dict):
+            shown = ev.get("shown_nodes") or {}
+            if isinstance(shown, dict):
+                for mid, rec in shown.items():
+                    if not isinstance(rec, dict):
+                        continue
+                    rels = rec.get("rels") if isinstance(rec.get("rels"), set) else set(rec.get("rels") or [])
+                    feat_keys = (
+                        rec.get("feat_keys") if isinstance(rec.get("feat_keys"), set) else set(rec.get("feat_keys") or [])
+                    )
+                    shown_nodes_out[str(mid)] = {
+                        "rels": sorted(str(r) for r in rels if r),
+                        "feat_keys": sorted(str(k) for k in feat_keys if k),
+                    }
+        visible_set_ids = sorted(self._collect_visible_set_ids_for_observation(st))
+        return {"shown_nodes": shown_nodes_out, "visible_set_ids": visible_set_ids}
+
+    def _current_state_for_evidence(self) -> dict:
+        try:
+            stage = self.stage_mgr.stack[-1]
+            node = stage.active_branches[stage.branch_idx]
+            return node.state or {}
+        except Exception:
+            return {}
+
+    def get_visible_evidence(self, *, phase: Optional[str] = None, st: Optional[dict] = None) -> Dict[str, Any]:
+        """Compute evidence visible in the current prompt without parsing prompt text."""
+        if st is None:
+            st = self._current_state_for_evidence()
+        phase = str(phase or getattr(self, "_phase", "action") or "action")
+
+        visible_entries = [e for e in (self._obs_entries or []) if isinstance(e, dict) and not bool(e.get("compressed"))]
+        visible_mids: Set[str] = set()
+        rels_by_mid: Dict[str, Set[str]] = collections.defaultdict(set)
+        feat_keys_by_mid: Dict[str, Set[str]] = collections.defaultdict(set)
+        visible_set_ids: Set[str] = set()
+
+        for entry in visible_entries:
+            for sid in entry.get("visible_set_ids") or []:
+                if sid:
+                    visible_set_ids.add(str(sid))
+            shown = entry.get("shown_nodes") or {}
+            if not isinstance(shown, dict):
+                continue
+            for mid, rec in shown.items():
+                mid_str = str(mid)
+                if not mid_str:
+                    continue
+                visible_mids.add(mid_str)
+                if isinstance(rec, dict):
+                    for rel in rec.get("rels") or []:
+                        if rel:
+                            rels_by_mid[mid_str].add(str(rel))
+                    for k in rec.get("feat_keys") or []:
+                        if k:
+                            feat_keys_by_mid[mid_str].add(str(k))
+
+        # Tail registry is outside Observation blocks (never compressed). Include it when enabled for this phase.
+        if (
+            st
+            and getattr(self, "set_registry_all_in_prompt", False)
+            and phase in {"action", "reflection", "reflection_action", "reflection_thought"}
+        ):
+            visible_set_ids.update(self._collect_registry_set_ids(st, highlight=None))
+
+        return {
+            "visible_mids": visible_mids,
+            "visible_rels_by_mid": rels_by_mid,
+            "visible_feat_keys_by_mid": feat_keys_by_mid,
+            "visible_set_ids": visible_set_ids,
+        }
+
+    def check_action_evidence(
+        self,
+        action: Dict[str, Any],
+        *,
+        phase: Optional[str] = None,
+        st: Optional[dict] = None,
+    ) -> Tuple[bool, str]:
+        """Evidence check for non-Retrieve/Finish actions (no prompt text parsing)."""
+        if not isinstance(action, dict):
+            return False, "action_not_dict"
+        name = str(action.get("name") or "").strip()
+        if name in {"RetrieveNode", "Finish"}:
+            return True, ""
+        args = action.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
+
+        ev = self.get_visible_evidence(phase=phase, st=st)
+        visible_mids: Set[str] = ev.get("visible_mids") or set()
+        rels_by_mid: Dict[str, Set[str]] = ev.get("visible_rels_by_mid") or {}
+        feat_keys_by_mid: Dict[str, Set[str]] = ev.get("visible_feat_keys_by_mid") or {}
+        visible_set_ids: Set[str] = ev.get("visible_set_ids") or set()
+
+        # Hop-family (ForwardHop/ReverseHop/Hop)
+        if name in {"Hop", "ForwardHop", "ReverseHop"}:
+            src = args.get("src") or []
+            if not isinstance(src, (list, tuple)):
+                src = [src]
+            src_ids = [self._normalize_mid(str(s)) for s in src if s]
+            if not src_ids:
+                return False, "hop_missing_src"
+            missing = [s for s in src_ids if s not in visible_mids]
+            if missing:
+                return False, f"hop_src_not_visible:{','.join(missing[:3])}"
+            rel = str(args.get("rel") or "").strip()
+            if not rel:
+                return False, "hop_missing_rel"
+            # Union semantics: rel needs to be visible for at least one src.
+            if not any(rel in (rels_by_mid.get(s) or set()) for s in src_ids):
+                return False, "hop_rel_not_visible"
+            return True, ""
+
+        # NodeFeature: only require ids to be visible (weak mode).
+        if name == "NodeFeature":
+            ids = args.get("ids") or args.get("id") or []
+            if not isinstance(ids, (list, tuple)):
+                ids = [ids]
+            ids_norm = [self._normalize_mid(str(x)) for x in ids if x]
+            if not ids_norm:
+                return False, "nodefeature_missing_ids"
+            missing = [x for x in ids_norm if x not in visible_mids]
+            if missing:
+                return False, f"nodefeature_id_not_visible:{','.join(missing[:3])}"
+            return True, ""
+
+        # Set ops (Filter/OrderBy/TopK/Union/Intersect/Diff)
+        if name in {"Filter", "OrderBy", "TopK"}:
+            st_eff = st or self._current_state_for_evidence()
+            disp_from = str(args.get("from_set") or "").strip()
+            if not disp_from:
+                return False, "setop_missing_from_set"
+            disp_from_eff = disp_from
+            if self.set_id_remap and disp_from_eff not in visible_set_ids:
+                try:
+                    cand = self._to_display_set_id(st_eff, disp_from_eff)
+                    if isinstance(cand, str) and cand and cand not in {"<unassigned>", "?"}:
+                        disp_from_eff = cand
+                except Exception:
+                    pass
+            if disp_from_eff not in visible_set_ids:
+                return False, "setop_from_set_not_visible"
+            if name in {"Filter", "OrderBy"}:
+                attr_raw = str(args.get("attr") or "").strip()
+                if not attr_raw:
+                    return False, "setop_missing_attr"
+                attr_clean = self._clean_key(attr_raw)
+                internal_from = (
+                    self._to_internal_set_id(st_eff, disp_from_eff) if self.set_id_remap else disp_from_eff
+                )
+                members = self._members_of_set(st_eff.get("sets_meta") or {}, str(internal_from))
+                member_ids = self._normalize_members(members)
+                visible_members = [m for m in member_ids if m in visible_mids]
+                if not visible_members:
+                    return False, "setop_members_not_visible"
+                ok = any(
+                    (attr_raw in (feat_keys_by_mid.get(m) or set()))
+                    or (attr_clean in (feat_keys_by_mid.get(m) or set()))
+                    for m in visible_members
+                )
+                if not ok:
+                    return False, "setop_attr_not_visible"
+            return True, ""
+
+        if name in {"Union", "Intersect", "Diff"}:
+            st_eff = st or self._current_state_for_evidence()
+            sets = args.get("sets") or args.get("requires") or []
+            if not isinstance(sets, (list, tuple)):
+                sets = [sets]
+            disp_sets_raw = [str(s).strip() for s in sets if s]
+            disp_sets: List[str] = []
+            for s in disp_sets_raw:
+                s_eff = s
+                if self.set_id_remap and s_eff not in visible_set_ids:
+                    try:
+                        cand = self._to_display_set_id(st_eff, s_eff)
+                        if isinstance(cand, str) and cand and cand not in {"<unassigned>", "?"}:
+                            s_eff = cand
+                    except Exception:
+                        pass
+                disp_sets.append(s_eff)
+            if not disp_sets:
+                return False, "setop_missing_sets"
+            missing = [s for s in disp_sets if s not in visible_set_ids]
+            if missing:
+                return False, "setop_set_not_visible"
+            return True, ""
+
+        if name == "Expand":
+            # Expand evidence checks are optional and can be handled by the caller.
+            return True, ""
+
+        # Unknown action type: do not assert evidence.
+        return True, ""
 
     def _resolve_ret_alias(self, nid: str, st: dict) -> tuple[str, bool]:
         """若 nid 形如 'ret:<id>' 且该 <id> 已在 st['retrieved'] 中，则返回 (<id>, True)；
@@ -4039,6 +4450,10 @@ class GraphAgent:
                                     "question": getattr(self, "question", None),
                                 }
                             )
+        try:
+            self._evidence_add_rels(node_id, [rel for rel, _ in filtered if rel])
+        except Exception:
+            pass
         return ", ".join(display for _, display in filtered if display)
 
     def _check_relation_filter_miss(self, rel: str, src_ids: Sequence[str]) -> None:
@@ -4640,6 +5055,12 @@ class GraphAgent:
                 samples.append(self._format_preview_member(item))
                 continue
             nid = str(item)
+            try:
+                nid_norm = self._normalize_mid(nid)
+                if nid_norm and (nid_norm.startswith("m.") or nid_norm.startswith("g.")):
+                    self._evidence_touch_node(nid_norm)
+            except Exception:
+                pass
             name = ""
             node_type = ""
             attr_val = None
@@ -4667,6 +5088,86 @@ class GraphAgent:
                 parts.append(f"{attr_hint}={attr_val}")
             samples.append(" ".join(parts))
         return samples
+
+    def _render_set_op_member_details(
+        self,
+        members: Sequence[Any],
+        *,
+        header: str = "Members detail:",
+    ) -> List[str]:
+        gfunc = getattr(self, "gfunc", None)
+        if not members or gfunc is None:
+            return []
+
+        try:
+            max_nodes = int(os.getenv("TOT_SET_OP_DETAIL_MAX_NODES", "40"))
+        except Exception:
+            max_nodes = 40
+        max_nodes = max(0, max_nodes)
+
+        node_ids: List[str] = []
+        for item in members:
+            if isinstance(item, dict):
+                continue
+            nid = self._normalize_mid(str(item))
+            if nid:
+                node_ids.append(nid)
+
+        if not node_ids:
+            return []
+
+        total = len(node_ids)
+        shown = node_ids if (max_nodes <= 0 or total <= max_nodes) else node_ids[:max_nodes]
+        nodes: List[Node] = []
+        if hasattr(gfunc, "_get_node_data"):
+            for nid in shown:
+                try:
+                    data = gfunc._get_node_data(nid) or {}
+                except Exception:
+                    data = {}
+                feats = (data.get("features") or {}) if isinstance(data, dict) else {}
+                nbrs = (data.get("neighbors") or {}) if isinstance(data, dict) else {}
+                name = self._normalize_label_value(
+                    (feats.get("name") if isinstance(feats, dict) else "")
+                    or (feats.get("type.object.name") if isinstance(feats, dict) else "")
+                    or (feats.get("fb:type.object.name") if isinstance(feats, dict) else "")
+                )
+                node_type = ""
+                if isinstance(feats, dict):
+                    nt = feats.get("node_type")
+                    if isinstance(nt, (list, tuple)):
+                        nt = nt[0] if nt else ""
+                    if nt:
+                        node_type = str(nt)
+                if not node_type:
+                    try:
+                        node_type = self._safe_node_type(nid)
+                    except Exception:
+                        node_type = ""
+                rels = list(nbrs.keys()) if isinstance(nbrs, dict) else []
+                feat_keys = list(feats.keys()) if isinstance(feats, dict) else []
+                nodes.append(
+                    Node(
+                        id=nid,
+                        name=name,
+                        node_type=node_type,
+                        relations=rels,
+                        features=feat_keys,
+                    )
+                )
+        else:
+            nodes = [Node(id=nid) for nid in shown]
+
+        if not nodes:
+            return []
+
+        block = self._format_candidates(nodes, max_show=len(nodes))
+        lines = block.splitlines()
+        if lines:
+            lines[0] = header
+        if max_nodes > 0 and total > max_nodes:
+            lines.append(f"... (+{total - max_nodes} more not shown)")
+        return lines
 
     def _next_stage_target(self) -> Optional[str]:
         if not getattr(self, "show_plan_hints", True):
@@ -4790,7 +5291,11 @@ class GraphAgent:
                 members = meta.get("members")
                 if not members:
                     members = (meta.get("actual") or {}).get("members")
-                preview, remaining = self._preview_members(members or [], self.SET_PREVIEW_LIMIT)
+                preview, remaining = self._preview_members(
+                    members or [],
+                    self.SET_PREVIEW_LIMIT,
+                    record_evidence=not bool(compact),
+                )
                 if preview and remaining > 0:
                     preview = f"{preview} …(+{remaining})"
                 elif not preview:
@@ -6133,6 +6638,11 @@ class GraphAgent:
         """
         改动2：把全部失败的 Observation 改成第一行就是 "ERROR: all_src_failed\n"。
         """
+        # Ensure per-step evidence collection starts clean.
+        try:
+            self._evidence_reset_for_step(None)
+        except Exception:
+            pass
         self._pending_action_meta = None
         fn = action.get("name", "")
         if not fn:
@@ -6154,6 +6664,10 @@ class GraphAgent:
         if not hasattr(self, "_step_no"):
             self._step_no = 0
         self._step_no += 1
+        try:
+            self._evidence_reset_for_step(self._step_no)
+        except Exception:
+            pass
         self._expire_expansions(self._step_no)
 
         phase_name = getattr(self, "_phase", "action")
@@ -7200,6 +7714,10 @@ class GraphAgent:
 
             if hasattr(self, "_step_no"):
                 self._obs_by_step[self._step_no] = ob2
+                try:
+                    evidence = self._consume_step_evidence_for_observation(new_st)
+                except Exception:
+                    evidence = {"shown_nodes": {}, "visible_set_ids": []}
                 self._obs_entries.append(
                     {
                         "step_idx": self._step_no,
@@ -7207,6 +7725,8 @@ class GraphAgent:
                         "compressed": False,
                         "compressed_id": None,
                         "raw": ob2,
+                        "shown_nodes": evidence.get("shown_nodes") or {},
+                        "visible_set_ids": evidence.get("visible_set_ids") or [],
                     }
                 )
                 self._step_delta[self._step_no] = delta_inc

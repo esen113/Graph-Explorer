@@ -95,6 +95,12 @@ def build_agent(
     if not hasattr(agent, "args"):
         setattr(agent, "args", args)
     agent.allow_duplicate_thought = bool(allow_duplicate_thought)
+    # SFT rollout should NOT apply Filter empty-set icontains fallback (keep strict == semantics).
+    try:
+        if getattr(getattr(agent, "gfunc", None), "enable_filter_icontains_fallback", None) is not None:
+            agent.gfunc.enable_filter_icontains_fallback = False
+    except Exception:
+        pass
     return agent
 
 
@@ -935,6 +941,23 @@ class PlanRollout:
             # 进入 action phase
             obs_action_prompt, info_action_prompt, done_th = ensure_action_phase(self.env, thought)
             if done_th:
+                done = True
+                break
+
+            # Evidence check (default ON): drop the whole rollout if GT action relies on unseen evidence.
+            try:
+                checker = getattr(self.agent, "check_action_evidence", None)
+                ok, reason = checker(action_gt, phase="action") if callable(checker) else (True, "")
+            except Exception:
+                ok, reason = True, ""
+            if not ok:
+                self.warning_events.append(
+                    {
+                        "step_index": logical_idx,
+                        "phase": "action",
+                        "err_code": f"evidence_check_failed:{reason}" if reason else "evidence_check_failed",
+                    }
+                )
                 done = True
                 break
 
