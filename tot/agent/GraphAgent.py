@@ -2734,7 +2734,11 @@ class GraphAgent:
                 text = self._sanitize_thought_output(raw)
                 norm_t = _norm(text)
 
-                if norm_t in self.executed_thoughts:
+                allow_duplicate_thought = bool(
+                    getattr(self, "allow_duplicate_thought", False)
+                    or getattr(getattr(self, "args", None), "allow_duplicate_thought", False)
+                )
+                if (not allow_duplicate_thought) and norm_t in self.executed_thoughts:
                     self._current.state["last_err_code"] = "duplicate_thought"
                     if getattr(self, "analytics", None):
                         self.analytics.note_duplicate_thought()

@@ -73,6 +73,8 @@ def build_agent(
     data_dir: Path,
     hide_plan_hints: bool = False,
     noise_profile: Optional[Dict[str, Any]] = None,
+    *,
+    allow_duplicate_thought: bool = True,
 ) -> GraphAgent:
     args = SimpleNamespace()
     args.dataset = dataset
@@ -87,10 +89,12 @@ def build_agent(
     args.json_max = 80
     args.hide_plan_hints = hide_plan_hints
     args.noise_profile = noise_profile
+    args.allow_duplicate_thought = bool(allow_duplicate_thought)
 
     agent = GraphAgent(ConstantLLM(), args, graph_agent_prompt)
     if not hasattr(agent, "args"):
         setattr(agent, "args", args)
+    agent.allow_duplicate_thought = bool(allow_duplicate_thought)
     return agent
 
 
@@ -693,6 +697,13 @@ class PlanRollout:
         if thought_mode_env in {"recap+neutral", "recap-neutral", "recap_neutral", "neutral"}:
             thought_mode_env = "recap_neutral"
         self._thought_mode = thought_mode_env or "full"
+        allow_duplicate_thought = bool(
+            getattr(self.agent, "allow_duplicate_thought", False)
+            or getattr(getattr(self.agent, "args", None), "allow_duplicate_thought", False)
+        )
+        # When duplicate-thought validation is enabled, we attach a nonce token so
+        # recap_neutral thoughts remain unique and won't trigger reflection.
+        self._include_thought_nonce = not allow_duplicate_thought
         self._plan_step_total: int = 0
         self.sets_meta_state: Optional[Dict[str, Any]] = None
         self._history_summaries: List[str] = []
@@ -2016,8 +2027,12 @@ class PlanRollout:
         return " ".join(sentences)
 
     def _neutral_thought_sentence(self, *, nonce: str) -> str:
+        if not self._include_thought_nonce:
+            return "I should decide the next action based on the current context."
         token = hashlib.sha1(f"{self.qid}|{nonce}".encode("utf-8")).hexdigest()[:8]
-        return f"I should decide the next action based on the current context. [t={token}]"
+        # Keep the nonce in the same sentence so GraphAgent thought sanitization
+        # doesn't drop it during sentence selection.
+        return f"I should decide the next action based on the current context [t={token}]."
 
     def _compose_recap_neutral_thought(self, recap_sentence: str, *, nonce: str) -> str:
         sentences: List[str] = []
@@ -2313,6 +2328,11 @@ def main() -> None:
         help="Suppress planner stage progress/hints in rendered prompts while keeping the planner active.",
     )
     parser.add_argument(
+        "--enforce-duplicate-thought",
+        action="store_true",
+        help="Keep GraphAgent duplicate-thought validation (may introduce reflection prompts). Default disables it for rollouts.",
+    )
+    parser.add_argument(
         "--schema-alias-modes",
         nargs="+",
         default=["canonical"],
@@ -2567,7 +2587,13 @@ def main() -> None:
             "skip_graph_prob": 0.0,  # 仅注入，不伪造
             "rel_synonyms_file": "tot/ontology/fb_synonyms.jsonl",
         }
-    agent = build_agent(args.dataset_name, data_dir, hide_plan_hints=args.hide_plan_in_prompt, noise_profile=noise_profile)
+    agent = build_agent(
+        args.dataset_name,
+        data_dir,
+        hide_plan_hints=args.hide_plan_in_prompt,
+        noise_profile=noise_profile,
+        allow_duplicate_thought=not bool(args.enforce_duplicate_thought),
+    )
     if args.plan_retrieve_use_mid:
         setattr(agent.args, "plan_retrieve_use_mid", True)
     env = GraphAgentEnv(
