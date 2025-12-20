@@ -482,6 +482,14 @@ class GraphAgent:
         self._relation_filter_log_path: Optional[str] = None
         self._relation_filter_dropped: Dict[str, List[Dict[str, Any]]] = {}
         self.relation_filter_future_hops = int(os.getenv("TOT_REL_FILTER_FUTURE_HOPS", "6"))
+        # Default Observation Candidates display size.
+        # Can be tuned down to avoid oversized prompts.
+        try:
+            self.candidates_max_show = int(os.getenv("TOT_CANDIDATES_MAX_SHOW", "200"))
+        except Exception:
+            self.candidates_max_show = 200
+        if self.candidates_max_show < 0:
+            self.candidates_max_show = 0
         # Expand/pin controls
         self._obs_by_step: Dict[int, str] = {}
         # 结构化 Observation 条目（按执行顺序记录）
@@ -4144,8 +4152,17 @@ class GraphAgent:
                     neighbors = gdata.get("neighbors")
                     if isinstance(neighbors, dict) and neighbors:
                         rels = list(neighbors.keys())
-                if rels is None:
-                    rels = self.gfunc.list_relations(nid)
+                # Always union with authoritative relation listing when available.
+                # `_get_node_data()` may be a sampled cache and can miss predicates.
+                base_rels = list(rels or [])
+                try:
+                    full_rels = self.gfunc.list_relations(nid)
+                except Exception:
+                    full_rels = []
+                if full_rels:
+                    rels = sorted(set(base_rels).union(full_rels)) if base_rels else full_rels
+                else:
+                    rels = base_rels
             except Exception:
                 rels = []
             try:
@@ -4156,8 +4173,16 @@ class GraphAgent:
                     gfeats = gdata.get("features")
                     if isinstance(gfeats, dict) and gfeats:
                         feat_keys = list(gfeats.keys())
-                if feat_keys is None:
-                    feat_keys = self.gfunc.list_features(nid)
+                # Always union with authoritative literal-key listing when available.
+                base_keys = list(feat_keys or [])
+                try:
+                    full_keys = self.gfunc.list_features(nid)
+                except Exception:
+                    full_keys = []
+                if full_keys:
+                    feat_keys = sorted(set(base_keys).union(full_keys)) if base_keys else full_keys
+                else:
+                    feat_keys = base_keys
             except Exception:
                 feat_keys = list(feats_dict.keys())
             rel_list = list(rels or [])
@@ -4365,7 +4390,6 @@ class GraphAgent:
     ) -> str:
         if not entries:
             return ""
-        filtered = entries
         forced = set()
         nxt = None
         det = getattr(self, "detector", None)
@@ -4415,6 +4439,7 @@ class GraphAgent:
         for rel_name in pending_rels:
             if rel_name:
                 forced.add(rel_name)
+        filtered = entries
         rf = getattr(self, "relation_filter", None)
         if rf is not None:
             try:
@@ -4968,7 +4993,7 @@ class GraphAgent:
             self._pinned_steps[exec_step] = current_round if ttl > 0 else None
         self._enforce_expand_limits()
 
-    def _format_candidates(self, nodes, max_show: int = 6) -> str:
+    def _format_candidates(self, nodes, max_show: int = 200) -> str:
         """
         Candidates:
         [402682] relations=[Anatomy-downregulates-Gene, Anatomy-expresses-Gene, ...]
@@ -6377,7 +6402,10 @@ class GraphAgent:
 
     def _build_observation(self, state):
         """Convert current retrieval state into observation text."""
-        return self._format_candidates(state.get("retrieved_nodes", []))
+        return self._format_candidates(
+            state.get("retrieved_nodes", []),
+            max_show=getattr(self, "candidates_max_show", 200),
+        )
 
     # ---------------- Validate + Execute ----------------
     def _error(self, code: str, fn=None, st=None) -> str:

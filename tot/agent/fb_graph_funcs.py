@@ -623,21 +623,105 @@ class FBGraphFuncs:
         return sorted(_strip_ns(r[0]) for r in rows)
 
     def list_relations_with_counts(self, node_id: str) -> Dict[str, int]:
-        info = self._get_node_data(node_id) or {}
-        nbrs = info.get("neighbors", {})
+        """
+        Return mapping ``relation -> degree`` for a node.
 
-        def _count(val):
-            if val is None:
+        IMPORTANT: Do NOT rely on `_get_node_data()` sampling for completeness.
+        This method is used to render the "Candidates: relations=[...]" prompt view,
+        which drives offline evidence checks (hop_rel_not_visible).
+
+        For Freebase we treat relations as *bidirectional* visibility:
+        - outgoing: fb:<mid>  ?p ?x
+        - incoming: ?x        ?p fb:<mid>
+        Both sides are needed so ReverseHop relations become visible in prompt.
+        """
+
+        mid = str(node_id or "").strip()
+        if mid.startswith("ns:"):
+            mid = mid[3:]
+        if mid.startswith(NS):
+            mid = _strip_ns(mid)
+        if not mid:
+            return {}
+
+        cache = getattr(self, "_rel_counts_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            setattr(self, "_rel_counts_cache", cache)
+        cached = cache.get(mid)
+        if isinstance(cached, dict):
+            return cached
+
+        limit = int(getattr(self, "_list_pred_limit", 2000) or 2000)
+
+        def _parse_count(v: Any) -> int:
+            if v is None:
                 return 0
-            if isinstance(val, (list, tuple, set)):
-                return len(val)
-            if isinstance(val, dict):
-                return len(val)
-            if isinstance(val, int):
-                return val
-            return 0
+            if isinstance(v, bool):
+                return int(v)
+            if isinstance(v, int):
+                return v
+            try:
+                return int(v)
+            except Exception:
+                pass
+            s = str(v)
+            # Virtuoso may return typed literals like "14"^^<...>
+            s = s.split("^^", 1)[0].strip().strip('"')
+            m = re.search(r"\d+", s)
+            if not m:
+                return 0
+            try:
+                return int(m.group(0))
+            except Exception:
+                return 0
 
-        return {r: _count(v) for r, v in (nbrs.items() if isinstance(nbrs, dict) else [])}
+        counts: Dict[str, int] = {}
+        query = (
+            PREFIX
+            + "SELECT ?p (COUNT(?x) AS ?c) WHERE { "
+            + f"{{ fb:{mid} ?p ?x . FILTER(isIRI(?x)) }} "
+            + "UNION "
+            + f"{{ ?x ?p fb:{mid} . FILTER(isIRI(?x)) }} "
+            + f"}} GROUP BY ?p LIMIT {limit}"
+        )
+        try:
+            rows = self._sparql_rows(query) or []
+        except Exception:
+            rows = []
+        for p, c in rows:
+            rel = _strip_ns(p)
+            if rel == "type.object.type":
+                continue
+            counts[rel] = _parse_count(c)
+
+        # Fallback for engines that fail GROUP BY / COUNT:
+        # keep visibility correct even if counts are approximate.
+        if not counts:
+            rels: Set[str] = set()
+            try:
+                rels.update(self.list_relations(mid))
+            except Exception:
+                pass
+            try:
+                q_in = (
+                    PREFIX
+                    + f"SELECT DISTINCT ?p WHERE {{ ?s ?p fb:{mid} . FILTER(isIRI(?s)) }} "
+                    + f"LIMIT {limit}"
+                )
+                rows_in = self._sparql_rows(q_in) or []
+                rels.update(_strip_ns(r[0]) for r in rows_in)
+            except Exception:
+                pass
+            rels.discard("type.object.type")
+            counts = {r: 1 for r in rels if r}
+
+        cache[mid] = counts
+        try:
+            self.rel_types = sorted(set(getattr(self, "rel_types", []) + list(counts.keys())))
+        except Exception:
+            pass
+        return counts
 
     def list_features(self, node_id: str) -> List[str]:
         mid = str(node_id)
@@ -815,41 +899,63 @@ class FBGraphFuncs:
         obj_mid: str,
         reverse: bool = False,
     ) -> Union[Set[str], List[Dict[str, Any]]]:
-        pred = str(predicate); target = str(obj_mid)
+        pred = str(predicate or "").strip()
+        target = str(obj_mid or "").strip()
+        if target.startswith("ns:"):
+            target = target[3:]
+        if target.startswith(NS):
+            target = _strip_ns(target)
 
+        if not pred or not target:
+            return [] if (isinstance(items, list) and items and isinstance(items[0], dict)) else set()
+
+        def _normalize_mid(x: Any) -> str:
+            s = str(x or "").strip()
+            if s.startswith("ns:"):
+                s = s[3:]
+            if s.startswith(NS):
+                s = _strip_ns(s)
+            return s
+
+        # Record-list branch: filter by "to"/"mid" IDs.
         if isinstance(items, list) and items and isinstance(items[0], dict):
-            kept: List[Dict[str, Any]] = []
+            ids: List[str] = []
+            picked: List[Tuple[str, Dict[str, Any]]] = []
             for rec in items:
-                ok = False
-                if "to" in rec:
-                    d = self._get_node_data(str(rec["to"])) or {}
-                    if not reverse:
-                        ok = target in (d.get("neighbors", {}).get(pred) or [])
-                    else:
-                        dd = self._get_node_data(target) or {}
-                        ok = str(rec["to"]) in (dd.get("neighbors", {}).get(pred) or [])
-                if not ok and "mid" in rec:
-                    d = self._get_node_data(str(rec["mid"])) or {}
-                    if not reverse:
-                        ok = target in (d.get("neighbors", {}).get(pred) or [])
-                    else:
-                        dd = self._get_node_data(target) or {}
-                        ok = str(rec["mid"]) in (dd.get("neighbors", {}).get(pred) or [])
-                if ok:
-                    kept.append(rec)
-            return kept
+                nid = rec.get("to") if rec.get("to") is not None else rec.get("mid")
+                nid_norm = _normalize_mid(nid)
+                if nid_norm:
+                    ids.append(nid_norm)
+                    picked.append((nid_norm, rec))
+            if not ids:
+                return []
+            keep_ids = self.filter_has_edge(ids, pred, target, reverse=reverse)
+            keep_set = set(map(str, keep_ids)) if not isinstance(keep_ids, list) else set()
+            return [rec for nid, rec in picked if nid in keep_set]
 
-        out: Set[str] = set()
-        for nid in set(map(str, items)):
-            if not reverse:
-                data = self._get_node_data(nid) or {}
-                if target in (data.get("neighbors", {}).get(pred) or []):
-                    out.add(nid)
-            else:
-                data = self._get_node_data(target) or {}
-                if nid in (data.get("neighbors", {}).get(pred) or []):
-                    out.add(nid)
-        return out
+        cand = {_normalize_mid(x) for x in items}
+        cand.discard("")
+        if not cand:
+            return set()
+
+        vals = " ".join(f"fb:{nid}" for nid in cand)
+        if reverse:
+            # keep nid if fb:target fb:pred fb:nid
+            q = (
+                PREFIX
+                + f"SELECT DISTINCT ?o WHERE {{ fb:{target} fb:{pred} ?o . VALUES ?o {{ {vals} }} }}"
+            )
+        else:
+            # keep nid if fb:nid fb:pred fb:target
+            q = (
+                PREFIX
+                + f"SELECT DISTINCT ?s WHERE {{ VALUES ?s {{ {vals} }} . ?s fb:{pred} fb:{target} }}"
+            )
+        try:
+            rows = self._sparql_rows(q) or []
+        except Exception:
+            rows = []
+        return {_strip_ns(r[0]) for r in rows if r and r[0]}
 
     # 4) 通用 FILTER（含 overlap）
     def filter(
@@ -923,8 +1029,8 @@ class FBGraphFuncs:
             if pred in id_like_keys:
                 lhs = nid.replace("ns:", "") if nid.startswith("ns:") else nid
             else:
-                data = self._get_node_data(nid) or {}
-                lhs = (data.get("features") or {}).get(pred)
+                nid_norm = nid.replace("ns:", "") if nid.startswith("ns:") else nid
+                lhs = _get_from_record_or_node(self, nid_norm, pred)
             if _keep(lhs):
                 out.add(nid)
         if out or not _should_fallback_contains():
@@ -934,8 +1040,8 @@ class FBGraphFuncs:
             if pred in id_like_keys:
                 lhs = nid.replace("ns:", "") if nid.startswith("ns:") else nid
             else:
-                data = self._get_node_data(nid) or {}
-                lhs = (data.get("features") or {}).get(pred)
+                nid_norm = nid.replace("ns:", "") if nid.startswith("ns:") else nid
+                lhs = _get_from_record_or_node(self, nid_norm, pred)
             if _keep_fallback(lhs):
                 out2.add(nid)
         return out2
@@ -951,9 +1057,23 @@ class FBGraphFuncs:
         ql = _as_datetime(q_start) or _as_datetime(q_start + "-01-01") or _as_datetime(q_start + "-01")
         qr = _as_datetime(q_end) or _as_datetime(q_end + "-12-31") or _as_datetime(q_end + "-12")
 
-        def _ok(lhs_start: Optional[str], lhs_end: Optional[str]) -> bool:
-            ls = _as_datetime(lhs_start)
-            le = _as_datetime(lhs_end)
+        def _scalar(x: Any) -> Optional[str]:
+            if x is None:
+                return None
+            if isinstance(x, (list, tuple, set)):
+                for it in x:
+                    if it is None:
+                        continue
+                    s = str(it).strip()
+                    if s:
+                        return s
+                return None
+            s = str(x).strip()
+            return s or None
+
+        def _ok(lhs_start: Any, lhs_end: Any) -> bool:
+            ls = _as_datetime(_scalar(lhs_start))
+            le = _as_datetime(_scalar(lhs_end))
             cond1 = True if ls is None or qr is None else ls <= qr
             cond2 = True if le is None or ql is None else le >= ql
             return cond1 and cond2
@@ -969,9 +1089,10 @@ class FBGraphFuncs:
 
         out: Set[str] = set()
         for nid in set(map(str, items)):
-            data = self._get_node_data(nid) or {}
-            feats = data.get("features") or {}
-            if _ok(feats.get(start_pred), feats.get(end_pred)):
+            nid_norm = nid.replace("ns:", "") if nid.startswith("ns:") else nid
+            s = _get_from_record_or_node(self, nid_norm, start_pred)
+            e = _get_from_record_or_node(self, nid_norm, end_pred)
+            if _ok(s, e):
                 out.add(nid)
         return out
 
@@ -980,9 +1101,7 @@ class FBGraphFuncs:
         reverse = str(direction).upper().startswith("D")
 
         def _key(it):
-            v = _get_from_record_or_node(self, it, attr) if isinstance(it, dict) else (
-                (self._get_node_data(str(it)) or {}).get("features", {}).get(attr)
-            )
+            v = _get_from_record_or_node(self, it, attr)
             # 多值：ASC 取最小，DESC 取最大
             if isinstance(v, (list, tuple, set)):
                 keys = [_cmp_key_for_value(x) for x in v]
