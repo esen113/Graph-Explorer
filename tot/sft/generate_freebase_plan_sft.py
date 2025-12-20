@@ -19,6 +19,7 @@ Only questions whose planner produces a non-empty plan are kept.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import hashlib
 import json
@@ -34,7 +35,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:  # pragma: no cover - platform-specific
     import fcntl
@@ -717,6 +718,255 @@ class PlanRollout:
         # 每条逻辑样本也输出单独的 text，覆盖反思/Expand 等合成步骤
         self._write_record_logs()
 
+    def _truncate_for_warning(self, text: Any) -> Dict[str, Any]:
+        if not isinstance(text, str):
+            return {"state_tail": text, "state_len": None}
+        max_chars = int(os.getenv("TOT_SFT_WARNING_STATE_MAX_CHARS", "6000"))
+        if max_chars <= 0 or len(text) <= max_chars:
+            return {"state_tail": text, "state_len": len(text)}
+        return {"state_tail": text[-max_chars:], "state_len": len(text)}
+
+    def _collect_evidence_debug(
+        self,
+        action: Dict[str, Any],
+        *,
+        phase: str,
+        state_prompt: Optional[str],
+    ) -> Dict[str, Any]:
+        """Collect extra context for evidence-check failures (for manual debugging)."""
+        agent = getattr(self, "agent", None)
+        if agent is None:
+            return {}
+
+        rel_sample_n = int(os.getenv("TOT_SFT_WARNING_REL_SAMPLE_N", "50"))
+        feat_sample_n = int(os.getenv("TOT_SFT_WARNING_FEAT_SAMPLE_N", "50"))
+        set_ids_sample_n = int(os.getenv("TOT_SFT_WARNING_SETID_SAMPLE_N", "200"))
+
+        # Snapshot compression/pinning status
+        obs_entries = getattr(agent, "_obs_entries", []) or []
+        compressed_steps: List[int] = []
+        compressed_ids: Dict[int, Any] = {}
+        for e in obs_entries:
+            if not isinstance(e, dict):
+                continue
+            if not e.get("compressed"):
+                continue
+            step_idx = e.get("step_idx")
+            if isinstance(step_idx, int):
+                compressed_steps.append(step_idx)
+                cid = e.get("compressed_id")
+                if cid is not None:
+                    compressed_ids[step_idx] = cid
+        compressed_steps = sorted(set(compressed_steps))
+
+        pinned_steps = sorted(int(k) for k in (getattr(agent, "_pinned_steps", {}) or {}).keys() if isinstance(k, int))
+
+        # Compute evidence visible in the current prompt, plus a superset that also includes compressed steps
+        # (to check if the evidence exists but is merely hidden by compression).
+        try:
+            visible = agent.get_visible_evidence(phase=phase)
+        except Exception:
+            visible = {}
+
+        def _union_entries(include_compressed: bool) -> Dict[str, Any]:
+            visible_mids: Set[str] = set()
+            rels_by_mid: Dict[str, Set[str]] = collections.defaultdict(set)
+            feat_keys_by_mid: Dict[str, Set[str]] = collections.defaultdict(set)
+            visible_set_ids: Set[str] = set()
+            for entry in obs_entries:
+                if not isinstance(entry, dict):
+                    continue
+                if (not include_compressed) and bool(entry.get("compressed")):
+                    continue
+                for sid in entry.get("visible_set_ids") or []:
+                    if sid:
+                        visible_set_ids.add(str(sid))
+                shown = entry.get("shown_nodes") or {}
+                if not isinstance(shown, dict):
+                    continue
+                for mid, rec in shown.items():
+                    mid_str = str(mid)
+                    if not mid_str:
+                        continue
+                    visible_mids.add(mid_str)
+                    if isinstance(rec, dict):
+                        for rel in rec.get("rels") or []:
+                            if rel:
+                                rels_by_mid[mid_str].add(str(rel))
+                        for k in rec.get("feat_keys") or []:
+                            if k:
+                                feat_keys_by_mid[mid_str].add(str(k))
+            # Tail registry set IDs are outside Observation blocks (never compressed); include it in both modes.
+            try:
+                st_eff = agent._current_state_for_evidence()
+                if getattr(agent, "set_registry_all_in_prompt", False) and phase in {
+                    "action",
+                    "reflection",
+                    "reflection_action",
+                    "reflection_thought",
+                }:
+                    visible_set_ids.update(agent._collect_registry_set_ids(st_eff, highlight=None))
+            except Exception:
+                pass
+            return {
+                "mids": visible_mids,
+                "rels_by_mid": rels_by_mid,
+                "feat_keys_by_mid": feat_keys_by_mid,
+                "set_ids": visible_set_ids,
+            }
+
+        all_ev = _union_entries(include_compressed=True)
+
+        visible_set_ids = sorted(list((visible.get("visible_set_ids") or set())))[:set_ids_sample_n]
+        action_name = str(action.get("name") or "").strip()
+        args = action.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
+
+        summary: Dict[str, Any] = {
+            "action_name": action_name,
+            "visible_set_ids_sample": visible_set_ids,
+            "visible_set_ids_count": len(visible.get("visible_set_ids") or []),
+            "visible_mids_count": len(visible.get("visible_mids") or []),
+            "compressed_steps": compressed_steps,
+            "pinned_steps": pinned_steps,
+        }
+
+        # Hop debug: show src mids + relation visibility.
+        if action_name in {"Hop", "ForwardHop", "ReverseHop"}:
+            rel = str(args.get("rel") or "").strip()
+            src = args.get("src") or []
+            if not isinstance(src, (list, tuple)):
+                src = [src]
+            src_ids = [agent._normalize_mid(str(s)) for s in src if s]
+            per_src = {}
+            for mid in src_ids[:20]:
+                vis_rels = sorted(list((visible.get("visible_rels_by_mid") or {}).get(mid) or []))
+                all_rels = sorted(list((all_ev.get("rels_by_mid") or {}).get(mid) or []))
+                per_src[mid] = {
+                    "mid_visible": mid in (visible.get("visible_mids") or set()),
+                    "mid_in_all": mid in (all_ev.get("mids") or set()),
+                    "rel_in_visible": bool(rel and rel in (visible.get("visible_rels_by_mid") or {}).get(mid, set())),
+                    "rel_in_all": bool(rel and rel in (all_ev.get("rels_by_mid") or {}).get(mid, set())),
+                    "visible_rel_count": len(vis_rels),
+                    "visible_rels_sample": vis_rels[:rel_sample_n],
+                    "all_rel_count": len(all_rels),
+                }
+            summary["hop"] = {"rel": rel, "src": src_ids, "per_src": per_src}
+
+        # Set-op debug: show from_set / attr visibility vs member feature keys.
+        if action_name in {"Filter", "OrderBy", "TopK", "Union", "Intersect", "Diff"}:
+            setop_args = {k: args.get(k) for k in ("from_set", "attr", "op", "value", "dir", "k", "sets") if k in args}
+            setop_dbg: Dict[str, Any] = {"args": setop_args}
+
+            st_eff = {}
+            try:
+                st_eff = agent._current_state_for_evidence() or {}
+            except Exception:
+                st_eff = {}
+
+            disp_from = str(args.get("from_set") or "").strip()
+            disp_from_eff = disp_from
+            if disp_from and getattr(agent, "set_id_remap", False) and disp_from_eff not in (visible.get("visible_set_ids") or set()):
+                try:
+                    cand = agent._to_display_set_id(st_eff, disp_from_eff)
+                    if isinstance(cand, str) and cand and cand not in {"<unassigned>", "?"}:
+                        disp_from_eff = cand
+                except Exception:
+                    pass
+
+            setop_dbg["from_set_display"] = disp_from_eff
+            setop_dbg["from_set_visible"] = bool(disp_from_eff and disp_from_eff in (visible.get("visible_set_ids") or set()))
+            setop_dbg["from_set_in_all_registry"] = bool(disp_from_eff and disp_from_eff in (all_ev.get("set_ids") or set()))
+
+            # For Filter/OrderBy, also check whether the attr key is visible on any member in the set.
+            if action_name in {"Filter", "OrderBy"} and disp_from_eff:
+                attr_raw = str(args.get("attr") or "").strip()
+                attr_clean = getattr(agent, "_clean_key", lambda s: str(s).strip().lower())(attr_raw)
+                setop_dbg["attr_raw"] = attr_raw
+                setop_dbg["attr_clean"] = attr_clean
+
+                if attr_clean in {"id", "mid", "node_id"}:
+                    setop_dbg["attr_whitelisted"] = True
+                else:
+                    internal_from = disp_from_eff
+                    if getattr(agent, "set_id_remap", False):
+                        try:
+                            internal_from = agent._to_internal_set_id(st_eff, disp_from_eff)
+                        except Exception:
+                            internal_from = disp_from_eff
+                    members: List[str] = []
+                    try:
+                        members_any = agent._members_of_set(st_eff.get("sets_meta") or {}, str(internal_from))
+                        members = agent._normalize_members(members_any)
+                    except Exception:
+                        members = []
+                    visible_member_ids = [m for m in members if m in (visible.get("visible_mids") or set())]
+                    all_member_ids = [m for m in members if m in (all_ev.get("mids") or set())]
+                    setop_dbg["members_count"] = len(members)
+                    setop_dbg["visible_members_count"] = len(visible_member_ids)
+                    setop_dbg["all_members_count"] = len(all_member_ids)
+                    setop_dbg["visible_members_sample"] = visible_member_ids[:20]
+
+                    if attr_clean == "overlap":
+                        value = args.get("value")
+                        if isinstance(value, (list, tuple)) and len(value) == 4:
+                            start_pred = str(value[0] or "").strip()
+                            end_pred = str(value[1] or "").strip()
+                            start_clean = getattr(agent, "_clean_key", lambda s: str(s).strip().lower())(start_pred)
+                            end_clean = getattr(agent, "_clean_key", lambda s: str(s).strip().lower())(end_pred)
+                            setop_dbg["overlap_start_pred"] = start_pred
+                            setop_dbg["overlap_end_pred"] = end_pred
+                            setop_dbg["overlap_start_pred_visible_any"] = any(
+                                (start_pred in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                or (start_clean in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in visible_member_ids
+                            )
+                            setop_dbg["overlap_end_pred_visible_any"] = any(
+                                (end_pred in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                or (end_clean in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in visible_member_ids
+                            )
+                            setop_dbg["overlap_start_pred_in_all_any"] = any(
+                                (start_pred in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                or (start_clean in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in all_member_ids
+                            )
+                            setop_dbg["overlap_end_pred_in_all_any"] = any(
+                                (end_pred in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                or (end_clean in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in all_member_ids
+                            )
+                    else:
+                        setop_dbg["attr_visible_any_member"] = any(
+                            (attr_raw in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                            or (attr_clean in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                            for m in visible_member_ids
+                        )
+                        setop_dbg["attr_in_all_any_member"] = any(
+                            (attr_raw in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                            or (attr_clean in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                            for m in all_member_ids
+                        )
+                        # Show a couple of member feature-key samples for inspection.
+                        member_feat_samples: Dict[str, Any] = {}
+                        for m in visible_member_ids[:5]:
+                            keys = sorted(list(((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set())))
+                            member_feat_samples[m] = {"feat_keys_sample": keys[:feat_sample_n], "feat_keys_count": len(keys)}
+                        setop_dbg["visible_member_feat_keys_sample"] = member_feat_samples
+
+            summary["setop"] = setop_dbg
+
+        out: Dict[str, Any] = {
+            "gt_action_json": action,
+            "compressed_steps": compressed_steps,
+            "compressed_ids": compressed_ids,
+            "pinned_steps": pinned_steps,
+            "visible_summary": summary,
+        }
+        out.update(self._truncate_for_warning(state_prompt))
+        return out
+
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         """单轨 rollout：直接驱动带噪声的 GraphAgent，记录展示层轨迹。"""
 
@@ -951,13 +1201,23 @@ class PlanRollout:
             except Exception:
                 ok, reason = True, ""
             if not ok:
-                self.warning_events.append(
-                    {
-                        "step_index": logical_idx,
-                        "phase": "action",
-                        "err_code": f"evidence_check_failed:{reason}" if reason else "evidence_check_failed",
-                    }
-                )
+                evt = {
+                    "step_index": logical_idx,
+                    "phase": "action",
+                    "err_code": f"evidence_check_failed:{reason}" if reason else "evidence_check_failed",
+                    "step_kind": step.get("kind"),
+                }
+                try:
+                    evt.update(
+                        self._collect_evidence_debug(
+                            action_gt,
+                            phase="action",
+                            state_prompt=_render_state(obs_action_prompt or last_prompt),
+                        )
+                    )
+                except Exception:
+                    pass
+                self.warning_events.append(evt)
                 done = True
                 break
 
@@ -2822,13 +3082,11 @@ def main() -> None:
                                 if evt.get("err_code")
                             }
                         ),
+                        # Keep full per-step payloads (including evidence snapshots) for debugging.
                         "warning_steps": [
-                            {
-                                "step_index": evt.get("step_index"),
-                                "phase": evt.get("phase"),
-                                "err_code": evt.get("err_code"),
-                            }
+                            {k: v for k, v in (evt or {}).items() if v is not None}
                             for evt in rollout.warning_events
+                            if isinstance(evt, dict)
                         ],
                     }
                 )
