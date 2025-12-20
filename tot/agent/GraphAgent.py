@@ -3936,6 +3936,38 @@ class GraphAgent:
                 if not attr_raw:
                     return False, "setop_missing_attr"
                 attr_clean = self._clean_key(attr_raw)
+                # Allow ID-based filtering/sorting without requiring the key to be explicitly exposed
+                # in features=[...]. The MID itself is already visible whenever it appears in the prompt.
+                if attr_clean in {"id", "mid", "node_id"}:
+                    return True, ""
+                if attr_clean == "overlap":
+                    if name != "Filter":
+                        return False, "overlap_only_supported_for_filter"
+                    value = args.get("value")
+                    if not (isinstance(value, (list, tuple)) and len(value) == 4):
+                        return False, "overlap_value_invalid"
+                    start_pred = str(value[0] or "").strip()
+                    end_pred = str(value[1] or "").strip()
+                    if not start_pred or not end_pred:
+                        return False, "overlap_missing_pred"
+                    internal_from = (
+                        self._to_internal_set_id(st_eff, disp_from_eff) if self.set_id_remap else disp_from_eff
+                    )
+                    members = self._members_of_set(st_eff.get("sets_meta") or {}, str(internal_from))
+                    member_ids = self._normalize_members(members)
+                    visible_members = [m for m in member_ids if m in visible_mids]
+                    if not visible_members:
+                        return False, "setop_members_not_visible"
+                    start_clean = self._clean_key(start_pred)
+                    end_clean = self._clean_key(end_pred)
+                    ok = any(
+                        ((start_pred in (feat_keys_by_mid.get(m) or set())) or (start_clean in (feat_keys_by_mid.get(m) or set())))
+                        and ((end_pred in (feat_keys_by_mid.get(m) or set())) or (end_clean in (feat_keys_by_mid.get(m) or set())))
+                        for m in visible_members
+                    )
+                    if not ok:
+                        return False, "overlap_pred_not_visible"
+                    return True, ""
                 internal_from = (
                     self._to_internal_set_id(st_eff, disp_from_eff) if self.set_id_remap else disp_from_eff
                 )
@@ -5100,9 +5132,9 @@ class GraphAgent:
             return []
 
         try:
-            max_nodes = int(os.getenv("TOT_SET_OP_DETAIL_MAX_NODES", "40"))
+            max_nodes = int(os.getenv("TOT_SET_OP_DETAIL_MAX_NODES", "100"))
         except Exception:
-            max_nodes = 40
+            max_nodes = 100
         max_nodes = max(0, max_nodes)
 
         node_ids: List[str] = []
