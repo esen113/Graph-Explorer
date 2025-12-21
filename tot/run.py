@@ -15,8 +15,8 @@ os.environ.setdefault(
 # auto：仅当碎片 > 6GB 或 碎片率 > 40% 时清理
 os.environ.setdefault("TOT_CUDA_GC", "auto")
 
-# === 16k 滑窗软截断的默认环境参数（可被外部覆盖） ===
-os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")  # 总上下文预算
+# === 32k 滑窗软截断的默认环境参数（可被外部覆盖） ===
+os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "32768")  # 总上下文预算
 os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 # os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")   # 若需固定可开启
 

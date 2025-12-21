@@ -251,7 +251,33 @@ class Node:
 class GraphAgent:
     SET_PREVIEW_LIMIT = 8
     enforce_finish_only: bool = False
-    def _sanitize_thought_output(self, resp: str) -> str:
+    def _looks_like_action_json(self, text: str) -> bool:
+        if not isinstance(text, str):
+            return False
+        blk = _extract_json_block(text)
+        if not blk:
+            return False
+        return bool(re.search(r'"name"\s*:', blk)) or bool(re.search(r'"args"\s*:', blk))
+
+    def _neutral_thought_text(self) -> str:
+        text = (self.thought_placeholder or "I should decide the next action based on the current context.").strip()
+        if not text:
+            text = "I should decide the next action based on the current context."
+        if getattr(self, "thought_include_nonce", False):
+            qid = getattr(self, "_qid", "")
+            counter = int(getattr(self, "_thought_counter", 0))
+            token = hashlib.sha1(f"{qid}|{counter}".encode("utf-8")).hexdigest()[:8]
+            self._thought_counter = counter + 1
+            text = f"{text} [t={token}]"
+        return text
+
+    def _fallback_thought_text(self, *, phase: str) -> str:
+        if phase in {"reflection", "reflection_thought"}:
+            text = (self.reflection_thought_placeholder or "I should correct the last action based on the error.").strip()
+            return text if text else "I should correct the last action based on the error."
+        return self._neutral_thought_text()
+
+    def _sanitize_thought_output(self, resp: str, *, phase: str = "thought") -> str:
         """Extract a single-line thought content (WITHOUT a leading ``Thought:``).
 
         Some chat models (e.g. Qwen-style) may emit ``<think>``/``<analysis>`` blocks
@@ -320,6 +346,9 @@ class GraphAgent:
         if candidate_blob and not core:
             core = _clean_inline(candidate_blob)
 
+        if not core and self._looks_like_action_json(raw):
+            return self._fallback_thought_text(phase=phase)
+
         def _pick_best_sentence(text: str) -> str:
             t = _strip_reasoning_tags(text)
             t = re.sub(r'^\s*thought\s*:\s*', '', t, flags=re.I).strip()
@@ -362,6 +391,8 @@ class GraphAgent:
 
         # Final guardrails.
         core = _clean_inline(core)
+        if self._looks_like_action_json(core):
+            return self._fallback_thought_text(phase=phase)
         if not core:
             core = "…"
         if len(core) > 2000:
@@ -410,6 +441,37 @@ class GraphAgent:
         #   self._log_dir, self._qid
         self.temperature = getattr(args, "temperature", 0.0)
         self.eval_mode = getattr(args, "eval_mode", "exact")
+        allow_dup_env = os.getenv("TOT_ALLOW_DUP_THOUGHT")
+        self.allow_duplicate_thought = bool(getattr(args, "allow_duplicate_thought", False))
+        if allow_dup_env is not None:
+            self.allow_duplicate_thought = allow_dup_env.strip().lower() in {"1", "true", "yes", "on"}
+        thought_mode_env = (
+            getattr(args, "thought_mode", None)
+            or os.getenv("TOT_THOUGHT_MODE")
+            or ""
+        ).strip().lower()
+        neutral_env = os.getenv("TOT_NEUTRAL_THOUGHT")
+        if neutral_env is not None and neutral_env.strip().lower() in {"1", "true", "yes", "on"}:
+            thought_mode_env = "neutral"
+        if thought_mode_env in {"neutral", "placeholder", "recap_neutral", "fixed"}:
+            self.thought_mode = "neutral"
+        else:
+            self.thought_mode = "model"
+        self.thought_placeholder = os.getenv("TOT_THOUGHT_PLACEHOLDER") or (
+            "I should decide the next action based on the current context."
+        )
+        self.reflection_thought_placeholder = os.getenv("TOT_REFLECTION_THOUGHT_PLACEHOLDER") or (
+            "I should correct the last action based on the error."
+        )
+        thought_nonce_env = os.getenv("TOT_THOUGHT_NONCE")
+        if thought_nonce_env is not None:
+            self.thought_include_nonce = thought_nonce_env.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            self.thought_include_nonce = not self.allow_duplicate_thought
+        if self.thought_mode == "neutral" and (not self.allow_duplicate_thought) and thought_nonce_env is None:
+            # Prefer training-style neutral placeholder without nonce when explicitly enabled.
+            self.allow_duplicate_thought = True
+            self.thought_include_nonce = False
         self.rel_usage_count: collections.defaultdict[str, int] = collections.defaultdict(int)
 
         # Optional relation alias map (alias -> canonical) for schema-noisy SFT.
@@ -2328,6 +2390,16 @@ class GraphAgent:
             self._base_examples = ""
         if not hasattr(self, "_example_seed"):
             self._example_seed = ""
+        if not hasattr(self, "allow_duplicate_thought"):
+            self.allow_duplicate_thought = False
+        if not hasattr(self, "thought_mode"):
+            self.thought_mode = "model"
+        if not hasattr(self, "thought_placeholder"):
+            self.thought_placeholder = "I should decide the next action based on the current context."
+        if not hasattr(self, "reflection_thought_placeholder"):
+            self.reflection_thought_placeholder = "I should correct the last action based on the error."
+        if not hasattr(self, "thought_include_nonce"):
+            self.thought_include_nonce = False
         if not hasattr(self, "rel_alias_inverse"):
             self.rel_alias_inverse = {}
         if not hasattr(self, "expand_ttl"):
@@ -2415,6 +2487,7 @@ class GraphAgent:
         self._reflect_prev_thought = ""
         self._reflect_base_node = None
         self._reflect_anchor_node = None
+        self._thought_counter = 0
         self._in_step = False
         self._stage_idx_before = None
         if hasattr(self, "analytics") and self.analytics:
@@ -2799,8 +2872,13 @@ class GraphAgent:
             # ---- Thought & Reflection Thought ----
             if phase_name == "thought":
                 prompt = self.current_prompt()
-                raw = self._call_llm(prompt, "thought") if response is None else str(response)
-                text = self._sanitize_thought_output(raw)
+                if response is None and getattr(self, "thought_mode", "model") == "neutral":
+                    text = self._neutral_thought_text()
+                    raw = text
+                    self._log("thought", f"[neutral] {text}")
+                else:
+                    raw = self._call_llm(prompt, "thought") if response is None else str(response)
+                    text = self._sanitize_thought_output(raw, phase="thought")
                 norm_t = _norm(text)
 
                 allow_duplicate_thought = bool(
@@ -2937,8 +3015,13 @@ class GraphAgent:
 
             if phase_name == "reflection_thought":
                 prompt = self.current_prompt()
-                raw = self._call_llm(prompt, "reflection_thought") if response is None else str(response)
-                rtext = self._sanitize_thought_output(raw)
+                if response is None and getattr(self, "thought_mode", "model") == "neutral":
+                    rtext = self._fallback_thought_text(phase="reflection_thought")
+                    raw = rtext
+                    self._log("reflection", f"[neutral] {rtext}")
+                else:
+                    raw = self._call_llm(prompt, "reflection_thought") if response is None else str(response)
+                    rtext = self._sanitize_thought_output(raw, phase="reflection_thought")
                 self._reflect_prev_thought = self._format_thought_line(rtext)
                 base = self._reflect_base_node or (self._current.parent or self._current)
                 self._cached_reflection_action_prompt = self._reflection_action_prompt(
@@ -6256,7 +6339,7 @@ class GraphAgent:
 
         # ★ 在 thought 阶段启用“只留一行 Thought”的硬清洗
         if phase in {"thought", "reflection_thought"} and isinstance(resp, str):
-            resp = self._sanitize_thought_output(resp)
+            resp = self._sanitize_thought_output(resp, phase=phase)
 
         if phase in {"action", "reflection_action"}:
             # dict ⇒ 直接返回（logging 里序列化）
@@ -7495,6 +7578,11 @@ class GraphAgent:
     def _reflection_thought_prompt(self, node: SearchNode, fail_action: dict, obs: str, attempt: int) -> str:
         """反思（上半步）：只要 Thought 一行。主体信息沿用旧版。"""
         history = (node.scratchpad or "").strip()
+        anchor = getattr(self, "_reflect_anchor_node", None)
+        if anchor is not None:
+            anchor_hist = (anchor.scratchpad or "").strip()
+            if anchor_hist and (not history or len(anchor_hist) > len(history)):
+                history = anchor_hist
         if not history:
             last_act_raw = node.state.get("last_action_echo") or node.state.get("last_action") or self._last_action_json or ""
             last_obs_fallback = node.state.get("last_observation") or self._last_observation or ""
@@ -7547,6 +7635,11 @@ class GraphAgent:
     ) -> str:
         """反思（下半步）：只要 JSON，一行。把上一条反思 Thought 拼进上下文。"""
         history = (node.scratchpad or "").strip()
+        anchor = getattr(self, "_reflect_anchor_node", None)
+        if anchor is not None:
+            anchor_hist = (anchor.scratchpad or "").strip()
+            if anchor_hist and (not history or len(anchor_hist) > len(history)):
+                history = anchor_hist
         if not history:
             last_act_raw = node.state.get("last_action_echo") or node.state.get("last_action") or self._last_action_json or ""
             last_obs_fallback = node.state.get("last_observation") or self._last_observation or ""
@@ -7707,10 +7800,13 @@ class GraphAgent:
             # 2) 分流：拆/不拆
             if getattr(self, "split_reflection", False):
                 # === 上半步：Thought only ===
-                th_prompt = self._reflection_thought_prompt(node, fail_action, fail_obs, i + 1)
-                th_raw = self._call_llm(th_prompt, "reflection_thought")
-                # 统一一行 Thought（避免多行/夹杂标签）
-                th = self._format_thought_line(self._sanitize_thought_output(th_raw))
+                if getattr(self, "thought_mode", "model") == "neutral":
+                    th = self._format_thought_line(self._fallback_thought_text(phase="reflection_thought"))
+                else:
+                    th_prompt = self._reflection_thought_prompt(node, fail_action, fail_obs, i + 1)
+                    th_raw = self._call_llm(th_prompt, "reflection_thought")
+                    # 统一一行 Thought（避免多行/夹杂标签）
+                    th = self._format_thought_line(self._sanitize_thought_output(th_raw, phase="reflection_thought"))
 
                 # === 下半步：Action JSON ===
                 act_prompt = self._reflection_action_prompt(node, fail_action, fail_obs, i + 1, th)
