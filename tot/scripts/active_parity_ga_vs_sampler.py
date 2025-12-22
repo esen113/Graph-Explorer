@@ -485,7 +485,7 @@ def main():
     os.environ.setdefault("TOT_TEMPERATURE", str(args.temperature))
     os.environ.setdefault("TOT_TOP_P", "0.95")
     os.environ.setdefault("TOT_ATTN_IMPL", "sdpa")     # 或 flash_attention_2
-    os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")
+    os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "32768")
 
     data_dir = find_data_dir(args.dataset, args.data_dir)
     qa = load_qa_list(data_dir, args.num_samples)
@@ -538,4 +538,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

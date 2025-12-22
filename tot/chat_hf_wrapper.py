@@ -366,7 +366,7 @@ class ChatHFWrapper:
         在 token 级做滑窗软截断（默认 16k）：保留前 TOT_CLIP_HEAD + 末尾剩余，确保总长 ≤ 预算。
         - 预算 = min(TOT_CLIP_PROMPT_TOKENS, 模型ctx) - guard_tokens
         环境变量：
-          * TOT_CLIP_PROMPT_TOKENS  (默认 16384)
+          * TOT_CLIP_PROMPT_TOKENS  (默认 32768)
           * TOT_CLIP_HEAD           (默认 2048；最多占预算一半)
           * TOT_GEN_GUARD_TOKENS    (默认 max_new_tokens + 64)
         """
@@ -375,7 +375,7 @@ class ChatHFWrapper:
         except Exception:
             return ids
 
-        budget_env = int(os.getenv("TOT_CLIP_PROMPT_TOKENS", "16384"))
+        budget_env = int(os.getenv("TOT_CLIP_PROMPT_TOKENS", "32768"))
         model_ctx = self._model_ctx_len(mdl)
         budget_total = max(1024, min(budget_env, model_ctx))
         max_prompt_tokens = max(512, budget_total - max(0, int(guard_tokens)))
@@ -565,4 +565,3 @@ class ChatHFWrapper:
         # 回收局部
         del ids, attn_mask, out
         return reply
-

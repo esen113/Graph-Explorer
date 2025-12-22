@@ -7988,7 +7988,7 @@ class GraphAgent:
     def _final_guess_on_budget(self):
         """
         当阶段/步数耗尽但未完成时，基于当前完整上下文做一次常识兜底回答。
-        提示词：正常上下文 + 末尾追加“无额外预算，请直接回答/Unknown”。
+        提示词：正常上下文 + 末尾追加“无额外预算，请直接回答（输出 JSON 数组）”。
         """
         try:
             prompt = self.current_prompt()
@@ -7996,11 +7996,12 @@ class GraphAgent:
             prompt = ""
         tail = (
             "\n\nYou have no remaining reasoning/retrieval budget."
-            " Using the above context and your own knowledge, give the most likely final answer directly."
-            " If unsure, answer Unknown."
-            " Output exactly one Finish JSON on a single line, e.g. "
-            '{"name":"Finish","args":{"final answer":"<answer or Unknown>"}}'
-            " and nothing else."
+            " Ignore any previous instructions about actions/tools/JSON-actions."
+            " Answer the question directly.\n\n"
+            "Output ONLY a JSON array of final answer strings, and nothing else.\n"
+            "- If multiple answers, include all of them.\n"
+            "- If the context explicitly contains the answer, prioritize it; otherwise use your best guess.\n"
+            'Example: ["Standard Chinese"]'
         )
         if not prompt:
             prompt = f"Question: {self.question}\n"
