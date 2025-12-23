@@ -244,12 +244,28 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
             and ("ID" in obj[0] or "qid" in obj[0])
         )
 
+    def _is_webqsp_root(obj):
+        """WebQSP original format: {"Questions":[{"QuestionId","RawQuestion","Parses":[{"Sparql","Answers":...}, ...]}, ...]}"""
+        if not isinstance(obj, dict):
+            return False
+        qs = obj.get("Questions")
+        if not (isinstance(qs, list) and qs and isinstance(qs[0], dict)):
+            return False
+        return ("QuestionId" in qs[0]) and ("RawQuestion" in qs[0] or "ProcessedQuestion" in qs[0])
+
+    def _is_webqsp_list(obj):
+        """Some local dumps store WebQSP as a JSON list of question dicts."""
+        if not (isinstance(obj, list) and obj and isinstance(obj[0], dict)):
+            return False
+        return ("QuestionId" in obj[0]) and ("RawQuestion" in obj[0] or "ProcessedQuestion" in obj[0])
+
     def _normalize_answers(ans):
         if not ans:
             return []
         if isinstance(ans, list):
             if ans and isinstance(ans[0], dict):
                 out = []
+                seen = set()
                 for a in ans:
                     if not isinstance(a, dict):
                         v = str(a).strip()
@@ -258,14 +274,31 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
                             a.get("answer")
                             or a.get("value")
                             or a.get("text")
+                            or a.get("EntityName")
+                            or a.get("AnswerArgument")
                             or ""
                         )
                         v = str(v).strip()
-                    if v:
-                        out.append(v)
+                    if not v:
+                        continue
+                    key = " ".join(v.lower().split())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(v)
                 return out
             return [str(x).strip() for x in ans if str(x).strip()]
         return [str(ans).strip()]
+
+    def _pick_webqsp_sparql(parses: List[Dict[str, Any]]) -> str:
+        for p in parses or []:
+            if not isinstance(p, dict):
+                continue
+            s = p.get("Sparql") or p.get("sparql") or p.get("SPARQL") or ""
+            s = str(s).strip()
+            if s:
+                return s
+        return ""
 
     qa_pairs: List[Dict[str, Any]] = []
     try:
@@ -298,6 +331,44 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
                             "question": question,
                             "answer": _normalize_answers(ans_raw),
                             "sparql": o.get("sparql"),
+                        }
+                    )
+            elif _is_webqsp_root(raw):
+                for i, q in enumerate(raw.get("Questions") or []):
+                    if not isinstance(q, dict):
+                        continue
+                    qid = q.get("QuestionId") or q.get("qid") or f"webqsp_{i}"
+                    question = (q.get("RawQuestion") or q.get("ProcessedQuestion") or "").strip()
+                    parses = q.get("Parses") or []
+                    ans_raw = []
+                    for p in parses:
+                        if isinstance(p, dict):
+                            ans_raw.extend(p.get("Answers") or [])
+                    qa_pairs.append(
+                        {
+                            "qid": qid,
+                            "question": question,
+                            "answer": _normalize_answers(ans_raw),
+                            "sparql": _pick_webqsp_sparql(parses),
+                        }
+                    )
+            elif _is_webqsp_list(raw):
+                for i, q in enumerate(raw):
+                    if not isinstance(q, dict):
+                        continue
+                    qid = q.get("QuestionId") or q.get("qid") or f"webqsp_{i}"
+                    question = (q.get("RawQuestion") or q.get("ProcessedQuestion") or "").strip()
+                    parses = q.get("Parses") or []
+                    ans_raw = []
+                    for p in parses:
+                        if isinstance(p, dict):
+                            ans_raw.extend(p.get("Answers") or [])
+                    qa_pairs.append(
+                        {
+                            "qid": qid,
+                            "question": question,
+                            "answer": _normalize_answers(ans_raw),
+                            "sparql": _pick_webqsp_sparql(parses),
                         }
                     )
             else:
