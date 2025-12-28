@@ -21,6 +21,7 @@ os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 # os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")   # 若需固定可开启
 
 import json
+import re
 from typing import Tuple, Dict, Any, List, Optional
 import random
 import argparse
@@ -235,6 +236,18 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
     if not os.path.isfile(qa_file):
         raise FileNotFoundError(f"QA file not found: {qa_file}")
 
+    def _is_graphquestions_list(obj):
+        """GraphQuestions format: a JSON list of dicts with keys like qid/question/answer/sparql_query."""
+        return (
+            isinstance(obj, list)
+            and obj
+            and isinstance(obj[0], dict)
+            and "qid" in obj[0]
+            and "question" in obj[0]
+            and ("sparql_query" in obj[0] or "s_expression" in obj[0])
+            and ("answer" in obj[0] or "answers" in obj[0])
+        )
+
     def _is_cwq_array(obj):
         return (
             isinstance(obj, list)
@@ -276,6 +289,8 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
                             or a.get("text")
                             or a.get("EntityName")
                             or a.get("AnswerArgument")
+                            or a.get("entity_name")
+                            or a.get("answer_argument")
                             or ""
                         )
                         v = str(v).strip()
@@ -300,11 +315,79 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
                 return s
         return ""
 
+    def _preprocess_graphquestions_sparql(sparql: str) -> str:
+        """
+        GraphQuestions SPARQL often uses:
+          - PREFIX : <http://rdf.freebase.com/ns/>
+          - VALUES ?xN { :m.xxx } anchors
+
+        Our sql2linear pipeline recognizes ns:m.xxx constants better than VALUES-bound vars.
+        So we:
+          1) Rewrite ':' FB namespace prefix to 'ns:' (only when preceded by whitespace)
+          2) Inline single-MID VALUES bindings by substituting the var with ns:m.xxx and removing the VALUES line
+        """
+        if not sparql:
+            return ""
+        s = str(sparql)
+        # Normalize Freebase namespace prefix name.
+        s = re.sub(
+            r"PREFIX\s+:\s*<http://rdf\.freebase\.com/ns/>",
+            "PREFIX ns: <http://rdf.freebase.com/ns/>",
+            s,
+            flags=re.I,
+        )
+        # Replace occurrences like " :m.abc" / " :type.object.type" with " ns:m.abc" / " ns:type.object.type".
+        s = re.sub(r"(\s):([A-Za-z0-9_.\\-]+)", r"\\1ns:\\2", s)
+
+        # Extract single-MID VALUES bindings.
+        vals: Dict[str, str] = {}
+        for m in re.finditer(
+            r"VALUES\s+(\?\w+)\s*\{\s*ns:(m\.[0-9A-Za-z_\\-]+)\s*\}",
+            s,
+            flags=re.I,
+        ):
+            vals[m.group(1)] = f"ns:{m.group(2)}"
+
+        if not vals:
+            return s
+
+        # Drop VALUES lines (they are now inlined as constants).
+        s = re.sub(
+            r"^\s*VALUES\s+\?\w+\s*\{\s*ns:m\.[0-9A-Za-z_\\-]+\s*\}\s*$",
+            "",
+            s,
+            flags=re.I | re.M,
+        )
+        # Substitute vars with constants (token-aware).
+        for var, const in vals.items():
+            s = re.sub(
+                rf"(?<![A-Za-z0-9_]){re.escape(var)}(?![A-Za-z0-9_])",
+                const,
+                s,
+            )
+        return s
+
     qa_pairs: List[Dict[str, Any]] = []
     try:
         with open(qa_file, "r", encoding="utf-8") as f:
             raw = json.load(f)
-            if _is_cwq_array(raw):
+            if _is_graphquestions_list(raw):
+                for i, o in enumerate(raw):
+                    if not isinstance(o, dict):
+                        continue
+                    qid = o.get("qid") or o.get("ID") or f"graphquestions_{i}"
+                    question = (o.get("question") or "").strip()
+                    ans_raw = o.get("answer") or o.get("answers")
+                    sparql_raw = o.get("sparql_query") or o.get("sparql") or o.get("SPARQL") or ""
+                    qa_pairs.append(
+                        {
+                            "qid": qid,
+                            "question": question,
+                            "answer": _normalize_answers(ans_raw),
+                            "sparql": _preprocess_graphquestions_sparql(sparql_raw),
+                        }
+                    )
+            elif _is_cwq_array(raw):
                 for i, o in enumerate(raw):
                     qid = o.get("ID") or o.get("qid") or f"cwq_{i}"
                     question = (o.get("question") or "").strip()

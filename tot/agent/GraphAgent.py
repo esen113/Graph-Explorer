@@ -7988,14 +7988,17 @@ class GraphAgent:
     def _final_guess_on_budget(self):
         """
         当阶段/步数耗尽但未完成时，基于当前完整上下文做一次常识兜底回答。
-        提示词：正常上下文 + 末尾追加“无额外预算，请直接回答（输出 JSON 数组）”。
+        提示词：正常上下文（可选做 head-clip）+ 末尾追加“无额外预算，请直接回答（输出 JSON 数组）”。
         """
         try:
             prompt = self.current_prompt()
         except Exception:
             prompt = ""
+
+        # --- Fallback prompt tail (keep short; make the question recent) ---
         tail = (
-            "\n\nYou have no remaining reasoning/retrieval budget."
+            f"\n\nQuestion: {self.question}\n\n"
+            "You have no remaining reasoning/retrieval budget."
             " Ignore any previous instructions about actions/tools/JSON-actions."
             " Answer the question directly.\n\n"
             "Output ONLY a JSON array of final answer strings, and nothing else.\n"
@@ -8005,6 +8008,58 @@ class GraphAgent:
         )
         if not prompt:
             prompt = f"Question: {self.question}\n"
+
+        # --- Optional: head-clip the context to avoid oversized fallback prompts ---
+        # Keep the *head* of the existing context and always preserve the tail instructions.
+        # Default (per request): 10k tokens. Set 0 to disable.
+        try:
+            clip_tok = int(os.getenv("TOT_FINAL_GUESS_CLIP_TOKENS", "10000"))
+        except Exception:
+            clip_tok = 10000
+        try:
+            # Ensure we never exceed model ctx (also avoids _call_llm pre-check failures).
+            max_ctx = int(self._max_ctx_len())
+            clip_tok = min(clip_tok, max(512, max_ctx - 256))
+        except Exception:
+            clip_tok = max(512, clip_tok)
+
+        if clip_tok > 0:
+            try:
+                enc = getattr(self.llm, "enc", None)
+                if enc is not None and hasattr(enc, "encode") and hasattr(enc, "decode"):
+                    tail_ids = enc.encode(tail)
+                    # If tail itself is too long (shouldn't happen), hard-clip tail.
+                    if len(tail_ids) >= clip_tok:
+                        tail_ids = tail_ids[:clip_tok]
+                        try:
+                            tail = enc.decode(tail_ids)
+                        except TypeError:
+                            tail = enc.decode(tail_ids)
+                        prompt = ""
+                    else:
+                        keep_ctx = clip_tok - len(tail_ids)
+                        ctx_text = prompt.rstrip()
+                        ctx_ids = enc.encode(ctx_text)
+                        if len(ctx_ids) > keep_ctx:
+                            ctx_ids = ctx_ids[:keep_ctx]
+                            try:
+                                ctx_text = enc.decode(ctx_ids)
+                            except TypeError:
+                                ctx_text = enc.decode(ctx_ids)
+                        prompt = ctx_text.rstrip()
+                        # Safety: if still too long due to special tokens, shrink a little more.
+                        try:
+                            while len(enc.encode(prompt + tail)) > clip_tok and keep_ctx > 0:
+                                keep_ctx = max(0, keep_ctx - 32)
+                                ctx_ids = ctx_ids[:keep_ctx]
+                                ctx_text = enc.decode(ctx_ids)
+                                prompt = ctx_text.rstrip()
+                        except Exception:
+                            pass
+            except Exception:
+                # If token clipping fails for any reason, fall back to the original full prompt.
+                pass
+
         prompt = prompt.rstrip() + tail
         resp = self._call_llm(prompt, "final_guess")
         ans = re.sub(r"^\\s*(Answer|答案)\\s*[:：]\\s*", "", str(resp).strip(), flags=re.I)

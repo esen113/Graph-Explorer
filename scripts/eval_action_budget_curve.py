@@ -4,9 +4,11 @@ Compute deterministic Hit@1 / Subset curves under an *action budget* (1..K),
 using per-qid `*_analysis.json` logs (not the JSONL `steps_used`).
 
 Definitions:
-  - action_budget = maximum number of executed actions (stats.total_actions)
+  - budget unit depends on --budget_mode:
+      * actions: count all executed actions (stats.total_actions / len(action_events))
+      * hops:    count only hop actions (Hop/ForwardHop/ReverseHop)
   - a sample is considered "finished under budget b" iff:
-        summary.finished == True AND stats.total_actions <= b
+        summary.finished == True AND finish_budget <= b
   - hit@1 / subset are computed on summary.answer with the same matching logic
     as `scripts/eval_hit1_from_mid_labels.py`, and then masked by "finished under budget".
 
@@ -75,10 +77,59 @@ def _safe_int(x: object, default: int) -> int:
         return default
 
 
+_HOP_ACTION_NAMES = {"Hop", "ForwardHop", "ReverseHop"}
+
+
+def _get_action_name(ev: dict) -> str:
+    name = ev.get("action_name")
+    if not name:
+        name = ev.get("name")
+    return str(name or "").strip()
+
+
+def _is_finish_event(ev: dict) -> bool:
+    if _get_action_name(ev) == "Finish":
+        return True
+    reason = str(ev.get("reason") or "").strip().lower()
+    return reason == "finish"
+
+
+def _iter_ordered_events(action_events: object) -> Iterable[dict]:
+    if not isinstance(action_events, list):
+        return []
+    # Most logs use 1-based "index". If missing, preserve list order.
+    indexed: List[Tuple[int, dict]] = []
+    for i, ev in enumerate(action_events):
+        if not isinstance(ev, dict):
+            continue
+        idx = _safe_int(ev.get("index"), i + 1)
+        indexed.append((idx, ev))
+    indexed.sort(key=lambda x: x[0])
+    return [ev for _, ev in indexed]
+
+
+def _count_hops_and_finish_hops(action_events: object) -> Tuple[int, Optional[int]]:
+    """
+    Return (hop_total, hop_count_at_finish).
+    hop_count_at_finish counts hops *before* the Finish action (Finish itself is not a hop).
+    """
+    hop_cnt = 0
+    finish_hops: Optional[int] = None
+    for ev in _iter_ordered_events(action_events):
+        if _is_finish_event(ev):
+            finish_hops = hop_cnt
+            break
+        if _get_action_name(ev) in _HOP_ACTION_NAMES:
+            hop_cnt += 1
+    return hop_cnt, finish_hops
+
+
 def _load_samples(
     logs_dir: Path,
     qid2mids: Dict[str, List[str]],
     mid_labels: Dict[str, List[str]],
+    *,
+    budget_mode: str,
 ) -> Tuple[List[Sample], List[str]]:
     samples: List[Sample] = []
     warnings: List[str] = []
@@ -101,24 +152,34 @@ def _load_samples(
         answer = str(summ.get("answer") or "")
         finished = bool(summ.get("finished", False))
 
-        # Prefer the logged counter; fall back to action_events length.
         action_events = obj.get("action_events") or []
-        total_actions = _safe_int(stats.get("total_actions"), len(action_events) if isinstance(action_events, list) else 0)
 
-        finish_action_idx: Optional[int] = None
-        if isinstance(action_events, list):
-            for ev in action_events:
-                if not isinstance(ev, dict):
-                    continue
-                if ev.get("action_name") == "Finish" or ev.get("reason") == "finish":
+        if budget_mode == "hops":
+            hop_total, finish_hops = _count_hops_and_finish_hops(action_events)
+            total_actions = hop_total
+            finish_action_idx = finish_hops
+            # Robustness: if summary says finished but no Finish action is found, fall back to total hops.
+            if finished and finish_action_idx is None:
+                finish_action_idx = hop_total
+        else:
+            # budget_mode == "actions"
+            # Prefer the logged counter; fall back to action_events length.
+            total_actions = _safe_int(
+                stats.get("total_actions"),
+                len(action_events) if isinstance(action_events, list) else 0,
+            )
+
+            finish_action_idx: Optional[int] = None
+            for ev in _iter_ordered_events(action_events):
+                if _is_finish_event(ev):
                     idx = _safe_int(ev.get("index"), -1)
-                    if idx > 0:
-                        if finish_action_idx is None or idx < finish_action_idx:
-                            finish_action_idx = idx
+                    if idx >= 0:
+                        finish_action_idx = idx
+                        break
 
-        # Robustness: if summary says finished but no Finish action is found, fall back to total_actions.
-        if finished and finish_action_idx is None:
-            finish_action_idx = total_actions if total_actions > 0 else None
+            # Robustness: if summary says finished but no Finish action is found, fall back to total_actions.
+            if finished and finish_action_idx is None:
+                finish_action_idx = total_actions
 
         gold_mids = qid2mids.get(qid, [])
         if not gold_mids:
@@ -167,6 +228,23 @@ def main() -> int:
     )
     ap.add_argument("--max_budget", type=int, default=15, help="Max action budget K (compute for 1..K).")
     ap.add_argument(
+        "--budget_mode",
+        choices=["actions", "hops"],
+        default="actions",
+        help="Budget unit: count all actions, or only hops (Hop/ForwardHop/ReverseHop).",
+    )
+    ap.add_argument(
+        "--pad_to_cwq",
+        action="store_true",
+        help="Pad missing qids (no *_analysis.json) as unfinished so N matches CWQ split size.",
+    )
+    ap.add_argument(
+        "--total_n",
+        type=int,
+        default=None,
+        help="Override denominator N for rates (useful when some qids are missing logs but you know the run size).",
+    )
+    ap.add_argument(
         "--out_json",
         type=Path,
         default=None,
@@ -185,16 +263,42 @@ def main() -> int:
     qid2mids = _load_qid_to_gold_mids(args.cwq_file)
     mid_labels = _load_mid_labels(args.mid_labels)
 
-    samples, warnings = _load_samples(args.logs_dir, qid2mids, mid_labels)
+    samples, warnings = _load_samples(args.logs_dir, qid2mids, mid_labels, budget_mode=args.budget_mode)
     if not samples:
         raise SystemExit(f"No *_analysis.json loaded from: {args.logs_dir}")
 
-    n = len(samples)
+    if args.pad_to_cwq:
+        present = {s.qid for s in samples}
+        missing = sorted(q for q in qid2mids.keys() if q and q not in present)
+        for qid in missing:
+            samples.append(
+                Sample(
+                    qid=qid,
+                    answer="",
+                    finished=False,
+                    total_actions=0,
+                    finish_action_idx=None,
+                    hit1=False,
+                    subset=False,
+                )
+            )
+        if missing:
+            warnings.append(f"padded_missing_qids={len(missing)} (treated as unfinished)")
+
+    n_loaded = len(samples)
+    denom_n = n_loaded
+    if args.total_n is not None:
+        denom_n = int(args.total_n)
+        if denom_n < n_loaded:
+            raise SystemExit(f"--total_n ({denom_n}) must be >= loaded samples ({n_loaded})")
     max_budget = max(1, int(args.max_budget))
 
     curve: List[Dict[str, object]] = []
 
-    print(f"N={n}")
+    if denom_n != n_loaded:
+        print(f"N={denom_n} (loaded={n_loaded}) budget_mode={args.budget_mode}")
+    else:
+        print(f"N={denom_n} budget_mode={args.budget_mode}")
     print("budget\tfinish_rate\thit@1\thit@1|finish\tsubset\tsubset|finish")
     for b in range(1, max_budget + 1):
         finished_under = [s for s in samples if s.finished and s.finish_action_idx is not None and s.finish_action_idx <= b]
@@ -203,9 +307,9 @@ def main() -> int:
         hit1_cnt = sum(1 for s in finished_under if s.hit1)
         subset_cnt = sum(1 for s in finished_under if s.subset)
 
-        finish_rate = _pct(finished_cnt, n)
-        hit1 = _pct(hit1_cnt, n)
-        subset = _pct(subset_cnt, n)
+        finish_rate = _pct(finished_cnt, denom_n)
+        hit1 = _pct(hit1_cnt, denom_n)
+        subset = _pct(subset_cnt, denom_n)
         hit1_given_finish = _pct(hit1_cnt, finished_cnt)
         subset_given_finish = _pct(subset_cnt, finished_cnt)
 
@@ -221,7 +325,9 @@ def main() -> int:
         curve.append(
             {
                 "budget": b,
-                "N": n,
+                "budget_mode": args.budget_mode,
+                "N": denom_n,
+                "N_loaded": n_loaded,
                 "finished": finished_cnt,
                 "hit1": hit1_cnt,
                 "subset": subset_cnt,
