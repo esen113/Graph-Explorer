@@ -40,17 +40,113 @@ if str(REPO_ROOT) not in sys.path:
 try:
     from scripts.eval_hit1_from_mid_labels import (  # type: ignore
         _contains_label,
-        _extract_candidates,
         _match_hit1,
         _normalize_text,
     )
 except Exception:
     from eval_hit1_from_mid_labels import (  # type: ignore
         _contains_label,
-        _extract_candidates,
         _match_hit1,
         _normalize_text,
     )
+
+_SPLIT_SEPS = ["\n", ";", "|", "；", "、", "•", "·"]
+
+
+def _json_answer_candidates(obj: Dict[str, Any]) -> List[str]:
+    def _strings_from(v: Any) -> List[str]:
+        if isinstance(v, str):
+            s = v.strip()
+            return [s] if s else []
+        if isinstance(v, list):
+            out: List[str] = []
+            for x in v:
+                if isinstance(x, str) and x.strip():
+                    out.append(x.strip())
+            return out
+        return []
+
+    for k in ("final answer", "final_answer", "answer", "Answer", "final", "result"):
+        out = _strings_from(obj.get(k))
+        if out:
+            return out
+
+    args = obj.get("args")
+    if isinstance(args, dict):
+        for k in ("final answer", "final_answer", "answer", "Answer", "final", "result"):
+            out = _strings_from(args.get(k))
+            if out:
+                return out
+
+    a = obj.get("A")
+    if isinstance(a, dict):
+        for k in ("Answer", "answer", "final_answer", "final answer", "result"):
+            out = _strings_from(a.get(k))
+            if out:
+                return out
+
+    return []
+
+
+def _extract_pred_candidates(pred: Any) -> List[str]:
+    if pred is None:
+        return []
+    if isinstance(pred, list):
+        out: List[str] = []
+        for x in pred:
+            if isinstance(x, str) and x.strip():
+                out.append(x.strip())
+        return out[:256]
+    if isinstance(pred, dict):
+        out = _json_answer_candidates(pred)
+        return out[:256]
+
+    text = str(pred).strip()
+    if not text:
+        return []
+    # JSON array-of-strings
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, list):
+                out: List[str] = []
+                for x in obj:
+                    if isinstance(x, str) and x.strip():
+                        out.append(x.strip())
+                if out:
+                    return out[:256]
+        except Exception:
+            pass
+    # JSON object with answer fields
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            obj = json.loads(text)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            out = _json_answer_candidates(obj)
+            if out:
+                return out[:256]
+    # Split on safe separators (NOT comma).
+    tmp = text
+    for sep in _SPLIT_SEPS:
+        tmp = tmp.replace(sep, "\n")
+    parts: List[str] = []
+    for line in tmp.split("\n"):
+        seg = line.strip()
+        if not seg:
+            continue
+        seg = seg.lstrip("-*•·").strip()
+        if seg:
+            parts.append(seg)
+    return parts[:256]
+
+
+def _coerce_pred_text_for_match(pred: Any) -> str:
+    cands = _extract_pred_candidates(pred)
+    if cands:
+        return "\n".join(cands)
+    return str(pred or "")
 
 
 def _normalize_fb_id(val: str) -> Optional[str]:
@@ -158,15 +254,15 @@ def _load_webqsp_gold(webqsp_file: Path) -> Tuple[Dict[str, List[str]], Dict[str
     return qid_to_ids, qid_to_lits
 
 
-def _hit_literal_em(pred_text: str, gold_literals: Sequence[str]) -> Tuple[bool, Optional[str], str]:
+def _hit_literal_em(pred: Any, gold_literals: Sequence[str]) -> Tuple[bool, Optional[str], str]:
     """
     EM-ish literal hit:
       - exact match vs extracted candidates
       - boundary-aware substring match vs full prediction text (for dates/years embedded in longer strings)
     """
-    pred = str(pred_text or "")
-    pred_norm = _normalize_text(pred)
-    cands = _extract_candidates(pred)
+    pred_text = _coerce_pred_text_for_match(pred)
+    pred_norm = _normalize_text(pred_text)
+    cands = _extract_pred_candidates(pred)
     cand_norms = [_normalize_text(x) for x in cands if _normalize_text(x)]
 
     for gold in gold_literals:
@@ -221,7 +317,7 @@ def main() -> int:
         qid = str(obj.get("qid") or "").strip()
         if not qid:
             continue
-        pred = obj.get("model_answer") or ""
+        pred = obj.get("model_answer")
         finished = bool(obj.get("finished", False))
 
         gold_literals = qid_to_lits.get(qid, [])
@@ -243,14 +339,17 @@ def main() -> int:
             mode = "unfinished"
             matched = None
         else:
-            ok_lit, matched_lit, mode_lit = _hit_literal_em(str(pred), gold_literals)
+            ok_lit, matched_lit, mode_lit = _hit_literal_em(pred, gold_literals)
             if ok_lit:
                 ok = True
                 mode = mode_lit
                 matched = matched_lit
             else:
                 if gold_ids and mid_labels:
-                    ok_ent, matched_mid, matched_label, mode_ent = _match_hit1(str(pred), gold_ids, mid_labels)
+                    pred_text = _coerce_pred_text_for_match(pred)
+                    ok_ent, matched_mid, matched_label, mode_ent = _match_hit1(
+                        pred_text, gold_ids, mid_labels
+                    )
                     ok = bool(ok_ent)
                     mode = mode_ent if ok_ent else mode_lit
                     matched = matched_label or matched_mid
@@ -306,4 +405,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

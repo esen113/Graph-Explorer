@@ -110,7 +110,7 @@ def _load_webqsp_gold_entities(webqsp_file: Path) -> Tuple[Dict[str, List[str]],
                 ename = str(a.get("EntityName") or "").strip()
                 if ename:
                     labels.append(ename)
-                # Include the ID itself (rarely predicted, but harmless and can help debugging).
+                # Include the ID itself (rarely predicted, but can help debugging / MID-output models).
                 labels.append(fb_id)
                 prev = id_to_labels.get(fb_id, [])
                 id_to_labels[fb_id] = _dedupe_preserve_order([*prev, *labels])
@@ -235,8 +235,9 @@ def main() -> int:
         prev = merged.get(fb_id, [])
         merged[fb_id] = _dedupe_preserve_order([*prev, *labels])
 
-    missing = [x for x in all_ids if x not in merged or not merged.get(x)]
-    print(f"[{_now()}] existing_mapped={len(merged)} missing={len(missing)}")
+    # NOTE: For WebQSP, dataset labels usually include {EntityName, fb_id}. That means "missing==0"
+    # does NOT imply we have rich aliases. We still want to augment from Freebase unless disabled.
+    print(f"[{_now()}] existing_mapped={len(merged)} total_ids={len(all_ids)}")
 
     if args.no_freebase:
         _atomic_write_json(args.out, merged)
@@ -246,10 +247,27 @@ def main() -> int:
     if not args.sparql_url:
         raise SystemExit("Missing --sparql_url (or env FREEBASE_SPARQL_URL).")
 
+    def _needs_freebase_enrichment(fb_id: str) -> bool:
+        """
+        Decide whether we should query Freebase for this id.
+
+        Goal:
+          - On a fresh run: enrich ALL ids.
+          - On --resume: skip ids that already contain labels beyond the dataset-provided ones.
+        """
+        base = set(dataset_labels.get(fb_id, []))
+        cur = set(merged.get(fb_id, []))
+        # If we have no labels, we obviously need enrichment.
+        if not cur:
+            return True
+        # If current labels are a subset of dataset labels (usually {EntityName, fb_id}),
+        # we still want to enrich from Freebase.
+        return cur.issubset(base)
+
     bs = max(1, int(args.batch_size))
     for i in range(0, len(all_ids), bs):
         batch = all_ids[i : i + bs]
-        need = [x for x in batch if x not in merged or not merged.get(x)]
+        need = [x for x in batch if _needs_freebase_enrichment(x)]
         if not need:
             continue
         fetched = _query_labels_for_ids(
@@ -271,4 +289,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
