@@ -602,6 +602,12 @@ class GraphAgent:
             hide_plan_flag = env_hide.lower() in {"1", "true", "yes", "on"}
         self.show_plan_hints = not hide_plan_flag
 
+        toxic_env = os.getenv("TOT_TOXIC_DROP_PLAN_RELS")
+        self.toxic_drop_plan_rels = bool(getattr(args, "toxic_drop_plan_rels", False))
+        if toxic_env is not None:
+            self.toxic_drop_plan_rels = toxic_env.lower() in {"1", "true", "yes", "on"}
+        self._toxic_drop_plan_rels: Set[str] = set()
+
         # Optional: expose plan retrieve anchor IDs at the top of every prompt.
         # This block lives outside the scratchpad so it will not be compressed.
         anchor_pool_env = os.getenv("TOT_ANCHOR_POOL_IN_PROMPT")
@@ -1241,7 +1247,17 @@ class GraphAgent:
             return self._to_display_set_id(st, s) if self.set_id_remap else s
 
         if op in {"hop", "forwardhop", "reversehop"}:
-            rel = actual.get("rel") or meta.get("rel")
+            rel = str(actual.get("rel") or meta.get("rel") or "").strip()
+            rel_disp = rel
+            try:
+                if (
+                    rel
+                    and getattr(self, "toxic_drop_plan_rels", False)
+                    and rel in (getattr(self, "_toxic_drop_plan_rels", set()) or set())
+                ):
+                    rel_disp = "<hidden_rel>"
+            except Exception:
+                rel_disp = rel
             rev = bool(actual.get("reverse", False) or meta.get("reverse"))
             k_val = actual.get("k") or meta.get("k") or 1
             src = actual.get("src_ids") or meta.get("src_ids") or meta.get("requires") or []
@@ -1251,7 +1267,7 @@ class GraphAgent:
             if len(src) > 2:
                 src_fmt += " …"
             hop_name = "ReverseHop" if rev else "ForwardHop"
-            return f"{hop_name}(src=[{src_fmt}], rel={rel}, k={k_val})"
+            return f"{hop_name}(src=[{src_fmt}], rel={rel_disp}, k={k_val})"
         if op in {"retrievenode", "retrieve"}:
             kw = actual.get("keyword") or meta.get("keyword") or actual.get("value") or meta.get("value")
             kw = self._shorten_value(kw, limit=40)
@@ -2414,6 +2430,9 @@ class GraphAgent:
             self._schema_light = False
         if not hasattr(self, "prompt_instruction_block"):
             self.prompt_instruction_block = ""
+        if not hasattr(self, "toxic_drop_plan_rels"):
+            env_toxic = os.getenv("TOT_TOXIC_DROP_PLAN_RELS")
+            self.toxic_drop_plan_rels = bool(env_toxic and env_toxic.lower() in {"1", "true", "yes", "on"})
         self.question = ""
         self.key = ""
         if getattr(self, "relation_filter", None):
@@ -2450,6 +2469,7 @@ class GraphAgent:
         self._dropped_relations: Dict[Tuple[int, str], List[Tuple[str, str]]] = {}
         # 压缩块映射：cid -> entry
         self._compressed_map: Dict[str, Dict[str, Any]] = {}
+        self._toxic_drop_plan_rels: Set[str] = set()
         self.finished = False
         self.final_guess_used = False
         self.answer = ""
@@ -2668,6 +2688,27 @@ class GraphAgent:
                 self.entity_hint = resolved
         else:
             self.plan_linear = getattr(self, "plan_linear", [])
+
+        # Toxic mode (default OFF): hide all GT hop relations that appear in the plan from prompt-visible evidence.
+        self._toxic_drop_plan_rels = set()
+        if getattr(self, "toxic_drop_plan_rels", False):
+            try:
+                rels: Set[str] = set()
+                for step in list(getattr(self, "plan_linear", []) or []):
+                    if not isinstance(step, dict):
+                        continue
+                    if str(step.get("kind") or "").lower() != "hop":
+                        continue
+                    hop = step.get("hop") or {}
+                    if not isinstance(hop, dict):
+                        continue
+                    rel = str(hop.get("rel") or "").strip()
+                    if rel:
+                        rels.add(rel)
+                self._toxic_drop_plan_rels = rels
+                self._log("toxic", f"drop_plan_rels enabled: n={len(rels)}")
+            except Exception:
+                self._toxic_drop_plan_rels = set()
 
         # Build a fixed "starting id" block from all planner retrieve anchors.
         self._anchor_pool_prompt_block = ""
@@ -4572,9 +4613,9 @@ class GraphAgent:
                             if info and info.get("score") is not None and info.get("threshold") is not None:
                                 if info["score"] >= info["threshold"]:
                                     reason = "filtered"
-                            self._relation_filter_recent_drops.append(
-                                {
-                                    "rel": rel,
+                        self._relation_filter_recent_drops.append(
+                            {
+                                "rel": rel,
                                     "node_id": node_id,
                                     "step": cur_step,
                                     "plan_uid": plan_uid,
@@ -4590,6 +4631,13 @@ class GraphAgent:
                                     "question": getattr(self, "question", None),
                                 }
                             )
+        if getattr(self, "toxic_drop_plan_rels", False) and getattr(self, "_toxic_drop_plan_rels", None):
+            try:
+                block = getattr(self, "_toxic_drop_plan_rels", set()) or set()
+                if block:
+                    filtered = [e for e in filtered if e and str(e[0]) not in block]
+            except Exception:
+                pass
         try:
             self._evidence_add_rels(node_id, [rel for rel, _ in filtered if rel])
         except Exception:
@@ -7202,6 +7250,13 @@ class GraphAgent:
 
         if fn == "Hop":
             rel = args_local.get("rel", "")
+            rel_disp = str(rel or "").strip()
+            if (
+                rel_disp
+                and getattr(self, "toxic_drop_plan_rels", False)
+                and rel_disp in (getattr(self, "_toxic_drop_plan_rels", set()) or set())
+            ):
+                rel_disp = "<hidden_rel>"
             old_total = len(st.get("retrieved", {}))
             rev = bool(args_local.get("reverse", False))
             kval = int(args_local.get("k", 1))
@@ -7323,13 +7378,13 @@ class GraphAgent:
                 if reason:
                     obs_text = (
                         f"ERROR: {reason_msg}\n"
-                        + f"Hop results via rel={rel} (reverse={rev}):\n"
+                        + f"Hop results via rel={rel_disp} (reverse={rev}):\n"
                         + "\n".join(detail_lines)
                     )
                 else:
                     obs_text = (
                         "ERROR: all_src_failed\n"
-                        + f"Hop results via rel={rel} (reverse={rev}):\n"
+                        + f"Hop results via rel={rel_disp} (reverse={rev}):\n"
                         + "\n".join(detail_lines)
                     )
                 if reason:
@@ -7358,7 +7413,14 @@ class GraphAgent:
                 st["retrieved"][uid] = True
                 udata = self.gfunc.graph_index.get(uid, {}) or {}
                 feats = udata.get("features", {}) or {}
-                urels = ", ".join(sorted(self.gfunc.list_relations(uid)))
+                urels_list = sorted(self.gfunc.list_relations(uid))
+                if (
+                    getattr(self, "toxic_drop_plan_rels", False)
+                    and (getattr(self, "_toxic_drop_plan_rels", set()) or set())
+                ):
+                    block = getattr(self, "_toxic_drop_plan_rels", set()) or set()
+                    urels_list = [r for r in urels_list if r not in block]
+                urels = ", ".join(urels_list)
                 utype = self._safe_node_type(uid)
                 if isinstance(utype, (list, tuple)):
                     utype = utype[0] if utype else ""
@@ -7436,7 +7498,7 @@ class GraphAgent:
                 self._persist_auto_set_meta(st, meta_patch)
 
             raw_obs = (
-                f"Hop results via rel={rel} (reverse={rev}):\n"
+                f"Hop results via rel={rel_disp} (reverse={rev}):\n"
                 + "\n".join(detail_lines)
                 + "\nUnion:\n"
                 + "\n".join(union_lines)
