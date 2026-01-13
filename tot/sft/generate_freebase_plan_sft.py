@@ -19,8 +19,11 @@ Only questions whose planner produces a non-empty plan are kept.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
+import hashlib
 import json
+import copy
 import logging
 import posixpath
 import random
@@ -32,7 +35,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:  # pragma: no cover - platform-specific
     import fcntl
@@ -71,6 +74,8 @@ def build_agent(
     data_dir: Path,
     hide_plan_hints: bool = False,
     noise_profile: Optional[Dict[str, Any]] = None,
+    *,
+    allow_duplicate_thought: bool = True,
 ) -> GraphAgent:
     args = SimpleNamespace()
     args.dataset = dataset
@@ -85,10 +90,18 @@ def build_agent(
     args.json_max = 80
     args.hide_plan_hints = hide_plan_hints
     args.noise_profile = noise_profile
+    args.allow_duplicate_thought = bool(allow_duplicate_thought)
 
     agent = GraphAgent(ConstantLLM(), args, graph_agent_prompt)
     if not hasattr(agent, "args"):
         setattr(agent, "args", args)
+    agent.allow_duplicate_thought = bool(allow_duplicate_thought)
+    # SFT rollout should NOT apply Filter empty-set icontains fallback (keep strict == semantics).
+    try:
+        if getattr(getattr(agent, "gfunc", None), "enable_filter_icontains_fallback", None) is not None:
+            agent.gfunc.enable_filter_icontains_fallback = False
+    except Exception:
+        pass
     return agent
 
 
@@ -680,20 +693,279 @@ class PlanRollout:
         self._value_label_cache: Dict[str, str] = {}
         self.alias_view = alias_view
         self.alias_mode = alias_view.mode if alias_view is not None else "canonical"
-        flag = False
-        agent_args = getattr(self.agent, "args", None)
-        if agent_args is not None:
-            flag = bool(getattr(agent_args, "plan_retrieve_use_mid", False))
+        # 默认：生成的 Retrieve 用可读文本（display/label），不强行用 MID；
+        # 仅当显式设置 PLAN_RETRIEVE_USE_MID=1 时才改为 MID。
         env_flag = os.getenv("PLAN_RETRIEVE_USE_MID")
-        if env_flag is not None:
-            flag = env_flag.lower() in {"1", "true", "yes", "on"}
-        self._retrieve_use_mid = flag
+        self._retrieve_use_mid = env_flag is not None and env_flag.lower() in {"1", "true", "yes", "on"}
+        # Thought 文案模式：
+        #   - full (default): recap + desc + expect + fallback
+        #   - recap_neutral: recap + neutral (无动作/答案提示)
+        thought_mode_env = (os.getenv("PLAN_THOUGHT_MODE") or "").strip().lower()
+        if thought_mode_env in {"recap+neutral", "recap-neutral", "recap_neutral", "neutral"}:
+            thought_mode_env = "recap_neutral"
+        self._thought_mode = thought_mode_env or "full"
+        allow_duplicate_thought = bool(
+            getattr(self.agent, "allow_duplicate_thought", False)
+            or getattr(getattr(self.agent, "args", None), "allow_duplicate_thought", False)
+        )
+        # When duplicate-thought validation is enabled, we attach a nonce token so
+        # recap_neutral thoughts remain unique and won't trigger reflection.
+        self._include_thought_nonce = not allow_duplicate_thought
         self._plan_step_total: int = 0
         self.sets_meta_state: Optional[Dict[str, Any]] = None
         self._history_summaries: List[str] = []
 
         # 每条逻辑样本也输出单独的 text，覆盖反思/Expand 等合成步骤
         self._write_record_logs()
+
+    def _truncate_for_warning(self, text: Any) -> Dict[str, Any]:
+        if not isinstance(text, str):
+            return {"state_tail": text, "state_len": None}
+        max_chars = int(os.getenv("TOT_SFT_WARNING_STATE_MAX_CHARS", "6000"))
+        if max_chars <= 0 or len(text) <= max_chars:
+            return {"state_tail": text, "state_len": len(text)}
+        return {"state_tail": text[-max_chars:], "state_len": len(text)}
+
+    def _collect_evidence_debug(
+        self,
+        action: Dict[str, Any],
+        *,
+        phase: str,
+        state_prompt: Optional[str],
+    ) -> Dict[str, Any]:
+        """Collect extra context for evidence-check failures (for manual debugging)."""
+        agent = getattr(self, "agent", None)
+        if agent is None:
+            return {}
+
+        rel_sample_n = int(os.getenv("TOT_SFT_WARNING_REL_SAMPLE_N", "50"))
+        feat_sample_n = int(os.getenv("TOT_SFT_WARNING_FEAT_SAMPLE_N", "50"))
+        set_ids_sample_n = int(os.getenv("TOT_SFT_WARNING_SETID_SAMPLE_N", "200"))
+
+        # Snapshot compression/pinning status
+        obs_entries = getattr(agent, "_obs_entries", []) or []
+        compressed_steps: List[int] = []
+        compressed_ids: Dict[int, Any] = {}
+        for e in obs_entries:
+            if not isinstance(e, dict):
+                continue
+            if not e.get("compressed"):
+                continue
+            step_idx = e.get("step_idx")
+            if isinstance(step_idx, int):
+                compressed_steps.append(step_idx)
+                cid = e.get("compressed_id")
+                if cid is not None:
+                    compressed_ids[step_idx] = cid
+        compressed_steps = sorted(set(compressed_steps))
+
+        pinned_steps = sorted(int(k) for k in (getattr(agent, "_pinned_steps", {}) or {}).keys() if isinstance(k, int))
+
+        # Compute evidence visible in the current prompt, plus a superset that also includes compressed steps
+        # (to check if the evidence exists but is merely hidden by compression).
+        try:
+            visible = agent.get_visible_evidence(phase=phase)
+        except Exception:
+            visible = {}
+
+        def _union_entries(include_compressed: bool) -> Dict[str, Any]:
+            visible_mids: Set[str] = set()
+            rels_by_mid: Dict[str, Set[str]] = collections.defaultdict(set)
+            feat_keys_by_mid: Dict[str, Set[str]] = collections.defaultdict(set)
+            visible_set_ids: Set[str] = set()
+            for entry in obs_entries:
+                if not isinstance(entry, dict):
+                    continue
+                if (not include_compressed) and bool(entry.get("compressed")):
+                    continue
+                for sid in entry.get("visible_set_ids") or []:
+                    if sid:
+                        visible_set_ids.add(str(sid))
+                shown = entry.get("shown_nodes") or {}
+                if not isinstance(shown, dict):
+                    continue
+                for mid, rec in shown.items():
+                    mid_str = str(mid)
+                    if not mid_str:
+                        continue
+                    visible_mids.add(mid_str)
+                    if isinstance(rec, dict):
+                        for rel in rec.get("rels") or []:
+                            if rel:
+                                rels_by_mid[mid_str].add(str(rel))
+                        for k in rec.get("feat_keys") or []:
+                            if k:
+                                feat_keys_by_mid[mid_str].add(str(k))
+            # Tail registry set IDs are outside Observation blocks (never compressed); include it in both modes.
+            try:
+                st_eff = agent._current_state_for_evidence()
+                if getattr(agent, "set_registry_all_in_prompt", False) and phase in {
+                    "action",
+                    "reflection",
+                    "reflection_action",
+                    "reflection_thought",
+                }:
+                    visible_set_ids.update(agent._collect_registry_set_ids(st_eff, highlight=None))
+            except Exception:
+                pass
+            return {
+                "mids": visible_mids,
+                "rels_by_mid": rels_by_mid,
+                "feat_keys_by_mid": feat_keys_by_mid,
+                "set_ids": visible_set_ids,
+            }
+
+        all_ev = _union_entries(include_compressed=True)
+
+        visible_set_ids = sorted(list((visible.get("visible_set_ids") or set())))[:set_ids_sample_n]
+        action_name = str(action.get("name") or "").strip()
+        args = action.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
+
+        summary: Dict[str, Any] = {
+            "action_name": action_name,
+            "visible_set_ids_sample": visible_set_ids,
+            "visible_set_ids_count": len(visible.get("visible_set_ids") or []),
+            "visible_mids_count": len(visible.get("visible_mids") or []),
+            "compressed_steps": compressed_steps,
+            "pinned_steps": pinned_steps,
+        }
+
+        # Hop debug: show src mids + relation visibility.
+        if action_name in {"Hop", "ForwardHop", "ReverseHop"}:
+            rel = str(args.get("rel") or "").strip()
+            src = args.get("src") or []
+            if not isinstance(src, (list, tuple)):
+                src = [src]
+            src_ids = [agent._normalize_mid(str(s)) for s in src if s]
+            per_src = {}
+            for mid in src_ids[:20]:
+                vis_rels = sorted(list((visible.get("visible_rels_by_mid") or {}).get(mid) or []))
+                all_rels = sorted(list((all_ev.get("rels_by_mid") or {}).get(mid) or []))
+                per_src[mid] = {
+                    "mid_visible": mid in (visible.get("visible_mids") or set()),
+                    "mid_in_all": mid in (all_ev.get("mids") or set()),
+                    "rel_in_visible": bool(rel and rel in (visible.get("visible_rels_by_mid") or {}).get(mid, set())),
+                    "rel_in_all": bool(rel and rel in (all_ev.get("rels_by_mid") or {}).get(mid, set())),
+                    "visible_rel_count": len(vis_rels),
+                    "visible_rels_sample": vis_rels[:rel_sample_n],
+                    "all_rel_count": len(all_rels),
+                }
+            summary["hop"] = {"rel": rel, "src": src_ids, "per_src": per_src}
+
+        # Set-op debug: show from_set / attr visibility vs member feature keys.
+        if action_name in {"Filter", "OrderBy", "TopK", "Union", "Intersect", "Diff"}:
+            setop_args = {k: args.get(k) for k in ("from_set", "attr", "op", "value", "dir", "k", "sets") if k in args}
+            setop_dbg: Dict[str, Any] = {"args": setop_args}
+
+            st_eff = {}
+            try:
+                st_eff = agent._current_state_for_evidence() or {}
+            except Exception:
+                st_eff = {}
+
+            disp_from = str(args.get("from_set") or "").strip()
+            disp_from_eff = disp_from
+            if disp_from and getattr(agent, "set_id_remap", False) and disp_from_eff not in (visible.get("visible_set_ids") or set()):
+                try:
+                    cand = agent._to_display_set_id(st_eff, disp_from_eff)
+                    if isinstance(cand, str) and cand and cand not in {"<unassigned>", "?"}:
+                        disp_from_eff = cand
+                except Exception:
+                    pass
+
+            setop_dbg["from_set_display"] = disp_from_eff
+            setop_dbg["from_set_visible"] = bool(disp_from_eff and disp_from_eff in (visible.get("visible_set_ids") or set()))
+            setop_dbg["from_set_in_all_registry"] = bool(disp_from_eff and disp_from_eff in (all_ev.get("set_ids") or set()))
+
+            # For Filter/OrderBy, also check whether the attr key is visible on any member in the set.
+            if action_name in {"Filter", "OrderBy"} and disp_from_eff:
+                attr_raw = str(args.get("attr") or "").strip()
+                attr_clean = getattr(agent, "_clean_key", lambda s: str(s).strip().lower())(attr_raw)
+                setop_dbg["attr_raw"] = attr_raw
+                setop_dbg["attr_clean"] = attr_clean
+
+                if attr_clean in {"id", "mid", "node_id"}:
+                    setop_dbg["attr_whitelisted"] = True
+                else:
+                    internal_from = disp_from_eff
+                    if getattr(agent, "set_id_remap", False):
+                        try:
+                            internal_from = agent._to_internal_set_id(st_eff, disp_from_eff)
+                        except Exception:
+                            internal_from = disp_from_eff
+                    members: List[str] = []
+                    try:
+                        members_any = agent._members_of_set(st_eff.get("sets_meta") or {}, str(internal_from))
+                        members = agent._normalize_members(members_any)
+                    except Exception:
+                        members = []
+                    visible_member_ids = [m for m in members if m in (visible.get("visible_mids") or set())]
+                    all_member_ids = [m for m in members if m in (all_ev.get("mids") or set())]
+                    setop_dbg["members_count"] = len(members)
+                    setop_dbg["visible_members_count"] = len(visible_member_ids)
+                    setop_dbg["all_members_count"] = len(all_member_ids)
+                    setop_dbg["visible_members_sample"] = visible_member_ids[:20]
+
+                    if attr_clean == "overlap":
+                        value = args.get("value")
+                        if isinstance(value, (list, tuple)) and len(value) == 4:
+                            start_pred = str(value[0] or "").strip()
+                            end_pred = str(value[1] or "").strip()
+                            start_clean = getattr(agent, "_clean_key", lambda s: str(s).strip().lower())(start_pred)
+                            end_clean = getattr(agent, "_clean_key", lambda s: str(s).strip().lower())(end_pred)
+                            setop_dbg["overlap_start_pred"] = start_pred
+                            setop_dbg["overlap_end_pred"] = end_pred
+                            setop_dbg["overlap_start_pred_visible_any"] = any(
+                                (start_pred in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                or (start_clean in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in visible_member_ids
+                            )
+                            setop_dbg["overlap_end_pred_visible_any"] = any(
+                                (end_pred in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                or (end_clean in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in visible_member_ids
+                            )
+                            setop_dbg["overlap_start_pred_in_all_any"] = any(
+                                (start_pred in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                or (start_clean in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in all_member_ids
+                            )
+                            setop_dbg["overlap_end_pred_in_all_any"] = any(
+                                (end_pred in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                or (end_clean in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                                for m in all_member_ids
+                            )
+                    else:
+                        setop_dbg["attr_visible_any_member"] = any(
+                            (attr_raw in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                            or (attr_clean in ((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set()))
+                            for m in visible_member_ids
+                        )
+                        setop_dbg["attr_in_all_any_member"] = any(
+                            (attr_raw in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                            or (attr_clean in ((all_ev.get("feat_keys_by_mid") or {}).get(m) or set()))
+                            for m in all_member_ids
+                        )
+                        # Show a couple of member feature-key samples for inspection.
+                        member_feat_samples: Dict[str, Any] = {}
+                        for m in visible_member_ids[:5]:
+                            keys = sorted(list(((visible.get("visible_feat_keys_by_mid") or {}).get(m) or set())))
+                            member_feat_samples[m] = {"feat_keys_sample": keys[:feat_sample_n], "feat_keys_count": len(keys)}
+                        setop_dbg["visible_member_feat_keys_sample"] = member_feat_samples
+
+            summary["setop"] = setop_dbg
+
+        out: Dict[str, Any] = {
+            "gt_action_json": action,
+            "compressed_steps": compressed_steps,
+            "compressed_ids": compressed_ids,
+            "pinned_steps": pinned_steps,
+            "visible_summary": summary,
+        }
+        out.update(self._truncate_for_warning(state_prompt))
+        return out
 
     def run(self, plan_steps: List[Dict[str, Any]]) -> None:
         """单轨 rollout：直接驱动带噪声的 GraphAgent，记录展示层轨迹。"""
@@ -766,6 +1038,69 @@ class PlanRollout:
         last_display_obs: Optional[str] = obs
         last_prompt: Optional[str] = obs  # 保留完整上下文（含历史）用于 state
 
+        def _render_state(fallback: Any) -> Any:
+            """
+            优先返回调用方提供的完整 prompt（last_prompt/acc_state），
+            若为空再回退到 Agent 的展示层 prompt。
+            """
+            if isinstance(fallback, str) and fallback.strip():
+                text = fallback
+                if ("Context information:" in text) or ("Question:" in text):
+                    return text
+            agent = getattr(self, "agent", None)
+            if agent and hasattr(agent, "current_prompt"):
+                try:
+                    return agent.current_prompt()
+                except Exception:
+                    return fallback
+            return fallback
+
+        def _strip_replay_lines(txt: str) -> str:
+            if not isinstance(txt, str):
+                return txt
+            out: List[str] = []
+            for ln in txt.splitlines():
+                if ln.lstrip().startswith("[Replay] "):
+                    continue
+                out.append(ln)
+            return "\n".join(out).rstrip()
+
+        def _assemble_thought(
+            decision_sentence: str,
+            action: Dict[str, Any],
+            next_step: Optional[Dict[str, Any]] = None,
+            *,
+            nonce: Optional[str] = None,
+            use_history_prefix: bool = True,
+            include_expect: bool = True,
+            include_fallback: bool = True,
+        ) -> str:
+            """
+            用统一的框架拼接 thought：recap + 特殊决策 + 预期 + fallback。
+            """
+            name = action.get("name")
+            context_hint = self._describe_step_context()
+            recap_sentence = context_hint
+            if use_history_prefix and not recap_sentence:
+                recap_sentence = self._build_history_prefix()
+            if self._thought_mode == "recap_neutral":
+                return self._compose_recap_neutral_thought(
+                    recap_sentence,
+                    nonce=nonce or f"rec-{logical_idx}",
+                )
+            expect_sentence = self._build_expectation(name, action, next_step) if include_expect else ""
+            fallback_sentence = self._build_fallback(name, action) if include_fallback else ""
+            sentences: List[str] = []
+            if recap_sentence:
+                sentences.append(self._ensure_sentence(recap_sentence))
+            if decision_sentence:
+                sentences.append(self._ensure_sentence(decision_sentence))
+            if expect_sentence:
+                sentences.append(self._ensure_sentence(expect_sentence))
+            if fallback_sentence:
+                sentences.append(self._ensure_sentence(fallback_sentence))
+            return " ".join(sentences).strip()
+
         for idx, step in enumerate(plan_steps):
             if done:
                 break
@@ -776,33 +1111,78 @@ class PlanRollout:
                 break
 
             # 思考文案：先用脚本生成，再根据噪声链修饰（保持 strip 语义）
-            thought = self._generate_thought(step, action_gt)
+            thought = self._generate_thought(step, action_gt, nonce=f"rec-{logical_idx}")
+            action_for_expect = action_gt
             info_noise = noise_for_step.get(idx)
             if info_noise and step.get("kind") == "hop" and noise_mgr is not None:
                 spec, offset = info_noise
-                base_thought = thought
                 try:
                     head_obs_only = getattr(spec, "head_obs_only", False)
-                    if offset == 0 and not head_obs_only and hasattr(noise_mgr, "build_chain_start_thought"):
-                        thought = noise_mgr.build_chain_start_thought(
-                            rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
-                            spec=spec,
-                            base_thought=base_thought,
-                        )
-                    elif offset < int(getattr(spec, "length", 1)) - 1 and hasattr(noise_mgr, "build_chain_body_thought"):
-                        thought = noise_mgr.build_chain_body_thought(
-                            rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
-                            spec=spec,
-                            offset=offset,
-                            base_thought=base_thought,
-                        )
+                    # 如果有噪声关系，用于预期/后备的 action 也切换到展示层 noisy 版本
+                    if not head_obs_only:
+                        rel_noise = getattr(spec, "rel_noise_for_steps", {}).get(idx + (1 if offset == 0 else 0))
+                        if rel_noise:
+                            action_for_expect = copy.deepcopy(action_gt)
+                            action_for_expect.setdefault("args", {})["rel"] = rel_noise
+                    if offset == 0:
+                        # 链头思考：head_obs_only 保持 GT；否则给出“先试 noisy，再换另一条”
+                        if not head_obs_only and hasattr(noise_mgr, "build_chain_start_thought"):
+                            special = noise_mgr.build_chain_start_thought(
+                                rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                                spec=spec,
+                                base_thought=thought,
+                            )
+                            thought = _assemble_thought(
+                                special,
+                                action_for_expect,
+                                None,
+                                nonce=f"rec-{logical_idx}",
+                                use_history_prefix=False,
+                                include_expect=True,
+                                include_fallback=True,
+                            )
+                    elif offset == 1 and head_obs_only:
+                        # 链头只改 obs 的情况下，第一条噪声 action 也使用 start_thought
+                        if hasattr(noise_mgr, "build_chain_start_thought"):
+                            special = noise_mgr.build_chain_start_thought(
+                                rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                                spec=spec,
+                                base_thought=thought,
+                            )
+                            thought = _assemble_thought(
+                                special,
+                                action_for_expect,
+                                None,
+                                nonce=f"rec-{logical_idx}",
+                                use_history_prefix=False,
+                                include_expect=True,
+                                include_fallback=True,
+                            )
+                    else:
+                        # 链内（含尾步）统一套 body_thought，保持与噪声 action 对齐
+                        if hasattr(noise_mgr, "build_chain_body_thought"):
+                            special = noise_mgr.build_chain_body_thought(
+                                rec=SimpleNamespace(step_no=idx, plan_step=step, action_gt_json=action_gt, obs_after=None),
+                                spec=spec,
+                                offset=offset,
+                                base_thought=thought,
+                            )
+                            thought = _assemble_thought(
+                                special,
+                                action_for_expect,
+                                None,
+                                nonce=f"rec-{logical_idx}",
+                                use_history_prefix=False,
+                                include_expect=True,
+                                include_fallback=True,
+                            )
                 except Exception:
-                    thought = base_thought
+                    pass
 
             self._append_sft_record(
                 step_index=logical_idx,
                 phase='thought',
-                state=last_prompt or obs,  # 使用完整上下文
+                state=_render_state(last_prompt or obs),  # 使用 Agent 展示层上下文
                 action_text=thought,
                 step_kind=step.get('kind'),
             )
@@ -814,12 +1194,53 @@ class PlanRollout:
                 done = True
                 break
 
+            # Evidence check (default ON): drop the whole rollout if GT action relies on unseen evidence.
+            try:
+                checker = getattr(self.agent, "check_action_evidence", None)
+                ok, reason = checker(action_gt, phase="action") if callable(checker) else (True, "")
+            except Exception:
+                ok, reason = True, ""
+            if not ok:
+                evt = {
+                    "step_index": logical_idx,
+                    "phase": "action",
+                    "err_code": f"evidence_check_failed:{reason}" if reason else "evidence_check_failed",
+                    "step_kind": step.get("kind"),
+                }
+                try:
+                    evt.update(
+                        self._collect_evidence_debug(
+                            action_gt,
+                            phase="action",
+                            state_prompt=_render_state(obs_action_prompt or last_prompt),
+                        )
+                    )
+                except Exception:
+                    pass
+                self.warning_events.append(evt)
+                done = True
+                break
+
             # 执行 GT action（env 内部会在展示层替换为噪声 rel）
             state_before_action = obs_action_prompt
             next_obs, reward, done_act, info_after = self.env.step(action_gt)
 
             # 展示层 action/obs
-            action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
+            # 展示层：对 RetrieveNode 用可读 keyword，去掉 _display_keyword
+            if isinstance(action_gt, dict) and action_gt.get("name") == "RetrieveNode":
+                disp_kw = action_gt.get("_display_keyword")
+                if disp_kw:
+                    act_disp = copy.deepcopy(action_gt)
+                    try:
+                        act_disp.pop("_display_keyword", None)
+                        act_disp.setdefault("args", {})["keyword"] = disp_kw
+                        action_display = json.dumps(act_disp, ensure_ascii=False)
+                    except Exception:
+                        action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
+                else:
+                    action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
+            else:
+                action_display = info_after.get('last_action_json') or json.dumps(action_gt, ensure_ascii=False)
             obs_display = info_after.get('last_observation') or next_obs
 
             meta = dict(info_after.get('meta') or {})
@@ -829,7 +1250,8 @@ class PlanRollout:
             self._append_sft_record(
                 step_index=logical_idx,
                 phase='action',
-                state=last_prompt or state_before_action,  # 用完整上下文
+                # Prefer the action-phase prompt; fall back to the previous prompt if missing.
+                state=_render_state(state_before_action or last_prompt),
                 action_text=action_display,
                 step_kind=step.get('kind'),
                 action_json=action_gt,
@@ -842,32 +1264,51 @@ class PlanRollout:
             action_idx = logical_idx
             logical_idx += 1
 
+            last_prompt_override = None
+
             # 序列化尾部插入的反思/Expand（来自 GraphAgent _on_noise_chain_tail）
             if isinstance(tail_extra, dict):
                 reflect_text = tail_extra.get('reflection')
+                state_after_tail = None
+                try:
+                    state_after_tail = self.agent.current_prompt()
+                except Exception:
+                    state_after_tail = tail_extra.get('state_snapshot') if isinstance(tail_extra, dict) else _render_state(next_obs)
+
                 if reflect_text:
+                    reflect_text = _assemble_thought(reflect_text, action_gt, None, nonce=f"rec-{logical_idx}")
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=next_obs,  # 保留完整上下文
+                        state=state_after_tail or _render_state(next_obs),  # 保留 Agent 展示层上下文
                         action_text=reflect_text,
                         step_kind='reflect',
                     )
                     logical_idx += 1
 
                 expand_action = tail_extra.get('expand_action')
+                expand_obs = tail_extra.get('expand_prompt') or ""
+                expand_thought = tail_extra.get('expand_thought')
                 if expand_action:
                     try:
                         expand_text = json.dumps(expand_action, ensure_ascii=False)
                     except Exception:
                         expand_text = str(expand_action)
-                    expand_obs = tail_extra.get('expand_prompt') or obs_display
-                    expand_thought = tail_extra.get('expand_thought')
+                    state_for_expand = _strip_replay_lines(state_after_tail or _render_state(next_obs)) or ""
                     if expand_thought:
+                        expand_thought = _assemble_thought(
+                            expand_thought,
+                            action_gt,
+                            None,
+                            nonce=f"rec-{logical_idx}",
+                            use_history_prefix=False,
+                            include_expect=True,
+                            include_fallback=True,
+                        )
                         self._append_sft_record(
                             step_index=logical_idx,
                             phase='thought',
-                            state=next_obs,  # 保留完整上下文
+                            state=state_for_expand,
                             action_text=expand_thought,
                             step_kind='expand_thought',
                         )
@@ -875,7 +1316,7 @@ class PlanRollout:
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
-                        state=next_obs,  # 保留完整上下文
+                        state=state_for_expand,
                         action_text=expand_text,
                         step_kind='expand',
                         action_json=expand_action if isinstance(expand_action, dict) else None,
@@ -883,58 +1324,92 @@ class PlanRollout:
                         done=done_act,
                         err_code=None,
                         meta=None,
-                        observation=expand_obs,
+                        observation="Expand applied.",
                     )
                     logical_idx += 1
+
                 # Replay GT 轨迹（展示层）：首条加一行 Thought 串场
-                replay_list = tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []
-                first_replay = True
-                for replay in replay_list:
-                    replay_action = replay.get('action_json')
-                    replay_text = replay.get('action_text') or (json.dumps(replay_action, ensure_ascii=False) if replay_action else "")
-                    replay_obs = replay.get('observation') or obs_display
-                    if first_replay:
-                        thought_text = "Thought: The previous branch looked wrong; replaying the alternative path to recover context."
-                        first_replay = False
+                resume_list = tail_extra.get('replay', []) if isinstance(tail_extra, dict) else []
+                acc_state = _strip_replay_lines(state_after_tail or _render_state(next_obs)) or ""
+                first_resume = True
+                for resume in resume_list:
+                    resume_action = resume.get('action_json')
+                    resume_text = resume.get('action_text') or (
+                        json.dumps(resume_action, ensure_ascii=False) if resume_action else ""
+                    )
+                    resume_obs = resume.get('observation') or obs_display
+
+                    action_for_thought = resume_action if isinstance(resume_action, dict) else action_gt
+
+                    if first_resume:
+                        thought_text = _assemble_thought(
+                            "Noise has been exposed; continue with the intended steps along the correct path.",
+                            action_for_thought,
+                            None,
+                            nonce=f"rec-{logical_idx}",
+                            use_history_prefix=False,
+                            include_expect=True,
+                            include_fallback=True,
+                        )
+                        first_resume = False
                     else:
-                        thought_text = "Thought: Continue replaying the alternative path to stay aligned with the plan."
+                        thought_text = _assemble_thought(
+                            "",
+                            action_for_thought,
+                            None,
+                            nonce=f"rec-{logical_idx}",
+                            use_history_prefix=True,
+                            include_expect=True,
+                            include_fallback=True,
+                        )
+
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='thought',
-                        state=next_obs,
+                        state=acc_state or _render_state(next_obs),
                         action_text=thought_text,
-                        step_kind='replay_thought',
                     )
                     logical_idx += 1
+
+                    step_kind_resume = None
+                    if isinstance(resume_action, dict):
+                        name = str(resume_action.get("name") or "").lower()
+                        step_kind_resume = {
+                            "retrievenode": "retrieve",
+                            "hop": "hop",
+                            "intersect": "intersect",
+                            "filter": "filter",
+                            "diff": "diff",
+                            "nodefeature": "node_feature",
+                        }.get(name)
+
                     self._append_sft_record(
                         step_index=logical_idx,
                         phase='action',
-                        state=next_obs,  # 保留完整上下文
-                        action_text=replay_text,
-                        step_kind='replay',
-                        action_json=replay_action if isinstance(replay_action, dict) else None,
+                        state=acc_state or _render_state(next_obs),  # 保留 Agent 展示层上下文
+                        action_text=resume_text,
+                        step_kind=step_kind_resume,
+                        action_json=resume_action if isinstance(resume_action, dict) else None,
                         reward=0.0,
                         done=done_act,
                         err_code=None,
                         meta=None,
-                        observation=replay_obs,
+                        observation=resume_obs,
                     )
                     logical_idx += 1
 
-            self._write_step_log(
-                step_index=action_idx,
-                step=step,
-                action=action_gt,
-                thought=thought,
-                state_before=state_before_action,
-                next_state=obs_display,
-                reward=reward,
-                done=done_act,
-                info=info_after,
-            )
+                    if thought_text:
+                        acc_state = (acc_state + "\n" + thought_text).rstrip()
+                    if resume_text:
+                        acc_state = (acc_state + f"\nAction: {resume_text}").rstrip()
+                    if resume_obs:
+                        acc_state = (acc_state + f"\nObservation: {resume_obs}").rstrip()
+
+                if resume_list:
+                    last_prompt_override = acc_state
 
             obs, info, done = next_obs, info_after, done_act
-            last_prompt = next_obs  # 更新完整上下文
+            last_prompt = last_prompt_override or next_obs  # 更新完整上下文
             last_display_obs = obs_display
             self._sync_sets_from_agent()
             if done:
@@ -976,10 +1451,19 @@ class PlanRollout:
             else:
                 final_answer = ""
 
-            answer_hint = final_answer or "the derived answer"
-            finish_thought = self._wrap_thought(f"Confirm {answer_hint} and finish the task.")
             finish_step_idx = logical_idx
             finish_step = {"kind": "finish", "uid": "finish"}
+            if self._thought_mode == "recap_neutral":
+                recap_sentence = self._describe_step_context() or self._build_history_prefix()
+                finish_thought = self._wrap_thought(
+                    self._compose_recap_neutral_thought(
+                        recap_sentence,
+                        nonce=f"rec-{finish_step_idx}",
+                    )
+                )
+            else:
+                answer_hint = final_answer or "the derived answer"
+                finish_thought = self._wrap_thought(f"Confirm {answer_hint} and finish the task.")
 
             self._append_sft_record(
                 step_index=finish_step_idx,
@@ -1009,17 +1493,6 @@ class PlanRollout:
                     done=done,
                     err_code=step_info.get("err_code"),
                     observation=step_info.get("last_observation") or next_obs,
-                )
-                self._write_step_log(
-                    step_index=finish_step_idx + 1,
-                    step=finish_step,
-                    action=finish_action,
-                    thought=finish_thought,
-                    state_before=state_before_action,
-                    next_state=step_info.get("last_observation") or next_obs,
-                    reward=reward,
-                    done=done,
-                    info=step_info,
                 )
                 obs, info = next_obs, step_info
                 self._sync_sets_from_agent()
@@ -1288,7 +1761,7 @@ class PlanRollout:
     def _describe_hop(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
         rel = args.get("rel", "")
-        reverse = bool(args.get("reverse", False))
+        reverse = bool(args.get("reverse", False)) or action.get("name") == "ReverseHop"
         src_ids = args.get("src") or []
         if src_ids:
             src_preview = ", ".join(self._node_label(n) for n in src_ids[:2])
@@ -1304,6 +1777,32 @@ class PlanRollout:
         if rel_keyword and self._question_mentions(rel_keyword):
             reason = f" because the question mentions {rel_keyword}"
         return f"Follow {hint} from {src_preview} to reach {target_text}{reason}."
+
+    def _attribute_domain_hint(self, attr: Optional[str]) -> str:
+        if not attr:
+            return "relevant"
+        a = str(attr).lower()
+        if a.startswith("location") or "country" in a or "state" in a or "city" in a:
+            return "location-related"
+        if a.startswith("film") or "movie" in a:
+            return "film-related"
+        if a.startswith("sports") or "team" in a or "league" in a:
+            return "sports-related"
+        if a.startswith("people") or "person" in a:
+            return "person-related"
+        if a.startswith("organization") or "org" in a:
+            return "organization-related"
+        if a.startswith("education") or "school" in a or "university" in a:
+            return "education-related"
+        if a.startswith("music") or "song" in a:
+            return "music-related"
+        if a.startswith("date") or "year" in a or "time" in a:
+            return "time-related"
+        if a in {"name"}:
+            return "factual"
+        if a in {"id", "mid", "node_id"}:
+            return "identifier-related"
+        return "relevant"
 
     def _describe_filter(self, action: Dict[str, Any], planner_step: Optional[Dict[str, Any]]) -> str:
         args = action.get("args", {})
@@ -1321,13 +1820,15 @@ class PlanRollout:
                 )
             return f"Keep nodes in {from_text} whose identifier {op} {mid}."
         formatted_value = self._format_value(attr, value)
+        domain = self._attribute_domain_hint(attr)
         goal = ""
         if planner_step:
             produces = planner_step.get("produces")
             if produces:
                 target = self._target_label_for_produces(produces, None)
                 goal = f" to refine {target}"
-        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}{goal}."
+        expect = f" Expect the candidates to become more focused based on {domain} attributes."
+        return f"Filter {from_text} keeping nodes where {attr} {op} {formatted_value}{goal}.{expect}"
 
     def _describe_order(self, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
@@ -1338,7 +1839,9 @@ class PlanRollout:
         reason = ""
         if attr and attr.lower() in (self._question_hint or "").lower():
             reason = " so the attribute mentioned in the question surfaces early"
-        return f"Sort {from_text} by {attr} in {direction} order{reason}."
+        domain = self._attribute_domain_hint(attr)
+        expect = f" Expect the candidates to become more focused based on {domain} attributes."
+        return f"Sort {from_text} by {attr} in {direction} order{reason}.{expect}"
 
     def _describe_topk(self, action: Dict[str, Any]) -> str:
         args = action.get("args", {})
@@ -1376,7 +1879,9 @@ class PlanRollout:
         reason = ""
         if attr_hint and self._question_mentions(attr_hint):
             reason = f" because the question asks about {attr_hint}"
-        return f"Read {attr_text} from {labels} to surface concrete facts{reason}."
+        domain = self._attribute_domain_hint(attr)
+        expect = f" Expect to surface some {domain} attributes from the target nodes."
+        return f"Read {attr_text} from {labels} to surface concrete facts{reason}.{expect}"
 
     def _lowercase_leading_word(self, text: str) -> str:
         for idx, ch in enumerate(text):
@@ -1429,8 +1934,22 @@ class PlanRollout:
     ) -> None:
         state_text = self._stringify_state(state)
         action_text_out = action_text
-        action_json_out = action_json
+        action_json_out = copy.deepcopy(action_json) if action_json is not None else None
         observation_text = self._stringify_state(observation) if observation is not None else None
+
+        # 若是 RetrieveNode 且存在展示用 keyword，则写盘时改为可读文本，不影响执行时的 MID。
+        if (
+            isinstance(action_json_out, dict)
+            and (action_json_out.get("name") or "").strip() == "RetrieveNode"
+        ):
+            disp_kw = action_json_out.pop("_display_keyword", None)
+            if disp_kw:
+                try:
+                    args = action_json_out.setdefault("args", {})
+                    args["keyword"] = disp_kw
+                    action_text_out = json.dumps(action_json_out, ensure_ascii=False)
+                except Exception:
+                    pass
 
         if self.alias_view is not None:
             try:
@@ -1463,6 +1982,7 @@ class PlanRollout:
             "step_index": step_index,
             "phase": phase,
             "state": state_text,
+            "state_linear": state_text,
             "action": action_text_out,
         }
         if self._plan_step_total > 0:
@@ -1590,13 +2110,11 @@ class PlanRollout:
                 return None
             name = fetch_name(self.agent.gfunc, anchor_id)
             self.sets[produces] = [anchor_id]
-            if self._retrieve_use_mid:
-                args_payload: Dict[str, Any] = {"keyword": anchor_id}
-                if name and name != anchor_id:
-                    args_payload["display"] = name
-            else:
-                args_payload = {"keyword": name or anchor_id}
-            return {"name": "RetrieveNode", "args": args_payload}
+            # 生成 Retrieve 时仅用 keyword，不附带 display。keyword 优先用名称，否则用 anchor_id。
+            disp = name or anchor_id
+            args_payload = {"keyword": anchor_id if self._retrieve_use_mid else disp}
+            # 记录一个展示用的 keyword，写出 SFT 时替换成名称但执行仍用 MID。
+            return {"name": "RetrieveNode", "args": args_payload, "_display_keyword": disp}
 
         if kind == "hop":
             hop_cfg = step.get("hop") or {}
@@ -1663,9 +2181,10 @@ class PlanRollout:
                 len(src_nodes),
                 len(dest_nodes),
             )
+            hop_name = "ReverseHop" if reverse else "ForwardHop"
             return {
-                "name": "Hop",
-                "args": {"src": src_for_action, "rel": rel, "k": k, "reverse": reverse},
+                "name": hop_name,
+                "args": {"src": src_for_action, "rel": rel, "k": k},
             }
 
         if kind == "sort":
@@ -1790,10 +2309,42 @@ class PlanRollout:
             sentences.append(self._ensure_sentence(base))
         return " ".join(sentences)
 
-    def _generate_thought(self, step: Dict[str, Any], action: Dict[str, Any], next_step: Optional[Dict[str, Any]] = None) -> str:
+    def _neutral_thought_sentence(self, *, nonce: str) -> str:
+        if not self._include_thought_nonce:
+            return "I should decide the next action based on the current context."
+        token = hashlib.sha1(f"{self.qid}|{nonce}".encode("utf-8")).hexdigest()[:8]
+        # Keep the nonce in the same sentence so GraphAgent thought sanitization
+        # doesn't drop it during sentence selection.
+        return f"I should decide the next action based on the current context [t={token}]."
+
+    def _compose_recap_neutral_thought(self, recap_sentence: str, *, nonce: str) -> str:
+        sentences: List[str] = []
+        if recap_sentence:
+            sentences.append(self._ensure_sentence(recap_sentence))
+        sentences.append(self._ensure_sentence(self._neutral_thought_sentence(nonce=nonce)))
+        return " ".join([s for s in sentences if s]).strip()
+
+    def _generate_thought(
+        self,
+        step: Dict[str, Any],
+        action: Dict[str, Any],
+        next_step: Optional[Dict[str, Any]] = None,
+        *,
+        nonce: Optional[str] = None,
+    ) -> str:
         name = action.get("name")
         text: Optional[str] = None
         context_hint = self._describe_step_context()
+        if self._thought_mode == "recap_neutral":
+            recap_sentence = context_hint or self._build_history_prefix()
+            combined = self._compose_recap_neutral_thought(
+                recap_sentence,
+                nonce=nonce or f"hist-{len(self._history_summaries)}",
+            )
+            self._history_summaries.append(
+                self._ensure_sentence("I should decide the next action based on the current context")
+            )
+            return combined
         if name == "RetrieveNode":
             text = self._describe_retrieve(action, step)
         elif name == "Hop":
@@ -1833,7 +2384,7 @@ class PlanRollout:
         alt_rel = noise_meta.get("relation")
         alt_feat = noise_meta.get("feature")
         # Only proceed if we have an alternative signal
-        if name == "Hop":
+        if name in {"Hop", "ForwardHop", "ReverseHop"}:
             rel_gt = args.get("rel")
             if not alt_rel or not rel_gt or alt_rel == rel_gt:
                 return None
@@ -1856,13 +2407,11 @@ class PlanRollout:
         if not name:
             return None
         args = action.get("args", {}) or {}
-        if name == "Hop":
+        if name in {"Hop", "ForwardHop", "ReverseHop"}:
             rel = args.get("rel") or ""
-            direction = self._relation_direction_hint(rel)
+            direction = self._relation_direction_hint(rel) or "relevant"
             next_attr = self._next_attr_hint(next_step)
-            core = f"Expect to expand via {rel}"
-            if direction:
-                core += f" into {direction} neighbors"
+            core = f"Expect to expand into {direction} neighbors"
             if next_attr:
                 core += f" and surface context for later checks on {next_attr}"
             else:
@@ -1893,7 +2442,7 @@ class PlanRollout:
     def _build_fallback(self, name: Optional[str], action: Dict[str, Any]) -> Optional[str]:
         if not name:
             return None
-        if name in {"Hop", "Filter", "OrderBy", "TopK"}:
+        if name in {"Hop", "ForwardHop", "ReverseHop", "Filter", "OrderBy", "TopK"}:
             return "If this step is empty or looks off, I will Expand back to the previous step and try another path."
         return None
 
@@ -1944,91 +2493,53 @@ class PlanRollout:
             self._question_dir = qdir
         return self._question_dir
 
-    def _write_step_log(
-        self,
-        *,
-        step_index: int,
-        step: Dict[str, Any],
-        action: Dict[str, Any],
-        thought: str,
-        state_before: Any,
-        next_state: Any,
-        reward: float,
-        done: bool,
-        info: Dict[str, Any],
-    ) -> None:
+    def _write_full_log(self, records: list[dict]) -> None:
+        """按 JSONL 顺序输出文本日志，每条记录一个文件，避免跳步。"""
         qdir = self._ensure_question_dir()
         if qdir is None:
             return
-        fname = qdir / f"step_{step_index:03d}.txt"
-        nice_thought = thought
-        if isinstance(nice_thought, str) and nice_thought.lower().startswith("thought:"):
-            nice_thought = nice_thought[len("thought:"):].lstrip()
-        if nice_thought:
-            nice_thought = f"Thought: {nice_thought}"
-        else:
-            nice_thought = "Thought: "
-        lines = [
-            f"Question: {self.question}",
-            f"Step index: {step_index}",
-            f"Step uid: {step.get('uid')}",
-            f"Step kind: {step.get('kind')}",
-            "",
-            nice_thought,
-            f"Action: {json.dumps(action, ensure_ascii=False)}",
-            "",
-            "State before:",
-            state_before if isinstance(state_before, str) else json.dumps(state_before, ensure_ascii=False, indent=2),
-            "",
-            "Next state:",
-            next_state if isinstance(next_state, str) else json.dumps(next_state, ensure_ascii=False, indent=2),
-            "",
-            f"Reward: {reward}",
-            f"Done: {done}",
-            f"Err code: {info.get('err_code')}",
-            f"Phase after: {info.get('phase')}",
-        ]
-        fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
-
-    def _write_full_transcript(self) -> None:
-        """Dump a human-friendly transcript for the whole question (包含噪声链/Expand)."""
-        qdir = self._ensure_question_dir()
-        if qdir is None or not self.records:
-            return
-        path = qdir / "full_trace.txt"
-
-        def _safe_json(obj: Any) -> str:
+        # 清理旧的逐步日志
+        for old in qdir.glob("step_*.txt"):
             try:
-                return json.dumps(obj, ensure_ascii=False)
+                old.unlink()
             except Exception:
-                return str(obj)
+                pass
 
-        lines: List[str] = [f"QID: {self.qid}", f"Question: {self.question}", ""]
-        records = sorted(self.records, key=lambda r: (r.get("step_index", -1), str(r.get("phase"))))
-        for rec in records:
-            idx = rec.get("step_index")
-            phase = rec.get("phase")
-            kind = rec.get("step_kind")
-            lines.append(f"Step {idx} [{phase}] kind={kind}")
-            state = rec.get("state") or ""
-            if state:
-                lines.append("State:")
-                lines.append(str(state))
-            action = rec.get("action") or ""
-            if phase == "action" and isinstance(rec.get("action_json"), dict):
-                action = _safe_json(rec.get("action_json"))
-            label = "Thought" if phase == "thought" else "Action"
-            lines.append(f"{label}: {action}")
-            if phase == "action":
-                if "reward" in rec:
-                    lines.append(f"Reward: {rec.get('reward')}")
-                if "done" in rec:
-                    lines.append(f"Done: {rec.get('done')}")
-                if "err_code" in rec:
-                    lines.append(f"Err code: {rec.get('err_code')}")
-            lines.append("-" * 40)
-
-        path.write_text("\n".join(str(l) for l in lines).rstrip() + "\n", encoding="utf-8")
+        ordered = sorted(records, key=lambda r: (int(r.get("step_index", 0)), str(r.get("phase", ""))))
+        for rec in ordered:
+            step_idx = int(rec.get("step_index", 0))
+            phase = str(rec.get("phase") or "")
+            fname = qdir / f"step_{step_idx:03d}_{phase}.txt"
+            lines: list[str] = [
+                f"Question: {self.question}",
+                f"QID: {self.qid}",
+                f"Step index: {step_idx}",
+                f"Phase: {phase}",
+                f"Step kind: {rec.get('step_kind')}",
+                "",
+                "State:",
+            ]
+            state = rec.get("state_linear") or rec.get("state")
+            lines.append(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False, indent=2))
+            lines.append("")
+            lines.append("Action:")
+            action = rec.get("action")
+            lines.append(action if isinstance(action, str) else json.dumps(action, ensure_ascii=False))
+            obs = rec.get("observation")
+            if obs is not None:
+                lines.append("")
+                lines.append("Observation:")
+                lines.append(obs if isinstance(obs, str) else json.dumps(obs, ensure_ascii=False))
+            reward = rec.get("reward")
+            if reward is not None:
+                lines.append(f"Reward: {reward}")
+            done = rec.get("done")
+            if done is not None:
+                lines.append(f"Done: {bool(done)}")
+            err = rec.get("err_code")
+            if err is not None:
+                lines.append(f"Err code: {err}")
+            fname.write_text("\n".join(str(line) for line in lines) + "\n", encoding="utf-8")
 
     def _write_record_logs(self) -> None:
         """为每条 record 生成单独的文本，方便逐步对照 JSONL。"""
@@ -2056,7 +2567,7 @@ class PlanRollout:
                 lines.append(f"Plan step total: {rec.get('plan_step_total')}")
             lines.append("")
             lines.append("State:")
-            lines.append(str(rec.get("state") or ""))
+            lines.append(str(rec.get("state_linear") or rec.get("state") or ""))
             lines.append("")
             label = "Thought" if phase == "thought" else "Action"
             action_line = rec.get("action")
@@ -2098,6 +2609,11 @@ def main() -> None:
         "--hide-plan-in-prompt",
         action="store_true",
         help="Suppress planner stage progress/hints in rendered prompts while keeping the planner active.",
+    )
+    parser.add_argument(
+        "--enforce-duplicate-thought",
+        action="store_true",
+        help="Keep GraphAgent duplicate-thought validation (may introduce reflection prompts). Default disables it for rollouts.",
     )
     parser.add_argument(
         "--schema-alias-modes",
@@ -2354,7 +2870,13 @@ def main() -> None:
             "skip_graph_prob": 0.0,  # 仅注入，不伪造
             "rel_synonyms_file": "tot/ontology/fb_synonyms.jsonl",
         }
-    agent = build_agent(args.dataset_name, data_dir, hide_plan_hints=args.hide_plan_in_prompt, noise_profile=noise_profile)
+    agent = build_agent(
+        args.dataset_name,
+        data_dir,
+        hide_plan_hints=args.hide_plan_in_prompt,
+        noise_profile=noise_profile,
+        allow_duplicate_thought=not bool(args.enforce_duplicate_thought),
+    )
     if args.plan_retrieve_use_mid:
         setattr(agent.args, "plan_retrieve_use_mid", True)
     env = GraphAgentEnv(
@@ -2560,17 +3082,21 @@ def main() -> None:
                                 if evt.get("err_code")
                             }
                         ),
+                        # Keep full per-step payloads (including evidence snapshots) for debugging.
                         "warning_steps": [
-                            {
-                                "step_index": evt.get("step_index"),
-                                "phase": evt.get("phase"),
-                                "err_code": evt.get("err_code"),
-                            }
+                            {k: v for k, v in (evt or {}).items() if v is not None}
                             for evt in rollout.warning_events
+                            if isinstance(evt, dict)
                         ],
                     }
                 )
                 continue
+
+            # 额外输出文本日志，按 JSONL 顺序写在 steps.txt
+            try:
+                rollout._write_full_log(rollout.records)
+            except Exception:
+                pass
 
             for rec in rollout.records:
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")

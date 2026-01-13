@@ -98,7 +98,7 @@ class ChatHFWrapper:
         tokenizer: Optional[AutoTokenizer] = None,        # ★ 允许外部注入
         dtype: str = "auto",
         device_map: str = "auto",
-        max_new_tokens: int = 256,
+        max_new_tokens: int = 1000,
         load_in_4bit: bool = False,
         trust_remote_code: bool = True,
         lora_dir: Optional[str] = None,
@@ -121,6 +121,21 @@ class ChatHFWrapper:
         self.do_sample = os.getenv("TOT_DO_SAMPLE", "0") == "1"
         self.temperature = float(os.getenv("TOT_TEMPERATURE", "0.7"))
         self.top_p = float(os.getenv("TOT_TOP_P", "0.95"))
+        # Optional: toggle Qwen-style "thinking" in chat template if supported by tokenizer.
+        # Priority: TOT_ENABLE_THINKING > QWEN_ENABLE_THINKING > default ON.
+        thinking_env = os.getenv("TOT_ENABLE_THINKING")
+        if thinking_env is None:
+            thinking_env = os.getenv("QWEN_ENABLE_THINKING")
+        if thinking_env is None:
+            self.enable_thinking = True
+        else:
+            self.enable_thinking = str(thinking_env).strip().lower() in {"1", "true", "yes", "y", "on"}
+        # Default generation length (override with env var if needed).
+        # Priority: env TOT_MAX_NEW_TOKENS > ctor max_new_tokens.
+        try:
+            self.max_new_tokens = int(os.getenv("TOT_MAX_NEW_TOKENS", str(max_new_tokens)))
+        except Exception:
+            self.max_new_tokens = int(max_new_tokens)
 
         # 注意力实现（自动检测 FA2）
         self.attn_impl = _auto_pick_attn_impl()
@@ -246,7 +261,8 @@ class ChatHFWrapper:
         except Exception:
             pass
 
-        self.max_new_tokens = max_new_tokens
+        # (already set above; keep assignment for backward-compat if code path changes)
+        self.max_new_tokens = int(self.max_new_tokens)
 
         # 可选：把合并后的整模落盘（只有在成功 merge 时才执行）
         if save_merged_to and merged_ok:
@@ -350,7 +366,7 @@ class ChatHFWrapper:
         在 token 级做滑窗软截断（默认 16k）：保留前 TOT_CLIP_HEAD + 末尾剩余，确保总长 ≤ 预算。
         - 预算 = min(TOT_CLIP_PROMPT_TOKENS, 模型ctx) - guard_tokens
         环境变量：
-          * TOT_CLIP_PROMPT_TOKENS  (默认 16384)
+          * TOT_CLIP_PROMPT_TOKENS  (默认 32768)
           * TOT_CLIP_HEAD           (默认 2048；最多占预算一半)
           * TOT_GEN_GUARD_TOKENS    (默认 max_new_tokens + 64)
         """
@@ -359,7 +375,7 @@ class ChatHFWrapper:
         except Exception:
             return ids
 
-        budget_env = int(os.getenv("TOT_CLIP_PROMPT_TOKENS", "16384"))
+        budget_env = int(os.getenv("TOT_CLIP_PROMPT_TOKENS", "32768"))
         model_ctx = self._model_ctx_len(mdl)
         budget_total = max(1024, min(budget_env, model_ctx))
         max_prompt_tokens = max(512, budget_total - max(0, int(guard_tokens)))
@@ -403,16 +419,40 @@ class ChatHFWrapper:
             except Exception:
                 device = torch.device("cpu")
 
+        # Some tokenizers (e.g., Qwen) support enable_thinking=... to toggle <think> blocks.
+        # Keep a safe fallback for tokenizers that do not accept this kwarg.
+        template_kw = dict(add_generation_prompt=add_generation_prompt)
+        if getattr(self, "enable_thinking", None) is not None:
+            template_kw["enable_thinking"] = bool(self.enable_thinking)
+
         try:
-            ids = self.tok.apply_chat_template(
-                messages,
-                add_generation_prompt=add_generation_prompt,
-                return_tensors="pt"
-            ).to(device)
+            try:
+                ids = self.tok.apply_chat_template(
+                    messages,
+                    return_tensors="pt",
+                    **template_kw,
+                ).to(device)
+            except TypeError as e:
+                # Retry without enable_thinking for older tokenizers.
+                if "enable_thinking" in str(e) and "enable_thinking" in template_kw:
+                    template_kw.pop("enable_thinking", None)
+                    ids = self.tok.apply_chat_template(
+                        messages,
+                        return_tensors="pt",
+                        **template_kw,
+                    ).to(device)
+                else:
+                    raise
         except TypeError:
-            text = self.tok.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=add_generation_prompt
-            )
+            # Older apply_chat_template signatures: use tokenize=False path.
+            try:
+                text = self.tok.apply_chat_template(messages, tokenize=False, **template_kw)
+            except TypeError as e:
+                if "enable_thinking" in str(e) and "enable_thinking" in template_kw:
+                    template_kw.pop("enable_thinking", None)
+                    text = self.tok.apply_chat_template(messages, tokenize=False, **template_kw)
+                else:
+                    raise
             ids = self.tok(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
 
         # 可选：滑窗软截断
@@ -525,6 +565,3 @@ class ChatHFWrapper:
         # 回收局部
         del ids, attn_mask, out
         return reply
-
-
-

@@ -15,13 +15,15 @@ os.environ.setdefault(
 # auto：仅当碎片 > 6GB 或 碎片率 > 40% 时清理
 os.environ.setdefault("TOT_CUDA_GC", "auto")
 
-# === 16k 滑窗软截断的默认环境参数（可被外部覆盖） ===
-os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "16384")  # 总上下文预算
+# === 32k 滑窗软截断的默认环境参数（可被外部覆盖） ===
+os.environ.setdefault("TOT_CLIP_PROMPT_TOKENS", "32768")  # 总上下文预算
 os.environ.setdefault("TOT_CLIP_HEAD", "2048")            # 前缀保留
 # os.environ.setdefault("TOT_GEN_GUARD_TOKENS", "1024")   # 若需固定可开启
 
 import json
+import re
 from typing import Tuple, Dict, Any, List, Optional
+import random
 import argparse
 import logging
 import jsonlines
@@ -234,6 +236,18 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
     if not os.path.isfile(qa_file):
         raise FileNotFoundError(f"QA file not found: {qa_file}")
 
+    def _is_graphquestions_list(obj):
+        """GraphQuestions format: a JSON list of dicts with keys like qid/question/answer/sparql_query."""
+        return (
+            isinstance(obj, list)
+            and obj
+            and isinstance(obj[0], dict)
+            and "qid" in obj[0]
+            and "question" in obj[0]
+            and ("sparql_query" in obj[0] or "s_expression" in obj[0])
+            and ("answer" in obj[0] or "answers" in obj[0])
+        )
+
     def _is_cwq_array(obj):
         return (
             isinstance(obj, list)
@@ -243,12 +257,28 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
             and ("ID" in obj[0] or "qid" in obj[0])
         )
 
+    def _is_webqsp_root(obj):
+        """WebQSP original format: {"Questions":[{"QuestionId","RawQuestion","Parses":[{"Sparql","Answers":...}, ...]}, ...]}"""
+        if not isinstance(obj, dict):
+            return False
+        qs = obj.get("Questions")
+        if not (isinstance(qs, list) and qs and isinstance(qs[0], dict)):
+            return False
+        return ("QuestionId" in qs[0]) and ("RawQuestion" in qs[0] or "ProcessedQuestion" in qs[0])
+
+    def _is_webqsp_list(obj):
+        """Some local dumps store WebQSP as a JSON list of question dicts."""
+        if not (isinstance(obj, list) and obj and isinstance(obj[0], dict)):
+            return False
+        return ("QuestionId" in obj[0]) and ("RawQuestion" in obj[0] or "ProcessedQuestion" in obj[0])
+
     def _normalize_answers(ans):
         if not ans:
             return []
         if isinstance(ans, list):
             if ans and isinstance(ans[0], dict):
                 out = []
+                seen = set()
                 for a in ans:
                     if not isinstance(a, dict):
                         v = str(a).strip()
@@ -257,20 +287,107 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
                             a.get("answer")
                             or a.get("value")
                             or a.get("text")
+                            or a.get("EntityName")
+                            or a.get("AnswerArgument")
+                            or a.get("entity_name")
+                            or a.get("answer_argument")
                             or ""
                         )
                         v = str(v).strip()
-                    if v:
-                        out.append(v)
+                    if not v:
+                        continue
+                    key = " ".join(v.lower().split())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(v)
                 return out
             return [str(x).strip() for x in ans if str(x).strip()]
         return [str(ans).strip()]
+
+    def _pick_webqsp_sparql(parses: List[Dict[str, Any]]) -> str:
+        for p in parses or []:
+            if not isinstance(p, dict):
+                continue
+            s = p.get("Sparql") or p.get("sparql") or p.get("SPARQL") or ""
+            s = str(s).strip()
+            if s:
+                return s
+        return ""
+
+    def _preprocess_graphquestions_sparql(sparql: str) -> str:
+        """
+        GraphQuestions SPARQL often uses:
+          - PREFIX : <http://rdf.freebase.com/ns/>
+          - VALUES ?xN { :m.xxx } anchors
+
+        Our sql2linear pipeline recognizes ns:m.xxx constants better than VALUES-bound vars.
+        So we:
+          1) Rewrite ':' FB namespace prefix to 'ns:' (only when preceded by whitespace)
+          2) Inline single-MID VALUES bindings by substituting the var with ns:m.xxx and removing the VALUES line
+        """
+        if not sparql:
+            return ""
+        s = str(sparql)
+        # Normalize Freebase namespace prefix name.
+        s = re.sub(
+            r"PREFIX\s+:\s*<http://rdf\.freebase\.com/ns/>",
+            "PREFIX ns: <http://rdf.freebase.com/ns/>",
+            s,
+            flags=re.I,
+        )
+        # Replace occurrences like " :m.abc" / " :type.object.type" with " ns:m.abc" / " ns:type.object.type".
+        s = re.sub(r"(\s):([A-Za-z0-9_.\\-]+)", r"\\1ns:\\2", s)
+
+        # Extract single-MID VALUES bindings.
+        vals: Dict[str, str] = {}
+        for m in re.finditer(
+            r"VALUES\s+(\?\w+)\s*\{\s*ns:(m\.[0-9A-Za-z_\\-]+)\s*\}",
+            s,
+            flags=re.I,
+        ):
+            vals[m.group(1)] = f"ns:{m.group(2)}"
+
+        if not vals:
+            return s
+
+        # Drop VALUES lines (they are now inlined as constants).
+        s = re.sub(
+            r"^\s*VALUES\s+\?\w+\s*\{\s*ns:m\.[0-9A-Za-z_\\-]+\s*\}\s*$",
+            "",
+            s,
+            flags=re.I | re.M,
+        )
+        # Substitute vars with constants (token-aware).
+        for var, const in vals.items():
+            s = re.sub(
+                rf"(?<![A-Za-z0-9_]){re.escape(var)}(?![A-Za-z0-9_])",
+                const,
+                s,
+            )
+        return s
 
     qa_pairs: List[Dict[str, Any]] = []
     try:
         with open(qa_file, "r", encoding="utf-8") as f:
             raw = json.load(f)
-            if _is_cwq_array(raw):
+            if _is_graphquestions_list(raw):
+                for i, o in enumerate(raw):
+                    if not isinstance(o, dict):
+                        continue
+                    qid = o.get("qid") or o.get("ID") or f"graphquestions_{i}"
+                    question = (o.get("question") or "").strip()
+                    ans_raw = o.get("answer") or o.get("answers")
+                    sparql_raw = o.get("sparql_query") or o.get("sparql") or o.get("SPARQL") or ""
+                    qa_pairs.append(
+                        {
+                            "qid": qid,
+                            "question": question,
+                            "answer": _normalize_answers(ans_raw),
+                            "sparql": _preprocess_graphquestions_sparql(sparql_raw),
+                        }
+                    )
+            elif _is_cwq_array(raw):
                 for i, o in enumerate(raw):
                     qid = o.get("ID") or o.get("qid") or f"cwq_{i}"
                     question = (o.get("question") or "").strip()
@@ -299,6 +416,44 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
                             "sparql": o.get("sparql"),
                         }
                     )
+            elif _is_webqsp_root(raw):
+                for i, q in enumerate(raw.get("Questions") or []):
+                    if not isinstance(q, dict):
+                        continue
+                    qid = q.get("QuestionId") or q.get("qid") or f"webqsp_{i}"
+                    question = (q.get("RawQuestion") or q.get("ProcessedQuestion") or "").strip()
+                    parses = q.get("Parses") or []
+                    ans_raw = []
+                    for p in parses:
+                        if isinstance(p, dict):
+                            ans_raw.extend(p.get("Answers") or [])
+                    qa_pairs.append(
+                        {
+                            "qid": qid,
+                            "question": question,
+                            "answer": _normalize_answers(ans_raw),
+                            "sparql": _pick_webqsp_sparql(parses),
+                        }
+                    )
+            elif _is_webqsp_list(raw):
+                for i, q in enumerate(raw):
+                    if not isinstance(q, dict):
+                        continue
+                    qid = q.get("QuestionId") or q.get("qid") or f"webqsp_{i}"
+                    question = (q.get("RawQuestion") or q.get("ProcessedQuestion") or "").strip()
+                    parses = q.get("Parses") or []
+                    ans_raw = []
+                    for p in parses:
+                        if isinstance(p, dict):
+                            ans_raw.extend(p.get("Answers") or [])
+                    qa_pairs.append(
+                        {
+                            "qid": qid,
+                            "question": question,
+                            "answer": _normalize_answers(ans_raw),
+                            "sparql": _pick_webqsp_sparql(parses),
+                        }
+                    )
             else:
                 with jsonlines.open(qa_file, "r") as r:
                     for obj in r:
@@ -307,6 +462,14 @@ def _load_qa_pairs(args) -> List[Dict[str, Any]]:
         with jsonlines.open(qa_file, "r") as r:
             for obj in r:
                 qa_pairs.append(obj)
+    # 可选：固定种子随机抽样，便于快速子集评估
+    sample_size = getattr(args, "sample_size", None)
+    if sample_size and sample_size > 0 and len(qa_pairs) > sample_size:
+        total = len(qa_pairs)
+        seed = getattr(args, "sample_seed", 42)
+        rng = random.Random(seed)
+        qa_pairs = rng.sample(qa_pairs, sample_size)
+        logging.info("Sampled %d QA pairs (seed=%s) from total %d", sample_size, seed, total)
     return qa_pairs
 
 
@@ -421,6 +584,10 @@ def main():
                     help="数据集目录（含 graph.json 与 data.json）; 默认 tot/data/<dataset>")
     ap.add_argument("--qa_file", default=None,
                     help="QA 文件路径。支持 jsonlines(一行一个对象) 或 CWQ 的 JSON 数组。")
+    ap.add_argument("--sample_size", type=int, default=None,
+                    help="可选：固定种子随机抽样 N 条 QA 运行（默认全量）")
+    ap.add_argument("--sample_seed", type=int, default=42,
+                    help="随机抽样的种子（配合 --sample_size）")
     ap.add_argument("--cwq_eval_from_sparql", action="store_true",
                     help="当样本没有 answers 字段时，用样本的 sparql 到 Freebase 端点查询得到 gold。")
     ap.add_argument("--cwq-data-repo",
@@ -930,6 +1097,7 @@ def main():
             and bool(sparql_text)
         )
         pipeline_output = None
+        pipeline_error: Optional[Exception] = None
         bundle: Optional[Dict[str, Any]] = None
         inject_strong_fn: Optional[Any] = None
 
@@ -944,11 +1112,83 @@ def main():
                 )
             except Exception as e:
                 pipeline_output = None
+                pipeline_error = e
+                linear_fail_policy = os.getenv("TOT_LINEAR_CWQ_FAIL_POLICY", "noplan").strip().lower()
+                if args.planner == "linear-cwq":
+                    if linear_fail_policy in {"skip", "0", "false", "no"}:
+                        action = "skip"
+                    elif linear_fail_policy in {"strong", "fallback"}:
+                        action = "fallback to strong planner"
+                    else:
+                        action = "run without plan"
+                else:
+                    action = "fallback to strong planner"
                 logging.warning(
-                    "sql2linear pipeline failed for qid=%s; fallback to strong planner: %s",
+                    "sql2linear pipeline failed for qid=%s; %s: %s",
                     qid,
+                    action,
                     e,
-                    exc_info=True,
+                    exc_info=(args.planner != "linear-cwq"),
+                )
+
+        # linear-cwq 模式：优先 sql2linear_pipeline；失败时默认“无 plan 继续跑”（用 max_steps）。
+        # 可用环境变量 TOT_LINEAR_CWQ_FAIL_POLICY 控制：
+        #   - noplan (默认): 继续跑，但 plan_linear 为空
+        #   - skip: 写入 skipped 结果并跳过该题
+        #   - strong: 回退到 strong planner
+        if pipeline_output is None and args.planner == "linear-cwq":
+            reason = "missing_sparql" if not sparql_text else "sql2linear_failed"
+            linear_fail_policy = os.getenv("TOT_LINEAR_CWQ_FAIL_POLICY", "noplan").strip().lower()
+            if linear_fail_policy in {"skip", "0", "false", "no"}:
+                logger.warning("Skip qid=%s : planner=linear-cwq and %s", qid, reason)
+                stats["halted"] += 1
+                err_result = {
+                    "qid": qid,
+                    "question": question,
+                    "model_answer": None,
+                    "gt_answer": gt_answer,
+                    "finished": False,
+                    "skipped": True,
+                    "error": reason,
+                    "error_detail": (str(pipeline_error) if pipeline_error else ""),
+                    "gpt4_score": 0.0,
+                    "rouge_l": 0.0,
+                }
+                outputs.append(err_result)
+                stats["score_sum"] += 0.0
+                try:
+                    _upsert_jsonl_atomic(args.save_file, err_result)
+                except Exception as e2:
+                    logger.error("Upsert to %s failed for qid=%s: %s", args.save_file, qid, e2)
+                try:
+                    planner_logger.removeHandler(list_handler)
+                except Exception:
+                    pass
+                continue
+            if linear_fail_policy in {"strong", "fallback"}:
+                # 交给后续逻辑触发 strong planner
+                pass
+            else:
+                # 默认：无 plan 继续跑
+                try:
+                    bundle = bundle or {
+                        "linear": [],
+                        "resolved_entities": {},
+                        "planner": "linear-cwq",
+                        "error": reason,
+                        "error_detail": (str(pipeline_error) if pipeline_error else ""),
+                    }
+                    pipeline_output = SimpleNamespace(
+                        plan_text=f"(linear-cwq) {reason}; running without plan (max_steps={args.max_steps})",
+                        L2_native_plan_text="",
+                    )
+                except Exception:
+                    bundle = bundle or {"linear": [], "resolved_entities": {}}
+                    pipeline_output = object()
+                logger.warning(
+                    "planner=linear-cwq: %s for qid=%s; continue with empty plan_linear",
+                    reason,
+                    qid,
                 )
 
         if pipeline_output is None:
@@ -968,6 +1208,55 @@ def main():
         assert bundle is not None, "Planner bundle should not be None at this point."
         agent.plan_linear = bundle.get("linear", [])
         agent.entity_hint = bundle.get("resolved_entities", {}) or {}
+
+        # Strict starting-id(anchor pool) retrieve mode: if pool is empty, skip this question.
+        try:
+            strict_anchor = bool(getattr(agent, "retrieve_anchor_pool", False))
+        except Exception:
+            strict_anchor = False
+        if strict_anchor:
+            anchors = []
+            seen = set()
+            for step_obj in list(agent.plan_linear or []):
+                if not isinstance(step_obj, dict):
+                    continue
+                if str(step_obj.get("kind") or "").lower() != "retrieve":
+                    continue
+                spec = step_obj.get("retrieve") or {}
+                if not isinstance(spec, dict):
+                    continue
+                aid = spec.get("anchor_id")
+                if not aid:
+                    continue
+                try:
+                    mid = agent._normalize_mid(str(aid))
+                except Exception:
+                    mid = str(aid)
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                anchors.append(mid)
+            if not anchors:
+                logger.warning("Skip qid=%s : starting-id(anchor pool) is empty", qid)
+                stats["halted"] += 1
+                err_result = {
+                    "qid": qid,
+                    "question": question,
+                    "model_answer": None,
+                    "gt_answer": gt_answer,
+                    "finished": False,
+                    "skipped": True,
+                    "error": "anchor_pool_empty",
+                    "gpt4_score": 0.0,
+                    "rouge_l": 0.0,
+                }
+                outputs.append(err_result)
+                stats["score_sum"] += 0.0
+                try:
+                    _upsert_jsonl_atomic(args.save_file, err_result)
+                except Exception as e2:
+                    logger.error("Upsert to %s failed for qid=%s: %s", args.save_file, qid, e2)
+                continue
 
         # 在 driver 里已尝试注入；此处仅在尚未注入时再注入一次（去重）
         if not getattr(agent, "_planner_injected", False):
@@ -1094,13 +1383,32 @@ def main():
                             fp.write(readable_report)
                     except Exception as e:
                         logger.error("Write analysis text failed for qid=%s: %s", qid, e)
+                    # Structured trace for offline SFT/DPO synthesis (full prompts + full observations).
+                    if hasattr(analytics_obj, "export_trace"):
+                        trace_path = os.path.join(log_dir, f"{qid}_trace.json")
+                        try:
+                            trace = analytics_obj.export_trace()
+                            with open(trace_path, "w", encoding="utf-8") as fp:
+                                json.dump(trace, fp, ensure_ascii=False)
+                        except Exception as e:
+                            logger.error("Write trace failed for qid=%s: %s", qid, e)
 
-        if not agent.is_finished():
+        finished = agent.is_finished()
+        if not finished:
             stats["halted"] += 1
 
-        stats["score_sum"] += agent.get_score()
+        # 约束：未 Finish 的样本一律记 0 分，避免 “空答案但判对” 污染统计
+        gpt4s_raw = agent.get_score()
+        gpt4s = gpt4s_raw if finished else 0.0
+        stats["score_sum"] += gpt4s
         ref_answer = gt_answer  # 可能是 str 或 list[str]
         model_answer = agent.answer
+        steps_used = getattr(agent, "total_steps", None)
+        steps_total = getattr(agent, "max_steps", None)
+        steps_progress = (
+            f"{steps_used}/{steps_total}" if steps_used is not None and steps_total is not None else None
+        )
+        is_fallback = bool(getattr(agent, "final_guess_used", False))
 
         def _best_rouge(refs, pred):
             if isinstance(refs, (list, tuple, set)):
@@ -1113,14 +1421,16 @@ def main():
             logger.error(f"QID={qid}: Rouge-L failed: {e}")
             rouge = 0.0
 
-        gpt4s = agent.get_score()  # GraphAgent 内已兼容 gold 列表
-
         result = {
             "qid": qid,
             "question": question,
             "model_answer": agent.answer,
             "gt_answer": gt_answer,
-            "finished": agent.is_finished(),
+            "finished": finished,
+            "steps_used": steps_used,
+            "max_steps": steps_total,
+            "steps_progress": steps_progress,
+            "is_fallback": is_fallback,
             "gpt4_score": gpt4s,
             "rouge_l": rouge,
         }

@@ -55,17 +55,20 @@ def test_render_prompt_question_moved_to_top():
 
             return DummyMsgs()
 
-    dummy = SimpleNamespace(
-        agent_prompt=DummyPrompt(),
-        examples="",
-        question="What is Q?",
-        graph_def="",
-        g_evidence={},
-        ban_edges=set(),
-        best_path_hint=None,
-        entity_hint=None,
-        detector=None,
-    )
+    dummy = GraphAgent.__new__(GraphAgent)
+    dummy.agent_prompt = DummyPrompt()
+    dummy.examples = ""
+    dummy.question = "What is Q?"
+    dummy.graph_def = ""
+    dummy.prompt_instruction_block = ""
+    dummy.g_evidence = {}
+    dummy.ban_edges = set()
+    dummy.best_path_hint = None
+    dummy.entity_hint = None
+    dummy.detector = None
+    dummy._fixed_head_cache = {}
+    dummy.anchor_pool_in_prompt = False
+    dummy._anchor_pool_prompt_block = ""
 
     result = GraphAgent._render_prompt(dummy, "", "")
     assert result.startswith("Question: What is Q?\n\nIntro\nMore")
@@ -130,6 +133,9 @@ def test_reflection_attaches_to_failed_child():
         def _log(self, *args, **kwargs):
             pass
 
+        def _log_checkpoint(self, *args, **kwargs):
+            pass
+
         def _call_llm(self, *args, **kwargs):
             return '{"name": "Finish", "args": {"answer": "ok"}}'
 
@@ -155,4 +161,3 @@ def test_reflection_attaches_to_failed_child():
     assert child.parent is failed
     assert failed.children == [child]
     assert root.children == [failed]
-

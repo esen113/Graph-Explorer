@@ -22,9 +22,51 @@ import logging
 import shutil
 import random
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Optional, Set, Tuple
 
 from huggingface_hub import snapshot_download
+
+
+def _parse_mix_selector(selector: str) -> tuple[str, float | int]:
+    """
+    Parse the right-hand side of `--mix-source pattern::SELECTOR`.
+
+    Supported SELECTOR forms (backward compatible):
+      - float ratio in (0,1]         e.g. "0.5", "1.0"
+      - "all"/"full"                 -> ratio=1.0
+      - "n=<int>" / "count=<int>"    -> keep exactly N unique qids
+      - "match=<idx>"                -> keep exactly the same number of qids as mix source <idx>
+                                       (resolved later; value returned is the referenced idx)
+    """
+    raw = str(selector or "").strip()
+    if not raw:
+        raise ValueError("mix selector is empty")
+    s = raw.strip()
+    s_low = s.lower()
+
+    if s_low in {"all", "full"}:
+        return ("ratio", 1.0)
+
+    for key in ("n=", "count=", "qids="):
+        if s_low.startswith(key):
+            num = s.split("=", 1)[1].strip()
+            n = int(num)
+            if n <= 0:
+                raise ValueError(f"{key[:-1]} must be > 0, got {n}")
+            return ("count", n)
+
+    if s_low.startswith("match="):
+        ref = s.split("=", 1)[1].strip()
+        ref_idx = int(ref)
+        if ref_idx < 0:
+            raise ValueError(f"match index must be >= 0, got {ref_idx}")
+        return ("match", ref_idx)
+
+    # Default: treat as ratio (legacy behaviour)
+    ratio = float(s)
+    if ratio <= 0 or ratio > 1:
+        raise ValueError(f"ratio must be in (0,1], got {ratio}")
+    return ("ratio", ratio)
 
 
 def download_batches(
@@ -73,6 +115,7 @@ def merge_and_convert(
     chat_path: Path | None,
     system_text: str,
     write_merged: bool = True,
+    skip_thoughts: bool = False,
 ) -> None:
     """
     Stream all JSONL lines from `files` into `merged_path`, while converting each
@@ -109,16 +152,23 @@ def merge_and_convert(
                     except json.JSONDecodeError:
                         skipped += 1
                         continue
+                    if skip_thoughts and (
+                        record.get("step_kind") == "thought"
+                        or record.get("phase") == "thought"
+                    ):
+                        skipped += 1
+                        continue
                     user_text = record.get("state")
                     assistant_text = record.get("action")
                     if not user_text or not assistant_text:
                         skipped += 1
                         continue
+                    atxt = str(assistant_text).strip()
                     convo = {
                         "conversations": [
                             {"from": "system", "value": system_text},
                             {"from": "user", "value": str(user_text)},
-                            {"from": "assistant", "value": str(assistant_text)},
+                            {"from": "assistant", "value": atxt},
                         ]
                     }
                     chat_fp.write(json.dumps(convo, ensure_ascii=False) + "\n")
@@ -159,6 +209,67 @@ def _collect_by_qid(files: Iterable[Path]) -> tuple[list[str], dict[str, list[st
     return order, buckets
 
 
+def _extract_qid(obj: dict) -> Optional[str]:
+    qid = obj.get("qid") or obj.get("id") or obj.get("question_id")
+    if not qid:
+        return None
+    s = str(qid).strip()
+    return s or None
+
+
+def _collect_unique_qids(files: Iterable[Path]) -> list[str]:
+    """
+    Collect unique QIDs in first-occurrence order.
+
+    This is intentionally streaming and memory-light compared to `_collect_by_qid`,
+    which stores all lines (can OOM on very large JSONL).
+    """
+    order: list[str] = []
+    seen: Set[str] = set()
+    for fp in files:
+        with fp.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                qid = _extract_qid(obj)
+                if not qid or qid in seen:
+                    continue
+                seen.add(qid)
+                order.append(qid)
+    return order
+
+
+def _write_filtered_lines(files: Iterable[Path], *, keep_qids: Set[str], out_fp) -> int:
+    """
+    Stream lines from `files` and write those whose qid is in `keep_qids`.
+    Returns number of lines written.
+    """
+    written = 0
+    for fp in files:
+        with fp.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                qid = _extract_qid(obj)
+                if not qid or qid not in keep_qids:
+                    continue
+                out_fp.write(line if line.endswith("\n") else (line + "\n"))
+                written += 1
+    return written
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download HF Plan-SFT batches, merge them, and convert to chat format."
@@ -179,7 +290,13 @@ def parse_args() -> argparse.Namespace:
         "--mix-source",
         action="append",
         default=[],
-        help="Optional multi-source mode: each entry 'pattern::ratio'. Downloads that pattern, samples qids at ratio, appends to final merged/chat. Example: WebQSP_train/webqsp_train_plan.gen*.jsonl::0.05",
+        help=(
+            "Optional multi-source mode: each entry 'pattern::SELECTOR'. Downloads that pattern, samples qids, "
+            "and appends to final merged/chat. SELECTOR supports: ratio float in (0,1], 'all', 'n=<int>', or "
+            "'match=<idx>' (0-based, match the kept-qid count of an earlier source). Example: "
+            "WebQSP_train/webqsp_train_plan.all.jsonl::all "
+            "CWQ_test_all_diff_fix_graphfunction/cwq_train_plan.all.jsonl::match=0"
+        ),
     )
     parser.add_argument(
         "--mix-seed",
@@ -209,6 +326,11 @@ def parse_args() -> argparse.Namespace:
         "--system-text",
         default="",
         help="System prompt to place in each conversation.",
+    )
+    parser.add_argument(
+        "--skip-thoughts",
+        action="store_true",
+        help="Skip records whose action starts with 'Thought:' when converting to chat.",
     )
     parser.add_argument(
         "--skip-merge",
@@ -248,16 +370,21 @@ def main() -> None:
         if final_chat:
             final_chat.parent.mkdir(parents=True, exist_ok=True)
 
+        mix_kept_qids: list[int] = []
         with final_raw.open("w", encoding="utf-8") as fout:
             for idx, spec in enumerate(args.mix_source):
                 if "::" not in spec:
-                    raise ValueError(f"--mix-source entry must be 'pattern::ratio', got: {spec}")
-                pattern, ratio_str = spec.split("::", 1)
-                ratio = float(ratio_str)
-                if ratio <= 0 or ratio > 1:
-                    raise ValueError(f"ratio must be in (0,1], got {ratio}")
+                    raise ValueError(f"--mix-source entry must be 'pattern::SELECTOR', got: {spec}")
+                pattern, selector_raw = spec.split("::", 1)
+                selector_kind, selector_val = _parse_mix_selector(selector_raw)
                 sub_dir = args.download_dir / f"mix_{idx}"
-                logging.info("Mix[%d] downloading pattern=%s ratio=%.3f -> %s", idx, pattern, ratio, sub_dir)
+                logging.info(
+                    "Mix[%d] downloading pattern=%s selector=%s -> %s",
+                    idx,
+                    pattern,
+                    selector_raw,
+                    sub_dir,
+                )
                 dl_dir = download_batches(
                     args.repo_id,
                     download_dir=sub_dir,
@@ -269,15 +396,28 @@ def main() -> None:
                     raise FileNotFoundError(
                         f"No JSONL files found under {dl_dir}. Check pattern={pattern}"
                     )
-                order, buckets = _collect_by_qid(files)
+                # Collect qids only (streaming) to avoid OOM on large JSONL.
+                order = _collect_unique_qids(files)
                 total_qids = len(order)
-                keep_n = max(1, math.ceil(total_qids * ratio))
+
+                if selector_kind == "ratio":
+                    keep_n = max(1, math.ceil(total_qids * float(selector_val)))
+                elif selector_kind == "count":
+                    keep_n = int(selector_val)
+                elif selector_kind == "match":
+                    ref_idx = int(selector_val)
+                    if ref_idx >= idx:
+                        raise ValueError(
+                            f"mix-source[{idx}] match={ref_idx} must reference an earlier source (<{idx})"
+                        )
+                    keep_n = int(mix_kept_qids[ref_idx])
+                else:
+                    raise RuntimeError(f"Unknown selector kind: {selector_kind}")
+
+                keep_n = max(1, min(int(keep_n), total_qids))
                 keep_set = set(order if keep_n >= total_qids else rng.sample(order, keep_n))
-                written = 0
-                for qid in order:
-                    if qid in keep_set:
-                        fout.writelines(buckets.get(qid, []))
-                        written += len(buckets.get(qid, []))
+                written = _write_filtered_lines(files, keep_qids=keep_set, out_fp=fout)
+                mix_kept_qids.append(len(keep_set))
                 logging.info(
                     "Mix[%d] kept %d/%d qids (%.1f%%), wrote %d lines",
                     idx,
@@ -294,6 +434,7 @@ def main() -> None:
                 chat_path=final_chat,
                 system_text=args.system_text,
                 write_merged=False,
+                skip_thoughts=args.skip_thoughts,
             )
         logging.info("Mix mode done. raw=%s chat=%s", final_raw, final_chat)
         return
@@ -326,6 +467,7 @@ def main() -> None:
                 merged_path=args.merged_jsonl,
                 chat_path=args.chat_jsonl,
                 system_text=args.system_text,
+                skip_thoughts=args.skip_thoughts,
                 write_merged=False,
             )
     else:
@@ -334,6 +476,7 @@ def main() -> None:
             merged_path=args.merged_jsonl,
             chat_path=args.chat_jsonl,
             system_text=args.system_text,
+            skip_thoughts=args.skip_thoughts,
         )
     logging.info("All done.")
 

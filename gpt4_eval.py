@@ -13,7 +13,7 @@ gpt4_eval.py — 使用 OpenAI Python SDK 1.x 的语义评分工具
 import os
 import re
 import json
-from typing import Optional
+from typing import Any, Optional
 
 try:
     from openai import OpenAI  # 1.x 客户端
@@ -27,12 +27,30 @@ SYSTEM_PROMPT = (
     "You are an impartial grader.\n"
     "Given a question, a reference answer, and a candidate answer, "
     "return ONLY a JSON object like {\"score\": 0.0-1.0}.\n\n"
-    "Scoring policy (lenient semantic match):\n"
-    "• Grade 1.0 if the candidate conveys the SAME MEANING as the reference even if wording differs.\n"
-    "• Treat lists as sets (order does not matter) and allow minor formatting differences.\n"
-    "• Penalize only when meaning changes (missing/extra key facts, wrong polarity/entities/numbers, contradictions).\n"
+    "Scoring policy (semantic hit@1 / hit-any):\n"
+    "• If answers contain multiple items (comma/newline separated or a JSON array), treat them as SETS: order and duplicates do not matter.\n"
+    "• Extract the answer items/entities from both reference and candidate.\n"
+    "• Treat aliases/translations/different-language names for the SAME entity as a match (e.g., \"Hochchinesisch\" ≈ \"Standard Chinese\").\n"
+    "• Score is BINARY:\n"
+    "  - If candidate has ANY item that semantically matches ANY reference item, score = 1.0.\n"
+    "  - Otherwise score = 0.0.\n"
+    "• Ignore extra incorrect items in the candidate as long as there is at least one correct hit.\n"
     "• Output ONLY: {\"score\": <float in [0,1]>}"
 )
+
+def _stringify_answer(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        items = []
+        for x in value:
+            if x is None:
+                continue
+            s = str(x).strip()
+            if s:
+                items.append(s)
+        return json.dumps(items, ensure_ascii=False)
+    return str(value)
 
 
 def _extract_score(raw: str) -> Optional[float]:
@@ -59,8 +77,8 @@ def _extract_score(raw: str) -> Optional[float]:
 
 def gpt4_score(
     question: str,
-    reference: str,
-    candidate: str,
+    reference: Any,
+    candidate: Any,
     *,
     model: str = MODEL,
     max_retry: int = 2,
@@ -79,7 +97,11 @@ def gpt4_score(
             "role": "user",
             "content": (
                 "Question:\n{q}\n\nReference answer:\n{ref}\n\nCandidate answer:\n{cand}"
-            ).format(q=str(question or ""), ref=str(reference or ""), cand=str(candidate or ""))
+            ).format(
+                q=str(question or ""),
+                ref=_stringify_answer(reference),
+                cand=_stringify_answer(candidate),
+            )
         },
     ]
 

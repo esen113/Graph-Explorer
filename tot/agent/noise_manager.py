@@ -760,53 +760,73 @@ class NoiseManager:
                     return str(rel)
             return None
 
-        # 1) pick the earliest Hop step that has at least one more Hop after it
-        start_idx: Optional[int] = None
-        for i in range(n):
+        # 1) 找出连续 Hop 的区段 [run_start, run_end]
+        runs: List[Tuple[int, int]] = []
+        i = 0
+        while i < n:
             if not _is_hop(i):
+                i += 1
                 continue
-            if i + 1 >= n:
-                continue
-            if not _is_hop(i + 1):
-                continue
-            start_idx = i
-            break
+            run_start = i
+            while i < n and _is_hop(i):
+                i += 1
+            run_end = i - 1
+            if run_end >= run_start:
+                runs.append((run_start, run_end))
 
-        if start_idx is None:
+        if not runs:
             return []
 
-        # 2) grow the chain forward from start_idx+1 while we can find alt rels.
-        body_max = min(max_chain_len - 1, n - start_idx - 1)
-        rel_noise_for_steps: Dict[int, str] = {}
-        body_indices: List[int] = []
+        # 噪声链长度为 chain_len，其中入口步只改 obs，真正需要的 Hop 数 = chain_len - 1（最少 1）
+        hop_need = max(max_chain_len - 1, 1)
 
-        for offset in range(1, body_max + 1):
-            j = start_idx + offset
-            if not _is_hop(j):
-                break
+        # 2) 过滤出长度 >= hop_need 的 run
+        candidates = [(s, e) for s, e in runs if (e - s + 1) >= hop_need]
+        if not candidates:
+            return []
+
+        # 3) 在候选区段内随机选一个偏移，截取连续 hop_need 个 Hop 作为噪声链主体
+        run_start, run_end = candidates[0]
+        try:
+            run_start, run_end = random.choice(candidates)
+        except Exception:
+            pass
+        L = run_end - run_start + 1
+        max_off = L - hop_need
+        off = 0
+        try:
+            off = random.randint(0, max_off)
+        except Exception:
+            off = 0
+        start_hop_idx = run_start + off
+        end_hop_idx = start_hop_idx + hop_need - 1  # inclusive
+
+        # 入口步：如果起始 Hop 之前有一步非 Hop，就把那一步作为入口（只改 obs，不改动作/思考）
+        entry_idx = start_hop_idx
+        if start_hop_idx - 1 >= 0 and not _is_hop(start_hop_idx - 1):
+            entry_idx = start_hop_idx - 1
+
+        rel_noise_for_steps: Dict[int, str] = {}
+        # 为链内每个 Hop 挑选 noisy rel；若任何一步失败则放弃整链
+        for j in range(start_hop_idx, end_hop_idx + 1):
             rel_noise = _pick_noise_rel(j)
             if not rel_noise:
-                break
+                return []
             step_no, _, _ = _get_step(j)
             rel_noise_for_steps[step_no] = rel_noise
-            body_indices.append(step_no)
 
-        # Require at least one noisy Hop beyond the GT entry hop.
-        if not body_indices:
-            return []
-
-        # Anchor our chain in planner step indices.
-        start_step_no, _, _ = _get_step(start_idx)
-        length = 1 + len(body_indices)
+        entry_step_no, _, _ = _get_step(entry_idx)
+        # 链长度 = 入口步（只改 obs，不改动作/思考）+ hop_need 个 Hop
+        length = hop_need + 1
 
         spec = NoiseChainSpec(
-            start_step=start_step_no,
+            start_step=entry_step_no,
             length=length,
             expose_mode=self._expose_mode or "hard",
             expose_hint=bool(self._expose_hint),
             rel_noise_for_steps=rel_noise_for_steps,
         )
-        # 链头只改 obs（不改第一跳 action），由 GraphAgent 据此跳过入口 noisy action 包装。
+        # 入口只改 obs，不改动作/思考；后续 hop 才挂噪声
         spec.head_obs_only = True
         return [spec]
 
@@ -948,56 +968,51 @@ class NoiseManager:
 
     def build_chain_start_thought(self, rec: Any, spec: NoiseChainSpec, base_thought: str) -> str:
         """Wrap the clean thought at step k with a hint about the upcoming branch."""
-        text = (base_thought or "").strip()
         noisy_rel = spec.rel_noise_for_steps.get(spec.start_step + 1, "")
-        rel_gt = None
-        action = getattr(rec, "action_gt_json", None)
-        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
-            rel_gt = (action.get("args") or {}).get("rel")
 
         if not noisy_rel:
-            return text
+            return ""
 
-        suffix = (
-            f" I can see multiple plausible relations here; I'll first follow `{noisy_rel}`."
+        return (
+            f"Multiple plausible relations are available; I'll try `{noisy_rel}` first and switch if it looks wrong."
         )
-        if rel_gt:
-            suffix += f" If this path looks wrong, I will switch to the alternative `{rel_gt}`."
-        else:
-            suffix += " If this path looks wrong, I will switch to a different relation."
-        return (text + " " + suffix).strip()
 
     def build_chain_body_thought(self, rec: Any, spec: NoiseChainSpec, offset: int, base_thought: str) -> str:
         """Describe continuing along the noisy branch."""
-        text = (base_thought or "").strip()
         step_no = getattr(rec, "step_no", None)
         noisy_rel = spec.rel_noise_for_steps.get(step_no, "") if step_no is not None else ""
 
         if not noisy_rel:
-            return text
+            return ""
 
-        suffix = (
-            f" I am continuing along the branch that uses relation `{noisy_rel}` to see whether it reaches entities "
-            f"that help answer the question."
-        )
-        return (text + " " + suffix).strip()
+        return f"Continue along `{noisy_rel}`; pivot if it stays weak."
 
     def build_reflection_thought(self, rec_last: Any, spec: NoiseChainSpec) -> str:
         """Explain why the noisy branch is being abandoned and an Expand is needed."""
         step_no = getattr(rec_last, "step_no", spec.start_step)
         chain_rels = [rel for _, rel in sorted(spec.rel_noise_for_steps.items())]
         rel_desc = ", ".join(f"`{r}`" for r in chain_rels) if chain_rels else "this alternative relation"
-        rel_gt = None
-        action = getattr(rec_last, "action_gt_json", None)
-        if isinstance(action, dict) and (action.get("name") or "").lower() == "hop":
-            rel_gt = (action.get("args") or {}).get("rel")
-        fallback = "a different relation"
-        if rel_gt:
-            fallback = f"`{rel_gt}`"
         return (
             f"Thought: After following the branch via {rel_desc}, the candidates at step {step_no} look empty or inconsistent. "
-            f"I should Expand back and try {fallback} instead."
+            f"Observation doesn’t match expectations; I should go back to the ambiguous step and try a different relation instead."
         )
+
+    def _relation_domain_hint(self, rel: Optional[str]) -> str:
+        """Heuristic domain hint for relation-based expectations."""
+        if not rel:
+            return "relevant"
+        rel = str(rel)
+        prefix = rel.split(".")[0] if "." in rel else rel
+        mapping = {
+            "location": "location-related",
+            "film": "film-related",
+            "sports": "sports-related",
+            "people": "person-related",
+            "organization": "organization-related",
+            "education": "education-related",
+            "music": "music-related",
+        }
+        return mapping.get(prefix, "relevant")
 
     def build_expand_action(self, spec: NoiseChainSpec) -> Dict[str, Any]:
         """Display-only Expand action JSON (no actual env step)."""

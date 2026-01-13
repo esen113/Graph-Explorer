@@ -5,9 +5,9 @@ import importlib.util
 
 PHASE_CONTRACTS = {
     "thought": "Output exactly ONE line: 'Thought: ...'. No JSON/Action/Observation, no code fences.",
-    "action": "Output exactly ONE JSON object on a single line (no prefixes, no code fences). Allowed names: RetrieveNode | Hop | NodeFeature | Finish.",
+    "action": "Output exactly ONE JSON object on a single line (no prefixes, no code fences). Allowed names: RetrieveNode | ForwardHop | ReverseHop | Hop | NodeFeature | Finish.",
     "reflection_thought": "Output exactly ONE line Thought (reflection): why the last step failed and the smallest next fix. Do NOT output JSON.",
-    "reflection_action": "Output exactly ONE corrected Action JSON on a single line (no prefixes, no code fences). Allowed names: RetrieveNode | Hop | NodeFeature | Finish.",
+    "reflection_action": "Output exactly ONE corrected Action JSON on a single line (no prefixes, no code fences). Allowed names: RetrieveNode | ForwardHop | ReverseHop | Hop | NodeFeature | Finish.",
     "final_text": "Output ONLY the final answer as plain text (no explanation).",
     "final_action": "Output exactly ONE Finish JSON on a single line (no prefixes, no code fences), e.g. {\"name\":\"Finish\",\"args\":{\"final answer\":\"...\"}}."
 }

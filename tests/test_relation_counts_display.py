@@ -67,6 +67,7 @@ def test_format_candidates_shows_counts():
     gfunc = graph_funcs_module.graph_funcs(graph)
     ag = GraphAgent.__new__(GraphAgent)
     ag.gfunc = gfunc
+    ag.g_evidence = {}
     ag._feature_keys_from_any = lambda x: []
     ag._format_features_line = lambda *args, **kwargs: ""
     node = Node(id="1")
@@ -84,9 +85,9 @@ def test_format_candidates_orders_and_counts():
     gfunc = graph_funcs_module.graph_funcs(graph)
     ag = GraphAgent.__new__(GraphAgent)
     ag.gfunc = gfunc
+    ag.g_evidence = {}
     ag._feature_keys_from_any = lambda x: []
     ag._format_features_line = lambda *args, **kwargs: ""
     node = Node(id="1")
     out = ag._format_candidates([node])
     assert "relations=[a(1), c(2), b(0)]" in out
-

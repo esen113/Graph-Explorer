@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import random
 from typing import Iterable, List
 
 from tot.env.graph_agent_env import _load_dataset
@@ -69,6 +70,12 @@ def parse_args() -> argparse.Namespace:
         default="shard",
         help="Filename prefix (default: shard -> shard0.txt, shard1.txt, ...).",
     )
+    ap.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional RNG seed to shuffle qids before splitting. If omitted, keeps original order.",
+    )
     return ap.parse_args()
 
 
@@ -86,6 +93,10 @@ def main() -> None:
         qids = [qid for qid in qids if qid]
     if not qids:
         raise RuntimeError("Dataset has no samples or qids could not be derived.")
+
+    if args.seed is not None:
+        rng = random.Random(args.seed)
+        rng.shuffle(qids)
 
     chunks = _split(qids, args.total_shards)
     args.output_dir.mkdir(parents=True, exist_ok=True)

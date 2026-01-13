@@ -145,8 +145,10 @@ class StageManager:
                     pass
             analytics = getattr(self.agent, "analytics", None)
             counter = getattr(analytics, "action_counter", getattr(self.agent, "_action_counter", 0))
+            pending = 1 if bool(getattr(self.agent, "_in_step", False)) else 0
+            counter_effective = counter + pending
             if stage.exit_action_idx is None:
-                stage.exit_action_idx = counter
+                stage.exit_action_idx = counter_effective
             if stage.exit_time is None:
                 stage.exit_time = time.time()
             if not stage.exit_reason:
@@ -159,14 +161,14 @@ class StageManager:
                         self.agent._log("stage", f"stage_complete_callback_error: {exc}")
                     except Exception:
                         pass
-            nxt = det.current()
+            nxt = det.current(node.state)
             if isinstance(nxt, dict) and ("idx" in nxt):
                 if (not self.stack) or ((self.stack[-1].milestone or {}).get("idx") != nxt.get("idx")):
                     self.agent._log("stage", f"auto_switch \u2192 idx={nxt.get('idx')} {nxt.get('nxt')}")
-                    self.start_stage(node, milestone=nxt)
+                    self.start_stage(node, milestone=nxt, enter_action_idx=counter_effective)
         # 无论是否切换，都刷新一次 hint 以便下一轮提示更准确
         if det and det.enabled:
-            stage.stage_hint = (det.hint() or "").strip()
+            stage.stage_hint = (det.hint(node.state) or "").strip()
 
     def build_prompt(
         self,
@@ -259,21 +261,22 @@ class StageManager:
                     ordered = args_obj
                 return json.dumps({"name": name, "args": ordered}, ensure_ascii=False, separators=(",", ":"))
 
-            actions_list = []
-            for sig in sorted(history_actions):
-                actions_list.append(sig2pretty.get(sig) or _fallback_pretty(sig) or sig)
+            if getattr(self.agent, "show_do_not_repeat", False):
+                actions_list = []
+                for sig in sorted(history_actions):
+                    actions_list.append(sig2pretty.get(sig) or _fallback_pretty(sig) or sig)
 
-            if actions_list:
-                do_not_repeat = ("Do not repeat any of the following actions:\n- "
-                                 + "\n- ".join(actions_list))
-                text += "\n\n" + do_not_repeat
-                short = do_not_repeat if len(do_not_repeat) < 200 else do_not_repeat[:200] + "…"
-                self.agent._log("prompt", f"Past-actions injected: {short}")
+                if actions_list:
+                    do_not_repeat = ("Do not repeat any of the following actions:\n- "
+                                     + "\n- ".join(actions_list))
+                    text += "\n\n" + do_not_repeat
+                    short = do_not_repeat if len(do_not_repeat) < 200 else do_not_repeat[:200] + "…"
+                    self.agent._log("prompt", f"Past-actions injected: {short}")
         if phase == "thought":
             history_thoughts = set()
             for s in self.stack:
                 history_thoughts |= getattr(s, "executed_thoughts", set())
-            if history_thoughts:
+            if history_thoughts and getattr(self.agent, "show_do_not_repeat", False):
                 thoughts_list = [f"Thought: {t}" for t in sorted(history_thoughts)]
                 do_not_repeat_th = ("Do not repeat any of the following thoughts:\n- "
                                     + "\n- ".join(thoughts_list))
@@ -301,7 +304,7 @@ class StageManager:
         return text
 
     # ---------- 生命周期 ----------
-    def start_stage(self, ventry: SearchNode, milestone: dict | None):
+    def start_stage(self, ventry: SearchNode, milestone: dict | None, *, enter_action_idx: int | None = None):
         milestone = milestone or {"idx": -1, "cur": "ENT"}
         k = len(self.stack)
         if k == 0 and hasattr(self.agent, "llm") and hasattr(self.agent, "agent_prompt"):
@@ -361,7 +364,7 @@ class StageManager:
 
         hint = ""
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
-            hint = (self.agent.detector.hint() or "").strip()
+            hint = (self.agent.detector.hint(getattr(ventry, "state", None)) or "").strip()
 
         info = StageInfo(
             k=k,
@@ -378,7 +381,7 @@ class StageManager:
         info.branch_idx = 0
         analytics = getattr(self.agent, "analytics", None)
         counter = getattr(analytics, "action_counter", getattr(self.agent, "_action_counter", 0))
-        info.enter_action_idx = counter
+        info.enter_action_idx = counter if enter_action_idx is None else int(enter_action_idx)
         info.enter_time = time.time()
         if analytics:
             try:
@@ -503,7 +506,12 @@ class StageManager:
 
         # ---- 实时刷新 Stage-hint ----
         if getattr(self.agent, "detector", None) and self.agent.detector.enabled:
-            stage.stage_hint = (self.agent.detector.hint() or "").strip()
+            state_for_hint = None
+            try:
+                state_for_hint = stage.active_branches[stage.branch_idx].state
+            except Exception:
+                state_for_hint = getattr(stage.ventry_node, "state", None)
+            stage.stage_hint = (self.agent.detector.hint(state_for_hint) or "").strip()
 
         try:
             prompt = build_branch_gen_prompt(
